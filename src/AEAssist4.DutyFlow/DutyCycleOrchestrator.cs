@@ -454,11 +454,14 @@ public sealed class DutyCycleOrchestrator
 
         _isPaused = true;
         _pausedAtSec = float.IsFinite(nowSec) ? nowSec : 0f;
+        _lastPrepStatus = ClearPrepMoveRequest(in _lastPrepStatus);
         if (_state == DutyCycleState.RunningDuty)
             _flowEngine.Pause(_pausedAtSec);
+        else if (_state == DutyCycleState.Preparing)
+            _prepPlanner.Pause(_pausedAtSec);
     }
 
-    /// <summary>从原地暂停恢复，平移相对时间戳并恢复内层流程引擎。</summary>
+    /// <summary>从原地暂停恢复，平移相对时间戳并恢复内层流程引擎或战备状态机。</summary>
     public void Resume(in DutyFlowContext flowCtx)
     {
         if (!_isPaused)
@@ -485,6 +488,8 @@ public sealed class DutyCycleOrchestrator
         _pausedAtSec = float.NegativeInfinity;
         if (_state == DutyCycleState.RunningDuty)
             _flowEngine.Resume(flowCtx.PlayerPosition, safeNow);
+        else if (_state == DutyCycleState.Preparing)
+            _prepPlanner.Resume(safeNow);
     }
 
     /// <summary>在副本运行期间热切换新流程文档并从指定节点继续。</summary>
@@ -657,16 +662,17 @@ public sealed class DutyCycleOrchestrator
                 return false;
             }
 
-            document = matched;
             conditionId = rule.ContentFinderConditionId != 0u
                 ? rule.ContentFinderConditionId
                 : matched.ContentFinderConditionId;
             if (conditionId == 0u)
             {
+                document = null!;
                 errorDetail = $"Duty '{matched.DutyKey}' has no valid ContentFinderConditionId.";
                 return false;
             }
 
+            document = matched;
             return true;
         }
 
@@ -718,28 +724,31 @@ public sealed class DutyCycleOrchestrator
         if (candidates.IsEmpty)
             return 0;
 
-        Span<DutyTrustMember> sorted = stackalloc DutyTrustMember[Math.Min(candidates.Length, 16)];
-        var n = sorted.Length;
-        for (var i = 0; i < n; i++)
-            sorted[i] = candidates[i];
-
-        for (var i = 1; i < n; i++)
+        var take = Math.Min(candidates.Length, Math.Min(destination.Length, 64));
+        Span<DutyTrustMember> best = stackalloc DutyTrustMember[take];
+        var filled = 0;
+        for (var i = 0; i < candidates.Length; i++)
         {
-            var key = sorted[i];
-            var j = i - 1;
-            while (j >= 0 && CompareCandidate(sorted[j], key, plan.RosterStrategy) > 0)
+            var candidate = candidates[i];
+            if (filled == take && CompareCandidate(candidate, best[take - 1], plan.RosterStrategy) >= 0)
+                continue;
+
+            if (filled < take)
+                filled++;
+
+            var j = filled - 1;
+            while (j > 0 && CompareCandidate(best[j - 1], candidate, plan.RosterStrategy) > 0)
             {
-                sorted[j + 1] = sorted[j];
+                best[j] = best[j - 1];
                 j--;
             }
 
-            sorted[j + 1] = key;
+            best[j] = candidate;
         }
 
-        var take = Math.Min(n, destination.Length);
-        for (var i = 0; i < take; i++)
-            destination[i] = sorted[i].MemberId;
-        return take;
+        for (var i = 0; i < filled; i++)
+            destination[i] = best[i].MemberId;
+        return filled;
     }
 
     /// <summary>按帧被动推进外层进退本状态机。</summary>
@@ -749,7 +758,7 @@ public sealed class DutyCycleOrchestrator
         var nowSec = flowCtx.NowSec;
         var inDuty = flowCtx.InDuty;
 
-        if (_isPaused || _state is DutyCycleState.Stopped or DutyCycleState.Finished or DutyCycleState.Error)
+        if (_isPaused || !float.IsFinite(nowSec) || _state is DutyCycleState.Stopped or DutyCycleState.Finished or DutyCycleState.Error)
             return BuildResult(default);
 
         switch (_state)
@@ -787,12 +796,21 @@ public sealed class DutyCycleOrchestrator
             {
                 if (inDuty)
                 {
+                    _lastPrepStatus = ClearPrepMoveRequest(in _lastPrepStatus);
                     EnterRunningDuty(in flowCtx);
                     return BuildResult(default);
                 }
 
                 if (flowCtx.IsBetweenAreas || flowCtx.IsCutscene)
+                {
+                    if (!_prepPlanner.IsPaused)
+                        _prepPlanner.Pause(nowSec);
+                    _lastPrepStatus = ClearPrepMoveRequest(in _lastPrepStatus);
                     return BuildResult(default);
+                }
+
+                if (_prepPlanner.IsPaused)
+                    _prepPlanner.Resume(nowSec);
 
                 var consumables = ctx.Consumables;
                 _lastPrepStatus = _prepPlanner.Tick(in flowCtx, _plan.PrepOptions, in consumables);
@@ -1121,12 +1139,19 @@ public sealed class DutyCycleOrchestrator
             return;
         }
 
+        _prepPlanner.Reset();
+        _lastPrepStatus = default;
         _flowCompletedSec = float.NegativeInfinity;
         _lastFlowCompletedTickSec = float.NegativeInfinity;
         _queueAttemptsWithoutQueue = 0;
 
         TransitionTo(DutyCycleState.RunningDuty, flowCtx.NowSec);
     }
+
+    private static DutyPrepStatus ClearPrepMoveRequest(in DutyPrepStatus status) =>
+        status.MoveRequest.IsActive
+            ? status with { MoveRequest = DutyFlowMoveRequest.None }
+            : status;
 
     private static int FindMidDutyStartNodeIndex(DutyFlowDocument doc, Vector3 playerPos)
     {
@@ -1187,7 +1212,7 @@ public sealed class DutyCycleOrchestrator
         if (_plan.LootRule == DutyLootRule.Ignore)
             return false;
 
-        var count = _port.CopyPendingLoot(_lootScratch);
+        var count = Math.Clamp(_port.CopyPendingLoot(_lootScratch), 0, _lootScratch.Length);
         var hasUnrolled = false;
         for (var i = 0; i < count; i++)
         {
@@ -1208,10 +1233,8 @@ public sealed class DutyCycleOrchestrator
 
             hasUnrolled = true;
             if (_prepPlanner.TryConsumeJitterSlot(nowSec, _plan.PrepOptions.MinJitterSec, _plan.PrepOptions.MaxJitterSec))
-            {
-                _port.RollLoot(item.SlotIndex, action.Value);
-                break;
-            }
+                _ = _port.RollLoot(item.SlotIndex, action.Value);
+            break;
         }
 
         return hasUnrolled;

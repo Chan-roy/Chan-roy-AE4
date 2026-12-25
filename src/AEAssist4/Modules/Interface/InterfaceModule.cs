@@ -9,8 +9,11 @@ using AEAssist4.ImGuiEx.Controls;
 using AEAssist4.ImGuiEx.Effects;
 using AEAssist4.ImGuiEx.Layout;
 using AEAssist4.ImGuiEx.Primitives;
+using AEAssist4.ImGuiEx.Safety;
+using AEAssist4.TankSupportBar;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin;
 
 namespace AEAssist4.Interface;
@@ -34,21 +37,27 @@ internal sealed class InterfaceModule : IModule
     private readonly IOverlayStyleForceApplier _overlayStyleForceApplier;
     private readonly IRotationUiService? _rotationUiService;
     private readonly ICombatRoutineService? _combatRoutine;
+    private readonly TankSupportBarInput? _tankSupport;
+    private readonly HudEditModeService? _hudEditMode;
+    private int _activeTab;
 
     private readonly string[] _tabLabels = new string[3];
     private readonly Action _drawLanguage;
     private readonly Action _drawAppearance;
     private readonly Action _drawCapsule;
+    private readonly Action _drawTankSupport;
     private readonly Action _drawOverlayStyle;
     private readonly Action _drawPositionalHint;
     private readonly Action _drawPositionalRanges;
     private readonly Action _drawPositionalPoint;
     private readonly Action _drawPositionalModeOptions;
     private readonly Action _drawLanguageOptions;
+    private readonly Action? _drawHudEditAction;
 
     private readonly Card _languageCard;
     private readonly Card _appearanceCard;
     private readonly Card _capsuleCard;
+    private readonly Card _tankSupportCard;
     private readonly Card _overlayStyleCard;
     private readonly Card _positionalHintCard;
     private readonly Card _positionalRangesCard;
@@ -71,7 +80,9 @@ internal sealed class InterfaceModule : IModule
         ILocalization localization,
         IOverlayStyleForceApplier overlayStyleForceApplier,
         IRotationUiService? rotationUiService = null,
-        ICombatRoutineService? combatRoutine = null)
+        ICombatRoutineService? combatRoutine = null,
+        TankSupportBarInput? tankSupport = null,
+        HudEditModeService? hudEditMode = null)
     {
         _configuration = configuration;
         _pluginInterface = pluginInterface;
@@ -79,20 +90,25 @@ internal sealed class InterfaceModule : IModule
         _overlayStyleForceApplier = overlayStyleForceApplier;
         _rotationUiService = rotationUiService;
         _combatRoutine = combatRoutine;
+        _tankSupport = tankSupport;
+        _hudEditMode = hudEditMode;
 
         _drawLanguage = DrawLanguageSection;
         _drawAppearance = DrawAppearanceSection;
         _drawCapsule = DrawCapsuleSection;
+        _drawTankSupport = DrawTankSupportSection;
         _drawOverlayStyle = DrawOverlayStyleSection;
         _drawPositionalHint = DrawPositionalHintSection;
         _drawPositionalRanges = DrawPositionalRangesSection;
         _drawPositionalPoint = DrawPositionalPointSection;
         _drawPositionalModeOptions = DrawPositionalModeOptions;
         _drawLanguageOptions = DrawLanguageOptions;
+        _drawHudEditAction = hudEditMode is null ? null : DrawHudEditHeaderAction;
 
         _languageCard = new Card { Id = "interface-language", ContentsAction = _drawLanguage };
         _appearanceCard = new Card { Id = "interface-appearance", ContentsAction = _drawAppearance };
         _capsuleCard = new Card { Id = "interface-capsule", ContentsAction = _drawCapsule };
+        _tankSupportCard = new Card { Id = "interface-tank-support", ContentsAction = _drawTankSupport };
         _overlayStyleCard = new Card { Id = "interface-overlay-style", ContentsAction = _drawOverlayStyle };
         _positionalHintCard = new Card { Id = "interface-positional-hint", ContentsAction = _drawPositionalHint };
         _positionalRangesCard = new Card { Id = "interface-positional-ranges", ContentsAction = _drawPositionalRanges };
@@ -105,20 +121,27 @@ internal sealed class InterfaceModule : IModule
 
     public void OnDeselected() => SavePendingPositional();
 
+    /// <summary>切换至指定页签。</summary>
+    public void SelectTab(int tab) => _activeTab = Math.Clamp(tab, 0, 2);
+
     public void DrawContent()
     {
-        UiSectionHeader.Draw(App.Loc("module.interface")); // 界面
+        PageScaffold.DrawHeader(
+            App.Loc("module.interface"), // 界面与 HUD
+            App.Loc("interface.subtitle"), // 界面语言、毛玻璃效果、战斗浮层与身位辅助。
+            _drawHudEditAction,
+            rightActionWidthLogical: _drawHudEditAction is null ? 0f : 140f);
 
         _tabLabels[0] = App.Loc("interface.tab_general");    // 常规与效果
         _tabLabels[1] = App.Loc("interface.tab_overlay");    // 浮层与胶囊
         _tabLabels[2] = App.Loc("interface.tab_positional"); // 身位与辅助
 
-        var activeTab = SegmentedTabs.Draw("##interface-tabs", _tabLabels);
+        SegmentedTabs.Draw("##interface-tabs", _tabLabels, ref _activeTab);
         // 切页签时下面的内容淡入并滑到位。
-        using var page = UiLayout.PageEnter("##interface-page", activeTab);
+        using var page = UiLayout.PageEnter("##interface-page", _activeTab);
         UiLayout.Spacer();
 
-        switch (activeTab)
+        switch (_activeTab)
         {
             case 0:
                 _languageCard.Draw();
@@ -126,6 +149,7 @@ internal sealed class InterfaceModule : IModule
                 break;
             case 1:
                 _capsuleCard.Draw();
+                _tankSupportCard.Draw();
                 _overlayStyleCard.Draw();
                 break;
             default:
@@ -138,6 +162,16 @@ internal sealed class InterfaceModule : IModule
         // 调色盘内有独立活动项，等编辑结束后再写盘。
         if (!ImGui.IsAnyItemActive())
             SavePendingPositional();
+    }
+
+    private void DrawHudEditHeaderAction()
+    {
+        if (_hudEditMode is null)
+            return;
+
+        var label = _hudEditMode.IsActive ? App.Loc("hud_edit.done") : App.Loc("hud_edit.enter"); // 完成并锁定 / HUD 布局编辑
+        if (IslandButton.Draw("##interface-hud-edit", label, IslandButtonKind.Primary, UiColors.Accent()))
+            _hudEditMode.Toggle();
     }
 
     // ════════════════════════════════════════════════════════════
@@ -159,21 +193,20 @@ internal sealed class InterfaceModule : IModule
     }
 
     // 界面语言：只改插件自己的文案，不动游戏语言。默认跟随游戏客户端（Dalamud `UiLanguage`）；
-    // 显式选过之后写进配置，此后游戏语言变化不再覆盖它。
     private void DrawLanguageSection()
     {
-        UiText.Label(App.Loc("config.language_section")); // 界面语言
-        UiText.Wrapped(App.Loc("config.language_hint")); // 仅改变插件界面语言，默认跟随游戏客户端。
-
         _languageChosen = _configuration.UiLanguage;
         _languageChanged = false;
-        using (UiLayout.WithItemWidth(ComboWidth))
-            UiSelect.Combo(App.Loc("config.language_section"), LanguageLabel(_languageChosen), _drawLanguageOptions); // 界面语言
+        SettingRow.Combo(
+            "iface-language",
+            App.Loc("config.language_section"), // 界面语言
+            LanguageLabel(_languageChosen),
+            _drawLanguageOptions,
+            description: App.Loc("config.language_hint")); // 仅改变插件界面语言，默认跟随游戏客户端。
 
         if (!_languageChanged)
             return;
 
-        // 语言是"看得见"的设置：改完立刻重载，等重启才生效会让人以为没生效。
         _configuration.Save(_pluginInterface);
         _localization.Reload();
     }
@@ -185,75 +218,81 @@ internal sealed class InterfaceModule : IModule
         _languageChanged |= DrawLanguageOption("en", _languageChosen); // English
     }
 
-    // 界面效果：悬浮图标大小、热键栏模拟按键效果、窗口视口限制、毛玻璃与鼠标背景光。
+    // 界面效果：统一使用 SettingRow 双栏对齐排布。
     private void DrawAppearanceSection()
     {
         UiText.Label(App.Loc("config.appearance_section")); // 界面效果
-        DrawDockIconSize();
+        UiLayout.Divider();
 
-        var simulateHotbarPress = _configuration.CombatRoutine.SimulateHotbarPress;
-        if (ConfigCheckbox.Draw(App.Loc("combat.simulate_hotbar_press"), ref simulateHotbarPress)) // 热键栏模拟按键效果
+        if (SettingRow.Toggle("iface-dock-show", App.Loc("config.dock_icon_show"), _configuration.ShowDockIcon, out var nextDockShow,
+                description: App.Loc("config.dock_icon_show_hint"))) // 显示主窗口悬浮图标
         {
-            _configuration.CombatRoutine.SimulateHotbarPress = simulateHotbarPress;
+            _configuration.ShowDockIcon = nextDockShow;
             _configuration.Save(_pluginInterface);
         }
-        UiTooltip.ForLast(App.Loc("combat.simulate_hotbar_press_hint")); // 热键栏模拟按键效果说明
 
-        var keepWindowsInScreen = _configuration.KeepWindowsInScreen;
-        if (ConfigCheckbox.Draw(App.Loc("config.keep_windows_in_screen"), ref keepWindowsInScreen)) // 窗口始终保持在屏幕内
+        if (_configuration.ShowDockIcon)
+            DrawDockIconSize();
+
+        if (SettingRow.Toggle("iface-sim-press", App.Loc("combat.simulate_hotbar_press"), _configuration.CombatRoutine.SimulateHotbarPress, out var nextSimPress,
+                description: App.Loc("combat.simulate_hotbar_press_hint"))) // 热键栏模拟按键效果
         {
-            _configuration.KeepWindowsInScreen = keepWindowsInScreen;
-            UiWindow.KeepInViewport = keepWindowsInScreen;
+            _configuration.CombatRoutine.SimulateHotbarPress = nextSimPress;
             _configuration.Save(_pluginInterface);
         }
-        UiTooltip.ForLast(App.Loc("config.keep_windows_in_screen_hint")); // 将窗口与浮层限制在游戏画面内，防拖丢；关闭后可拖到副屏。
+
+        if (SettingRow.Toggle("iface-keep-in", App.Loc("config.keep_windows_in_screen"), _configuration.KeepWindowsInScreen, out var nextKeepIn,
+                description: App.Loc("config.keep_windows_in_screen_hint"))) // 窗口始终保持在屏幕内
+        {
+            _configuration.KeepWindowsInScreen = nextKeepIn;
+            UiWindow.KeepInViewport = nextKeepIn;
+            _configuration.Save(_pluginInterface);
+        }
 
         EnsureButtonLabels();
-        var glassEffect = _configuration.GlassEffect;
-        if (ConfigCheckbox.Draw(App.Loc("config.glass_effect"), ref glassEffect)) // 毛玻璃背景与鼠标光
+        if (SettingRow.Toggle("iface-glass", App.Loc("config.glass_effect"), _configuration.GlassEffect, out var nextGlass,
+                description: App.Loc("config.glass_effect_hint"))) // 毛玻璃背景与鼠标光
         {
-            _configuration.GlassEffect = glassEffect;
-            UiGlass.Enabled = glassEffect;
+            _configuration.GlassEffect = nextGlass;
+            UiGlass.Enabled = nextGlass;
             _configuration.Save(_pluginInterface);
         }
-        UiTooltip.ForLast(App.Loc("config.glass_effect_hint")); // 启用毛玻璃背景与鼠标悬停微光；关闭则使用不透明纯色背景。
 
         if (!_configuration.GlassEffect)
             return;
 
-        // 滑杆拖动时当帧生效，松手才落盘（免得拖一下写几十次配置文件）。
         var window = _configuration.GlassOpacity;
-        if (OpacitySlider(App.Loc("config.glass_opacity"), ref window)) // 窗口不透明度
+        if (OpacitySlider("iface-glass-win", App.Loc("config.glass_opacity"), ref window)) // 窗口不透明度
         {
             _configuration.GlassOpacity = window;
             UiGlass.Opacity = window;
         }
 
         var panel = _configuration.GlassPanelOpacity;
-        if (OpacitySlider(App.Loc("config.glass_panel_opacity"), ref panel)) // 浮层不透明度
+        if (OpacitySlider("iface-glass-panel", App.Loc("config.glass_panel_opacity"), ref panel)) // 浮层不透明度
         {
             _configuration.GlassPanelOpacity = panel;
             UiGlass.PanelOpacity = panel;
         }
 
         var card = _configuration.GlassCardOpacity;
-        if (OpacitySlider(App.Loc("config.glass_card_opacity"), ref card)) // 卡片不透明度
+        if (OpacitySlider("iface-glass-card", App.Loc("config.glass_card_opacity"), ref card)) // 卡片不透明度
         {
             _configuration.GlassCardOpacity = card;
             UiGlass.CardOpacity = card;
         }
 
         var blur = Math.Clamp(_configuration.GlassBlur, 0f, UiGlass.MaxBlur);
-        if (UiInput.SliderFloat(App.Loc("config.glass_blur"), ref blur, 0f, UiGlass.MaxBlur, "%.1f")) // 模糊程度
+        if (SettingRow.SliderFloat("iface-glass-blur", App.Loc("config.glass_blur"), ref blur, 0f, UiGlass.MaxBlur, "%.1f",
+                description: App.Loc("config.glass_blur_hint"))) // 模糊程度
         {
             _configuration.GlassBlur = blur;
             UiGlass.Blur = blur;
         }
-
         if (ImGui.IsItemDeactivatedAfterEdit())
             _configuration.Save(_pluginInterface);
-        UiTooltip.ForLast(App.Loc("config.glass_blur_hint")); // 0 为仅半透明不模糊；数值越大，背景扩散越明显。
 
+        UiLayout.Spacer();
         if (ScaledButton.Draw(_glassResetLabel))
         {
             _configuration.GlassOpacity = UiGlass.WindowSurfaceAlpha;
@@ -270,42 +309,35 @@ internal sealed class InterfaceModule : IModule
 
     private void DrawDockIconSize()
     {
-        var label = App.Loc("config.dock_icon_size"); // 悬浮图标大小
-        var reset = App.Loc("config.dock_icon_reset"); // 重置大小
-        var style = ImGui.GetStyle();
-        var scale = ImGuiHelpers.GlobalScale;
-        var reserved = ImGui.CalcTextSize(label).X + ImGui.CalcTextSize(reset).X
-            + style.ItemInnerSpacing.X + style.ItemSpacing.X + 2f * style.FramePadding.X;
-        var width = (ImGui.GetContentRegionAvail().X - reserved) / scale;
         var size = _configuration.DockIconSize;
-        using (UiLayout.WithItemWidth(Math.Clamp(width, 100f, ComboWidth)))
+        if (SettingRow.SliderInt(
+                "iface-dock-size",
+                App.Loc("config.dock_icon_size"), // 悬浮图标大小
+                ref size,
+                Configuration.MinDockIconSize,
+                Configuration.MaxDockIconSize,
+                description: App.Loc("config.dock_icon_size_hint"),
+                onReset: size != Configuration.DefaultDockIconSize
+                    ? () => { _configuration.DockIconSize = Configuration.DefaultDockIconSize; _configuration.Save(_pluginInterface); }
+                    : null,
+                resetTooltip: App.Loc("config.dock_icon_reset"))) // 重置大小
         {
-            if (UiInput.SliderInt(label, ref size, Configuration.MinDockIconSize, Configuration.MaxDockIconSize))
-                _configuration.DockIconSize = size;
-            if (ImGui.IsItemDeactivatedAfterEdit())
-                _configuration.Save(_pluginInterface);
-            UiTooltip.ForLast(App.Loc("config.dock_icon_size_hint")); // 主窗口收起后的悬浮图标大小（Ctrl + 左键可输入数值）。
+            _configuration.DockIconSize = size;
         }
-
-        if (width >= 100f)
-            ImGui.SameLine();
-        if (ScaledButton.Draw(reset))
-        {
-            _configuration.DockIconSize = Configuration.DefaultDockIconSize;
+        if (ImGui.IsItemDeactivatedAfterEdit())
             _configuration.Save(_pluginInterface);
-        }
     }
 
     // 一条不透明度滑杆（按百分比显示）：拖动时当帧生效，松手才落盘。返回这一帧值是否变了。
-    private bool OpacitySlider(string label, ref float value)
+    private bool OpacitySlider(string id, string label, ref float value)
     {
         var percent = Math.Clamp(value, UiGlass.MinOpacity, 1f) * 100f;
-        var changed = UiInput.SliderFloat(label, ref percent, UiGlass.MinOpacity * 100f, 100f, "%.0f%%");
+        var changed = SettingRow.SliderFloat(id, label, ref percent, UiGlass.MinOpacity * 100f, 100f, "%.0f%%",
+            description: App.Loc("config.glass_opacity_hint")); // 数值越低越透明；文字看不清时可适当调高。
         if (changed)
             value = percent / 100f;
         if (ImGui.IsItemDeactivatedAfterEdit())
             _configuration.Save(_pluginInterface);
-        UiTooltip.ForLast(App.Loc("config.glass_opacity_hint")); // 数值越低越透明；文字看不清时可适当调高。
         return changed;
     }
 
@@ -411,6 +443,95 @@ internal sealed class InterfaceModule : IModule
         var current = _configuration.StatusCapsule ?? new StatusCapsuleSettings();
         _configuration.StatusCapsule = mutateSettings(current).Normalize();
         _configuration.Save(_pluginInterface);
+    }
+
+    // 坦克支援减热键栏：启用、外观、位置与 7 个槽位键位，四坦共用一份配置。
+    private void DrawTankSupportSection()
+    {
+        var settings = _configuration.TankSupportBar ??= new TankSupportBarSettings();
+        settings.Normalize();
+
+        UiText.Label(App.Loc("interface.tank_support_section")); // 支援减热键栏
+        UiText.Wrapped(App.Loc("interface.tank_support_hint")); // 为四个坦克职业显示小队 2–8 号位的支援技能；四个职业共用同一套布局与热键。
+
+        var enabled = settings.Enabled;
+        if (ConfigCheckbox.Draw(App.Loc("interface.tank_support_enable"), ref enabled)) // 显示支援减热键栏
+        {
+            settings.Enabled = enabled;
+            _configuration.Save(_pluginInterface);
+        }
+        UiTooltip.ForLast(App.Loc("interface.tank_support_enable_hint")); // 仅在骑士、战士、暗黑骑士、绝枪战士且非 PvP 时显示。
+
+        var iconSize = settings.IconSize;
+        if (UiInput.SliderFloat($"{App.Loc("interface.tank_support_icon_size")}##ts-icon-size", ref iconSize,
+                TankSupportBarSettings.MinIconSize, TankSupportBarSettings.MaxIconSize, "%.0f")) // 图标大小
+            settings.IconSize = iconSize;
+        if (ImGui.IsItemDeactivatedAfterEdit())
+            _configuration.Save(_pluginInterface);
+
+        var locked = settings.Locked;
+        if (ConfigCheckbox.Draw(App.Loc("interface.tank_support_lock"), ref locked)) // 锁定位置
+        {
+            settings.Locked = locked;
+            _configuration.Save(_pluginInterface);
+        }
+
+        var background = settings.BackgroundAlpha * 100f;
+        if (UiInput.SliderFloat($"{App.Loc("interface.tank_support_background")}##ts-background-alpha", ref background,
+                0f, 100f, "%.0f%%")) // 背景不透明度
+            settings.BackgroundAlpha = Math.Clamp(background / 100f, 0f, 1f);
+        if (ImGui.IsItemDeactivatedAfterEdit())
+            _configuration.Save(_pluginInterface);
+
+        if (ScaledButton.Draw($"{App.Loc("interface.tank_support_reset_position")}##ts-reset-position")) // 恢复默认位置
+        {
+            settings.X = null;
+            settings.Y = null;
+            _configuration.Save(_pluginInterface);
+        }
+        UiTooltip.ForLast(App.Loc("interface.tank_support_reset_hint")); // 回到屏幕左侧的默认位置。
+
+        UiText.Label(App.Loc("interface.tank_support_bindings")); // 槽位热键
+        UiText.Wrapped(App.Loc("interface.tank_support_bindings_hint")); // 四个坦克共用；录制时按 Esc 取消。
+
+        for (var i = 0; i < TankSupportBarSettings.SlotCount; i++)
+        {
+            var slot = (byte)(TankSupportBarSettings.FirstSlot + i);
+            using (ImRaii.PushId($"ts-bind-{slot}"))
+            {
+                UiText.Label(App.Loc("interface.tank_support_slot", slot)); // {0} 号位
+                ImGui.SameLine();
+                var recording = _tankSupport is { IsRecording: true } && _tankSupport.RecordingSlot == slot;
+                var chord = settings.GetChord(i);
+                var text = recording
+                    ? App.Loc("interface.tank_support_recording") // 等待输入…
+                    : chord.KeyCode > 0
+                        ? HotkeyFormatter.Describe(chord)
+                        : App.Loc("interface.tank_support_unbound"); // 未绑定
+                if (chord.KeyCode > 0 || recording)
+                    UiText.Label(text);
+                else
+                    UiText.Disabled(text);
+                ImGui.SameLine();
+                var recordLabel = (recording
+                    ? App.Loc("interface.tank_support_cancel") // 取消
+                    : App.Loc("interface.tank_support_bind")) // 录制
+                    + $"##ts-record-{slot}";
+                if (_tankSupport is not null && ScaledButton.Draw(recordLabel, 64f, 26f))
+                {
+                    if (recording)
+                        _tankSupport.CancelRecording();
+                    else
+                        _tankSupport.BeginRecording(slot);
+                }
+                ImGui.SameLine();
+                if (ScaledButton.Draw(App.Loc("interface.tank_support_clear") + $"##ts-clear-{slot}", 56f, 26f)) // 清除
+                {
+                    settings.ClearBinding(i);
+                    _configuration.Save(_pluginInterface);
+                }
+            }
+        }
     }
 
     // ACR 外观样式：外观页「恢复默认样式」与新建 ACR 从这里取值；刷新按钮会覆盖当前已加载的 ACR。

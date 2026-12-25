@@ -7,6 +7,8 @@ using AEAssist4.Config;
 using AEAssist4.Framework;
 using AEAssist4.Framework.Di;
 using AEAssist4.Framework.Log;
+using AEAssist4.Framework.MemApi;
+using AEAssist4.Framework.Services;
 using Dalamud.Plugin;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -29,6 +31,10 @@ public sealed class TimelineRepositoryService : IDisposable
 
     private readonly Configuration _configuration;
     private readonly IDalamudPluginInterface _pluginInterface;
+    private readonly TimelineSessionCoordinator? _timelineCoordinator;
+    private readonly FrameworkDispatcher? _dispatcher;
+    private readonly IMemApiAura? _aura;
+    private readonly Action? _onRepositoriesChanged;
     private readonly HttpClient _http;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly object _gate = new();
@@ -43,8 +49,20 @@ public sealed class TimelineRepositoryService : IDisposable
     public TimelineRepositoryService(
         Configuration configuration,
         IDalamudPluginInterface pluginInterface,
-        RuntimePathLayout pathLayout)
-        : this(configuration, pluginInterface, pathLayout.TimelinesDirectory, pathLayout.BundledTimelinesDirectory, null)
+        RuntimePathLayout pathLayout,
+        TimelineSessionCoordinator? timelineCoordinator = null,
+        FrameworkDispatcher? dispatcher = null,
+        IMemApiAura? aura = null)
+        : this(
+            configuration,
+            pluginInterface,
+            pathLayout.TimelinesDirectory,
+            pathLayout.BundledTimelinesDirectory,
+            handler: null,
+            timelineCoordinator: timelineCoordinator,
+            dispatcher: dispatcher,
+            aura: aura,
+            onRepositoriesChanged: null)
     {
     }
 
@@ -63,9 +81,36 @@ public sealed class TimelineRepositoryService : IDisposable
         string timelinesRoot,
         string? bundledTimelinesRoot,
         HttpMessageHandler? handler)
+        : this(
+            configuration,
+            pluginInterface,
+            timelinesRoot,
+            bundledTimelinesRoot,
+            handler,
+            timelineCoordinator: null,
+            dispatcher: null,
+            aura: null,
+            onRepositoriesChanged: null)
+    {
+    }
+
+    internal TimelineRepositoryService(
+        Configuration configuration,
+        IDalamudPluginInterface pluginInterface,
+        string timelinesRoot,
+        string? bundledTimelinesRoot,
+        HttpMessageHandler? handler,
+        TimelineSessionCoordinator? timelineCoordinator,
+        FrameworkDispatcher? dispatcher,
+        IMemApiAura? aura,
+        Action? onRepositoriesChanged)
     {
         _configuration = configuration;
         _pluginInterface = pluginInterface;
+        _timelineCoordinator = timelineCoordinator;
+        _dispatcher = dispatcher;
+        _aura = aura;
+        _onRepositoriesChanged = onRepositoriesChanged;
         _configuration.CombatRoutine.TimelineRepositorySources ??= [];
         TimelinesRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(timelinesRoot));
         if (!string.IsNullOrWhiteSpace(bundledTimelinesRoot))
@@ -187,25 +232,74 @@ public sealed class TimelineRepositoryService : IDisposable
     /// <summary>卸载本地第三方仓库目录（官方 <c>_baseline</c> 与无清单目录拒绝）。</summary>
     public bool Uninstall(string repositoryId)
     {
-        if (!TimelineRepositoryInstaller.Uninstall(TimelinesRoot, repositoryId))
+        if (string.IsNullOrWhiteSpace(repositoryId))
             return false;
 
-        CoreLogger.Info($"Uninstalled timeline repository '{repositoryId}'.");
-
-        List<KeyValuePair<string, TimelineProbeResult>> affected;
         lock (_gate)
         {
-            affected = [.. _probes.Where(pair => string.Equals(pair.Value.RepositoryId, repositoryId, StringComparison.OrdinalIgnoreCase))];
+            if (_disposed)
+                return false;
+
+            if (!_inFlightInstalls.Add(repositoryId))
+            {
+                CoreLogger.Warning($"Ignored uninstall request for timeline repository '{repositoryId}': an installation or uninstall is already in progress.");
+                return false;
+            }
         }
 
-        foreach (var pair in affected)
+        try
         {
-            SetState(pair.Key, TimelineRepositoryState.Ready, pair.Value.Manifest,
-                localVersion: null, installed: false, hasUpdate: false, error: null);
+            if (!TimelineRepositoryInstaller.Uninstall(TimelinesRoot, repositoryId))
+                return false;
+
+            CoreLogger.Info($"Uninstalled timeline repository '{repositoryId}'.");
+
+            List<KeyValuePair<string, TimelineProbeResult>> affected;
+            bool disposed;
+            lock (_gate)
+            {
+                disposed = _disposed;
+                affected = [.. _probes.Where(pair => string.Equals(pair.Value.RepositoryId, repositoryId, StringComparison.OrdinalIgnoreCase))];
+            }
+
+            foreach (var pair in affected)
+            {
+                SetState(pair.Key, TimelineRepositoryState.Ready, pair.Value.Manifest,
+                    localVersion: null, installed: false, hasUpdate: false, error: null);
+            }
+
+            if (!disposed)
+            {
+                RefreshLocalVersions();
+                NotifyRepositoriesChanged();
+            }
+
+            return true;
+        }
+        finally
+        {
+            lock (_gate)
+                _inFlightInstalls.Remove(repositoryId);
+        }
+    }
+
+    private void NotifyRepositoriesChanged()
+    {
+        if (_onRepositoriesChanged is not null)
+        {
+            _onRepositoriesChanged();
+            return;
         }
 
-        RefreshLocalVersions();
-        return true;
+        if (_timelineCoordinator is null || _dispatcher is null)
+            return;
+
+        _dispatcher.Post(() =>
+        {
+            // 仅在脱战状态自动重载候选列表，避免打断正在进行的战斗时间轴。
+            if (_aura?.IsInCombat() != true)
+                _timelineCoordinator.Reload();
+        });
     }
 
     /// <summary>本地仓库目录（未安装时仍返回预期路径，供界面展示）。</summary>
@@ -280,13 +374,31 @@ public sealed class TimelineRepositoryService : IDisposable
         if (_disposed || string.IsNullOrWhiteSpace(url))
             return false;
 
+        CancellationToken shutdownToken;
+        lock (_gate)
+        {
+            if (_disposed)
+                return false;
+            try
+            {
+                shutdownToken = _shutdown.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdownToken);
+        var effectiveToken = linkedCts.Token;
+
         TimelineProbeResult? probe;
         lock (_gate)
             _probes.TryGetValue(url, out probe);
 
         if (probe is null)
         {
-            if (!await ProbeSourceAsync(url, cancellationToken).ConfigureAwait(false))
+            if (!await ProbeSourceAsync(url, effectiveToken).ConfigureAwait(false))
                 return false;
 
             lock (_gate)
@@ -298,6 +410,9 @@ public sealed class TimelineRepositoryService : IDisposable
 
         lock (_gate)
         {
+            if (_disposed)
+                return false;
+
             if (!_inFlightInstalls.Add(probe.RepositoryId))
             {
                 CoreLogger.Warning($"Ignored duplicate timeline repository install for '{probe.RepositoryId}': installation already in progress.");
@@ -307,7 +422,7 @@ public sealed class TimelineRepositoryService : IDisposable
 
         try
         {
-            return await InstallCoreAsync(url, probe, cancellationToken).ConfigureAwait(false);
+            return await InstallCoreAsync(url, probe, effectiveToken).ConfigureAwait(false);
         }
         finally
         {
@@ -362,6 +477,7 @@ public sealed class TimelineRepositoryService : IDisposable
                     hasUpdate: false,
                     error: null);
                 RefreshLocalVersions();
+                NotifyRepositoriesChanged();
                 return true;
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested && IsTransientOrFormatError(ex))
@@ -549,24 +665,7 @@ public sealed class TimelineRepositoryService : IDisposable
     }
 
     internal static bool IsNewerVersion(string? remote, string? local)
-    {
-        if (string.IsNullOrWhiteSpace(remote))
-            return false;
-
-        if (string.IsNullOrWhiteSpace(local))
-            return true;
-
-        if (string.Equals(remote.Trim(), local.Trim(), StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        if (Version.TryParse(remote.Trim().TrimStart('v', 'V'), out var remoteVersion)
-            && Version.TryParse(local.Trim().TrimStart('v', 'V'), out var localVersion))
-        {
-            return remoteVersion > localVersion;
-        }
-
-        return true;
-    }
+        => AcrRepositoryManifest.IsNewerVersion(remote, local);
 
     private static bool IsTransientOrFormatError(Exception ex)
         => ex is HttpRequestException or TaskCanceledException or IOException or InvalidDataException or JsonException;

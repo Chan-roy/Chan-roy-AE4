@@ -10,6 +10,8 @@ public readonly struct EncounterActor
     public ulong EntityId { get; init; }
     /// <summary>实体 DataId。</summary>
     public uint DataId { get; init; }
+    /// <summary>BattleNpc 名称 ID（BNpcName 表行号）。</summary>
+    public uint BattleNpcNameId { get; init; }
     /// <summary>阵营分类。</summary>
     public CombatEntityCategory Category { get; init; }
     /// <summary>三维世界坐标（雅尔姆）。</summary>
@@ -46,6 +48,8 @@ public readonly struct EncounterActor
     public ulong CastTargetId { get; init; }
     /// <summary>咏唱地面目标 XZ 坐标。</summary>
     public Vector2 CastLocationXZ { get; init; }
+    /// <summary>是否显式提供了咏唱地面目标坐标（允许真实原点 <c>(0, 0)</c>）。</summary>
+    public bool HasCastLocation { get; init; }
     /// <summary>咏唱锁定朝向弧度。</summary>
     public float CastRotationRad { get; init; }
     /// <summary>当前咏唱是否可打断。</summary>
@@ -94,12 +98,14 @@ public readonly struct EncounterActor
         uint renderFlags = 0,
         uint extraParam = 0,
         byte animState1 = 0,
-        byte animState2 = 0)
+        byte animState2 = 0,
+        uint battleNpcNameId = 0)
     {
         var pos = snapshot.PositionYalms ?? Vector3.Zero;
         var castLoc = snapshot.CastLocation ?? pos;
         EntityId = snapshot.ObjectId;
         DataId = snapshot.DataId;
+        BattleNpcNameId = battleNpcNameId != 0u ? battleNpcNameId : (snapshot.BattleNpcNameId ?? 0u);
         Category = snapshot.Category;
         PositionYalms = pos;
         HitboxRadius = snapshot.HitboxRadiusYalms ?? 0f;
@@ -117,6 +123,7 @@ public readonly struct EncounterActor
         CastTotalSec = (snapshot.CastTotalMs ?? 0L) * 0.001f;
         CastTargetId = snapshot.CastTargetObjectId ?? 0UL;
         CastLocationXZ = new Vector2(castLoc.X, castLoc.Z);
+        HasCastLocation = snapshot.CastLocation.HasValue;
         CastRotationRad = snapshot.CastRotation ?? (snapshot.FacingRadians ?? 0f);
         IsCastInterruptible = snapshot.IsCastInterruptible ?? false;
         IsPlayer = snapshot.IsPlayerCharacter ?? false;

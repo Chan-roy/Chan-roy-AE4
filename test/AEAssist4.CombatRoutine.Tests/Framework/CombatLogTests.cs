@@ -305,10 +305,14 @@ public sealed class CombatLogTests : IDisposable
     [Fact]
     public void SessionsSharingALogDirectoryPreserveEachFightWhenFileNamesCollide()
     {
-        var paths = new string[3];
+        var clock = new FakeClock(100);
+        var fixedUtc = new DateTime(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc);
+        var expectedStamp = fixedUtc.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+        string[] paths = new string[3];
+        var attemptDir = Path.Combine(_tempDir, "collision");
         for (var i = 0; i < paths.Length; i++)
         {
-            using var session = new CombatLogSession(_tempDir, "1.0.0");
+            using var session = new CombatLogSession(attemptDir, "1.0.0", clock, utcNowProvider: () => fixedUtc);
             var start = CreateStartInfo(101, "SCH", 100) with { RuntimeSessionId = i + 1 };
             session.BeginFight(start);
             Assert.NotNull(session.ActiveFilePath);
@@ -316,6 +320,7 @@ public sealed class CombatLogTests : IDisposable
             session.EndFight(CombatEndReason.CombatEnded);
         }
 
+        Assert.All(paths, p => Assert.StartsWith(expectedStamp, Path.GetFileName(p), StringComparison.Ordinal));
         Assert.Distinct(paths);
         for (var i = 0; i < paths.Length; i++)
         {
@@ -329,7 +334,7 @@ public sealed class CombatLogTests : IDisposable
     }
 
     [Fact]
-    public void RetentionPolicyPrunesOldestFilesAndPreservesActiveFile()
+    public async Task RetentionPolicyPrunesOldestFilesAndPreservesActiveFile()
     {
         var clock = new FakeClock(0);
         using var session = new CombatLogSession(_tempDir, "1.0.0", clock, maxRetainedFiles: 5);
@@ -346,6 +351,7 @@ public sealed class CombatLogTests : IDisposable
         }
 
         Assert.True(session.IsFightActive);
+        await session.WaitForFlushAsync(TestContext.Current.CancellationToken);
         var retained = Directory.GetFiles(session.CombatsDirectory, "*.jsonl")
             .Select(Path.GetFileName)
             .OrderBy(static n => n, StringComparer.Ordinal)
@@ -574,11 +580,19 @@ public sealed class CombatLogTests : IDisposable
         Assert.True(packRes.Ok);
         Assert.Null(packRes.Error);
         var packPsi = Assert.Single(captured);
-        Assert.Equal("cmd.exe", packPsi.FileName);
+        Assert.Equal("powershell.exe", packPsi.FileName);
         Assert.False(packPsi.UseShellExecute);
         Assert.True(packPsi.CreateNoWindow);
-        Assert.Contains(Path.GetFullPath(runtimeScript), packPsi.Arguments, StringComparison.Ordinal);
-        Assert.Contains($"--log-dir \"{logDir}\" --count 15 --select --no-pause", packPsi.Arguments, StringComparison.Ordinal);
+        Assert.Equal(Path.GetFullPath(runtimeScript), packPsi.Environment["AE_SELF_PATH"]);
+        Assert.Equal("6", packPsi.Environment["AE_ARGC"]);
+        Assert.Equal("--log-dir", packPsi.Environment["AE_ARG_0"]);
+        Assert.Equal(logDir, packPsi.Environment["AE_ARG_1"]);
+        Assert.Equal("--count", packPsi.Environment["AE_ARG_2"]);
+        Assert.Equal("15", packPsi.Environment["AE_ARG_3"]);
+        Assert.Equal("--select", packPsi.Environment["AE_ARG_4"]);
+        Assert.Equal("--no-pause", packPsi.Environment["AE_ARG_5"]);
+        Assert.Contains("-Command", packPsi.ArgumentList);
+        Assert.DoesNotContain(Path.GetFullPath(runtimeScript), packPsi.Arguments, StringComparison.Ordinal);
 
         var missingRes = launcher.LaunchPackRecentLogs(logDir, Path.Combine(_tempDir, "empty"), null);
         Assert.False(missingRes.Ok);

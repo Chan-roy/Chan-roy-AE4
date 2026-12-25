@@ -23,7 +23,8 @@ namespace AEAssist4.Framework.MemApi;
     Justification = "RMIWalk hook executes on the game main thread; no background threads or blocking waits are used.")]
 internal sealed unsafe class MemApiMovement(
     IGameInteropProvider interop,
-    IObjectTable objectTable) : IMemApiMovement, IDisposable
+    IObjectTable objectTable,
+    IFramework? framework = null) : IMemApiMovement, IDisposable
 {
     // FFXIV 角色基础移动速度常量（雅尔姆/秒）。
     private const float BaseRunSpeedYalms = 6.0f;
@@ -48,14 +49,14 @@ internal sealed unsafe class MemApiMovement(
 
     private Hook<RmiWalkDelegate>? _rmiWalkHook;
     private bool _rmiWalkAttempted;
-    private bool _overrideActive;
-    private bool _userManualInputInHook;
+    private volatile bool _overrideActive;
+    private volatile bool _userManualInputInHook;
     private Vector3? _desiredDirection;
     private Vector3? _desiredDestination;
     private Vector2 _smoothedWorldDir;
     private bool _hasSmoothedWorldDir;
     private float _arrivalToleranceYalms = 0.3f;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     // 水平方向平滑阈值：小于 ~1.5° 视为墙体微抖直接忽略，大于 45° 立即吸附以保证闪避与急转响应。
     private const float DirectionDeadbandCos = 0.99965f;
@@ -153,8 +154,11 @@ internal sealed unsafe class MemApiMovement(
         ClearOverrideState();
 
         // Hook 禁用统一在主线程外部执行，绝不在 OnRmiWalk Detour 栈内自禁。
-        if (_rmiWalkHook is { IsEnabled: true })
-            _rmiWalkHook.Disable();
+        if ((framework is null || framework.IsInFrameworkUpdateThread)
+            && Volatile.Read(ref _rmiWalkHook) is { IsEnabled: true } hook)
+        {
+            hook.Disable();
+        }
     }
 
     public bool TryJump()
@@ -221,21 +225,25 @@ internal sealed unsafe class MemApiMovement(
 
         try
         {
-            if (InputManager.StaticAddressPointers.pInstance != null
-                && InputManager.MemberFunctionPointers.GetInputStatus != null)
+            if (InputManager.MemberFunctionPointers.IsAutoRunning != null
+                && InputManager.IsAutoRunning())
+            {
+                return true;
+            }
+
+            if (InputManager.StaticAddressPointers.pInstance != null)
             {
                 var input = InputManager.Instance();
-                if (input != null)
-                {
-                    if (input->GetInputStatus(InputCode.MOVE_FORE)
+                if (input != null
+                    && InputManager.MemberFunctionPointers.GetInputStatus != null
+                    && (input->GetInputStatus(InputCode.MOVE_FORE)
                         || input->GetInputStatus(InputCode.MOVE_BACK)
                         || input->GetInputStatus(InputCode.MOVE_LEFT)
                         || input->GetInputStatus(InputCode.MOVE_RIGHT)
                         || input->GetInputStatus(InputCode.MOVE_STRIFE_L)
-                        || input->GetInputStatus(InputCode.MOVE_STRIFE_R))
-                    {
-                        return true;
-                    }
+                        || input->GetInputStatus(InputCode.MOVE_STRIFE_R)))
+                {
+                    return true;
                 }
             }
 
@@ -320,13 +328,9 @@ internal sealed unsafe class MemApiMovement(
     {
         if (_disposed)
             return;
-        Stop();
         _disposed = true;
-        if (_rmiWalkHook is not null)
-        {
-            _rmiWalkHook.Dispose();
-            _rmiWalkHook = null;
-        }
+        ClearOverrideState();
+        Interlocked.Exchange(ref _rmiWalkHook, null)?.Dispose();
     }
 
     private void ClearOverrideState()
@@ -348,13 +352,13 @@ internal sealed unsafe class MemApiMovement(
         }
 
         _overrideActive = true;
-        if (_rmiWalkHook is { IsEnabled: false })
-            _rmiWalkHook.Enable();
+        if (Volatile.Read(ref _rmiWalkHook) is { IsEnabled: false } hook)
+            hook.Enable();
     }
 
     private bool EnsureRmiWalkHook()
     {
-        if (_rmiWalkHook is not null)
+        if (Volatile.Read(ref _rmiWalkHook) is not null)
             return true;
         if (_rmiWalkAttempted)
             return false;
@@ -368,7 +372,7 @@ internal sealed unsafe class MemApiMovement(
                 hook.Dispose();
                 return false;
             }
-            _rmiWalkHook = hook;
+            Volatile.Write(ref _rmiWalkHook, hook);
             return true;
         }
         catch (Exception ex)
@@ -387,17 +391,19 @@ internal sealed unsafe class MemApiMovement(
         byte* a6,
         byte bAdditiveUnk)
     {
-        var hook = _rmiWalkHook;
+        var hook = Volatile.Read(ref _rmiWalkHook);
         if (hook is null)
             return;
 
         hook.Original(self, sumLeft, sumForward, sumTurnLeft, haveBackwardOrStrafe, a6, bAdditiveUnk);
 
-        if (!_overrideActive || bAdditiveUnk != 0 || sumLeft == null || sumForward == null || sumTurnLeft == null)
+        if ((framework is not null && !framework.IsInFrameworkUpdateThread)
+            || !_overrideActive || bAdditiveUnk != 0 || sumLeft == null || sumForward == null || sumTurnLeft == null)
             return;
 
         // 仅在主移动结算通道（bAdditiveUnk == 0）注入移动，优先尊重原始手动输入。
-        var userInput = MathF.Abs(*sumLeft) > 0.01f || MathF.Abs(*sumForward) > 0.01f || MathF.Abs(*sumTurnLeft) > 0.01f;
+        // 与 IsGamepadMovementActive 统一死区口径（GamepadStickDeadzone），消除手柄微漂移在 (0.01, 0.18] 的 2.5Hz 抢占风暴。
+        var userInput = IsHookManualInputActive(*sumLeft, *sumForward, *sumTurnLeft);
         _userManualInputInHook = userInput;
         if (userInput)
             return;
@@ -482,6 +488,25 @@ internal sealed unsafe class MemApiMovement(
         return lenSq > 1e-6f ? blended / MathF.Sqrt(lenSq) : targetUnitDir;
     }
 
+    /// <summary>
+    /// 统一判定 <c>RMIWalk</c> 原始结算输出是否属于有效人工移动/转向输入；
+    /// 使用与手柄摇杆检测一致的径向死区（<see cref="GamepadStickDeadzone"/>），避免微漂移引发反复抢占。
+    /// </summary>
+    internal static bool IsHookManualInputActive(
+        float sumLeft,
+        float sumForward,
+        float sumTurnLeft,
+        float deadzone = GamepadStickDeadzone)
+    {
+        if (!float.IsFinite(sumLeft) || !float.IsFinite(sumForward) || !float.IsFinite(sumTurnLeft))
+            return false;
+
+        var threshold = float.IsFinite(deadzone) ? Math.Clamp(deadzone, 0f, 1f) : GamepadStickDeadzone;
+        var moveMagSq = (sumLeft * sumLeft) + (sumForward * sumForward);
+        return (float.IsFinite(moveMagSq) && moveMagSq > threshold * threshold)
+            || MathF.Abs(sumTurnLeft) > threshold;
+    }
+
     private bool TryComputeCameraRelativeInput(Vector3 worldDir, out float sumLeft, out float sumForward)
     {
         sumLeft = 0f;
@@ -497,27 +522,56 @@ internal sealed unsafe class MemApiMovement(
                 return false;
 
             var view = (Matrix4x4)camera->SceneCamera.ViewMatrix;
-            // 视图矩阵右轴为 (M11, M31)，前轴（相机视线水平投影）为 (-M13, -M33)。
-            var camForward = new Vector2(-view.M13, -view.M33);
-            if (camForward.LengthSquared() < 1e-6f)
-                return false;
-            camForward = Vector2.Normalize(camForward);
-            // 水平左向量（面向 camForward 时向左旋转 90 度）。
-            var camLeft = new Vector2(camForward.Y, -camForward.X);
-
-            var target = new Vector2(worldDir.X, worldDir.Z);
-            var len = target.Length();
-            if (len < 1e-6f)
-                return false;
-            target /= len;
-
-            sumForward = Math.Clamp(Vector2.Dot(target, camForward), -1f, 1f);
-            sumLeft = Math.Clamp(Vector2.Dot(target, camLeft), -1f, 1f);
-            return true;
+            return TryProjectWorldDirectionToCamera(in view, worldDir, out sumLeft, out sumForward);
         }
         catch (InvalidOperationException)
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// 经相机视图矩阵水平右轴 <c>(M11, M31)</c> 构造正交水平前/左基底并投影世界方向，
+    /// 在近垂直俯视角（前向量水平分量趋零）下依然保持数值稳定；仅在右轴退化时回退前向列。
+    /// </summary>
+    internal static bool TryProjectWorldDirectionToCamera(
+        in Matrix4x4 view,
+        Vector3 worldDir,
+        out float sumLeft,
+        out float sumForward)
+    {
+        sumLeft = 0f;
+        sumForward = 0f;
+
+        Vector2 camLeft;
+        Vector2 camForward;
+        var camRight = new Vector2(view.M11, view.M31);
+        var rightLenSq = camRight.LengthSquared();
+        if (float.IsFinite(rightLenSq) && rightLenSq >= 1e-6f)
+        {
+            camRight /= MathF.Sqrt(rightLenSq);
+            camLeft = -camRight;
+            // FFXIV 右手系 (+X 东, +Y 上, +Z 南)：Up(0,1,0) × Right(rx,0,rz) = (rz, 0, -rx)。
+            camForward = new Vector2(camRight.Y, -camRight.X);
+        }
+        else
+        {
+            camForward = new Vector2(-view.M13, -view.M33);
+            var fwdLenSq = camForward.LengthSquared();
+            if (!float.IsFinite(fwdLenSq) || fwdLenSq < 1e-6f)
+                return false;
+            camForward /= MathF.Sqrt(fwdLenSq);
+            camLeft = new Vector2(camForward.Y, -camForward.X);
+        }
+
+        var target = new Vector2(worldDir.X, worldDir.Z);
+        var lenSq = target.LengthSquared();
+        if (!float.IsFinite(lenSq) || lenSq < 1e-6f)
+            return false;
+        target /= MathF.Sqrt(lenSq);
+
+        sumForward = Math.Clamp(Vector2.Dot(target, camForward), -1f, 1f);
+        sumLeft = Math.Clamp(Vector2.Dot(target, camLeft), -1f, 1f);
+        return true;
     }
 }

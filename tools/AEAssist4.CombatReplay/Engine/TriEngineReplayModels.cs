@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using AEAssist4.CombatReplay.Evaluation;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Mechanics;
 using AEAssist4.CombatReplay.Data;
@@ -16,7 +17,7 @@ public enum AdjudicationMode : byte
 }
 
 /// <summary>三引擎无伤害闭环回放配置。</summary>
-public sealed class TriEngineReplayOptions
+public sealed record TriEngineReplayOptions
 {
     /// <summary>期望测试的替身职业（留空则自动沿用所选 0 死亡目标职业）。</summary>
     public JobId? RequestedJobId { get; init; }
@@ -36,8 +37,11 @@ public sealed class TriEngineReplayOptions
     /// <summary>是否启用 Timeline 职业对策引擎（需要提供副本/职业轴文件）。</summary>
     public bool EnableTimeline { get; init; } = true;
 
-    /// <summary>ACR 包 DLL 目录（如 <c>Output/Release/ACR</c>）。</summary>
+    /// <summary>ACR 包 DLL 目录（如 <c>Output/Release/ACR</c> 或用户可写外部 ACR 目录）。</summary>
     public string? AcrDirectory { get; init; }
+
+    /// <summary>可选内置只读 ACR 根目录（当 <see cref="AcrDirectory"/> 为用户目录时作为底座，用户同名包优先覆盖）。</summary>
+    public string? BundledAcrDirectory { get; init; }
 
     /// <summary>可选指定 ACR RotationId（如 <c>AEAssist.ACR.PictomancerAI</c>）。</summary>
     public string? RotationId { get; init; }
@@ -56,13 +60,6 @@ public sealed class TriEngineReplayOptions
 
     /// <summary>副本纯数据目录（默认自动探测 <c>data/duties</c>）。</summary>
     public string? DutiesDirectory { get; init; }
-
-    /// <summary>兼容旧参数的目录别名（等同于 <see cref="DutiesDirectory"/>）。</summary>
-    public string? PacksDirectory
-    {
-        get => DutiesDirectory;
-        init => DutiesDirectory = value;
-    }
 
     /// <summary>可选用户覆写脚本目录（仅服务端受控传入）。</summary>
     public string? CustomScriptPath { get; init; }
@@ -498,4 +495,8 @@ public sealed class TriEngineReplayReport
     /// <summary>含 HumanGhost 双影姿态的 2D 回放帧轨迹。</summary>
     [JsonPropertyName("frames")]
     public IReadOnlyList<TriReplayFrameSnapshot> Frames { get; init; } = [];
+
+    /// <summary>统一四轴自动化评测报告（机制零失误、输出保持、极速转火、移动精简与位移收益）。</summary>
+    [JsonPropertyName("fourAxisReport")]
+    public FourAxisEvaluationReport? FourAxisReport { get; init; }
 }

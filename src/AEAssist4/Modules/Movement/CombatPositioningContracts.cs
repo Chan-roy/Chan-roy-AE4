@@ -18,6 +18,25 @@ public readonly record struct CombatPositioningDutyContext(
     public static CombatPositioningDutyContext None => default;
 }
 
+/// <summary>
+/// 机制避险模块当前帧的平面控制上下文（零分配值类型），
+/// 供 <see cref="CombatPositioningController"/> 判定礼让平面机制站位还是主导 3D 走廊/LoS 寻路。
+/// </summary>
+public readonly record struct CombatPositioningMechanicsContext(
+    bool IsControlMovementEnabled,
+    bool IsMicroActivelyDriving,
+    bool IsBossEngaged,
+    bool HasActiveBoundedArena,
+    bool HasActivePlanarGoal)
+{
+    /// <summary>机制未接管移动时的空上下文。</summary>
+    public static CombatPositioningMechanicsContext None => default;
+
+    /// <summary>机制避险当前是否已进入首领平面控制态（首领已交战或有界首领场地已门控生效）。</summary>
+    public bool IsPlanarBossControlActive =>
+        IsControlMovementEnabled && (IsBossEngaged || HasActiveBoundedArena);
+}
+
 /// <summary>战斗循环上报的超距或视线受阻反馈（零分配值类型）。</summary>
 public readonly record struct CombatPositioningRangeFeedback(
     ulong TargetObjectId,
@@ -29,6 +48,22 @@ public readonly record struct CombatPositioningRangeFeedback(
     public static CombatPositioningRangeFeedback None => default;
 }
 
+/// <summary>战斗走位专用 Navex 控制器的只读执行回执（零分配值类型）。</summary>
+public readonly record struct CombatPositioningNavexFeedback(
+    MacroNavigationStatus Status,
+    int ConsecutiveFailures,
+    Vector3? CurrentDestination)
+{
+    /// <summary>空回执。</summary>
+    public static CombatPositioningNavexFeedback None => default;
+
+    /// <summary>当前是否处于寻路失败、卡死中止或仅到达吸附短停点的不可达态。</summary>
+    public bool HasPathFailure => ConsecutiveFailures > 0
+        && Status is MacroNavigationStatus.Failed
+            or MacroNavigationStatus.PartialArrived
+            or MacroNavigationStatus.StuckAborted;
+}
+
 /// <summary>战斗内走位与接敌请求（仲裁优先级严格位于微观避险与宏观寻路之间）。</summary>
 public readonly record struct CombatPositioningRequest(
     bool IsActive,
@@ -36,10 +71,15 @@ public readonly record struct CombatPositioningRequest(
     float ArrivalToleranceYalms,
     bool PreferNavex,
     bool RequireCastProtection,
-    string Reason)
+    string Reason,
+    bool SuppressMacroFallback = false)
 {
-    /// <summary>空请求。</summary>
-    public static CombatPositioningRequest None => new(false, Vector3.Zero, 0f, false, false, string.Empty);
+    /// <summary>空请求（允许下层宏观寻路接管）。</summary>
+    public static CombatPositioningRequest None => new(false, Vector3.Zero, 0f, false, false, string.Empty, false);
+
+    /// <summary>原地保持战斗站位并抑制仲裁器穿透至下层宏观寻路（用于已到位、停稳锁或接敌环被 AoE 封锁）。</summary>
+    public static CombatPositioningRequest HoldPosition(string reason) =>
+        new(false, Vector3.Zero, 0f, false, false, reason, SuppressMacroFallback: true);
 }
 
 /// <summary>战斗走位控制器最近一次评估的零分配诊断快照（供 Debug RPC 与边缘日志观测）。</summary>

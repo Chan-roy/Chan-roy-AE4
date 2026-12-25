@@ -55,6 +55,8 @@ public sealed class EncounterWorldTracker
     public int TrackedCount => _trackedCount;
     /// <summary>最近一帧状态缓冲是否发生截断。</summary>
     public bool LastStatusOverflowed { get; private set; }
+    /// <summary>最近一帧实体缓冲是否发生截断。</summary>
+    public bool LastEntityOverflowed { get; private set; }
     /// <summary>会话首帧基准毫秒时间戳（0 表示尚未初始化）。</summary>
     public long SessionOriginMs => _sessionOriginMs;
     /// <summary>最近一帧场内实体切片。</summary>
@@ -121,6 +123,7 @@ public sealed class EncounterWorldTracker
         _lastStatusCount = statusCount;
 
         var entities = frame.Entities.Span;
+        LastEntityOverflowed = entities.Length > MaxTrackedEntities;
         var targetId = frame.CurrentTarget.ObjectId ?? frame.Player.CurrentTargetObjectId ?? 0UL;
         var actorCount = 0;
         var hasPrimaryBoss = false;
@@ -319,7 +322,16 @@ public sealed class EncounterWorldTracker
             {
                 var caster = ResolveActorOrStub(ev.ActorObjectId, in playerActor, actorCount, partyCount);
                 var locXZ = ev.EffectPositionYalms is { } ep ? new System.Numerics.Vector2(ep.X, ep.Z) : caster.PosXZ;
-                var cast = new ActorCastInfo { ActionId = ev.ActionId, TargetEntityId = ev.TargetObjectId ?? 0UL, LocationXZ = locXZ, RotationRad = caster.FacingRad, StartSec = evSec, EndSec = evSec };
+                var cast = new ActorCastInfo
+                {
+                    ActionId = ev.ActionId,
+                    TargetEntityId = ev.TargetObjectId ?? 0UL,
+                    LocationXZ = locXZ,
+                    HasLocation = ev.EffectPositionYalms.HasValue,
+                    RotationRad = caster.FacingRad,
+                    StartSec = evSec,
+                    EndSec = evSec
+                };
                 module.DispatchEventCast(in caster, in cast, evSec);
                 break;
             }
@@ -414,21 +426,39 @@ public sealed class EncounterWorldTracker
 
     private ActorStatusEvent BuildStatusEvent(ulong targetId, ulong sourceId, uint statusId, uint auxiliaryValue, int statusCount)
     {
+        var fallbackIdx = -1;
         for (var i = 0; i < statusCount; i++)
         {
             ref readonly var s = ref _statusesScratch[i];
-            if (s.TargetEntityId == targetId && s.StatusId == statusId)
+            if (s.TargetEntityId != targetId || s.StatusId != statusId)
+                continue;
+            if (sourceId != 0UL && s.SourceEntityId == sourceId)
             {
                 return new ActorStatusEvent
                 {
                     StatusId = statusId,
-                    SourceEntityId = s.SourceEntityId != 0UL ? s.SourceEntityId : sourceId,
+                    SourceEntityId = s.SourceEntityId,
                     RemainingSec = s.RemainingSec,
                     Stacks = s.Stacks,
                     ExtraParam = s.ExtraParam,
                     CanDispel = s.CanDispel
                 };
             }
+            if (fallbackIdx < 0)
+                fallbackIdx = i;
+        }
+        if (fallbackIdx >= 0)
+        {
+            ref readonly var s = ref _statusesScratch[fallbackIdx];
+            return new ActorStatusEvent
+            {
+                StatusId = statusId,
+                SourceEntityId = s.SourceEntityId != 0UL ? s.SourceEntityId : sourceId,
+                RemainingSec = s.RemainingSec,
+                Stacks = s.Stacks,
+                ExtraParam = s.ExtraParam,
+                CanDispel = s.CanDispel
+            };
         }
         return new ActorStatusEvent { StatusId = statusId, SourceEntityId = sourceId, Stacks = (byte)(auxiliaryValue & 0xFFu), ExtraParam = (ushort)(auxiliaryValue & 0xFFFFu) };
     }
@@ -436,18 +466,24 @@ public sealed class EncounterWorldTracker
     private static ActorCastInfo BuildCastInfo(in EncounterActor caster, in CombatEvent ev, float evSec, bool isFinished)
     {
         var sameCast = caster.IsCasting && caster.CastActionId == ev.ActionId;
+        var hasLoc = ev.EffectPositionYalms.HasValue || (sameCast && caster.HasCastLocation);
         var locXZ = ev.EffectPositionYalms is { } ep
             ? new System.Numerics.Vector2(ep.X, ep.Z)
             : (sameCast ? caster.CastLocationXZ : caster.PosXZ);
-        var durationSec = isFinished ? 0f : (sameCast && caster.CastRemainingSec > 0f ? caster.CastRemainingSec : (sameCast && caster.CastTotalSec > 0f ? caster.CastTotalSec : 3.0f));
+        var durationSec = isFinished
+            ? 0f
+            : (sameCast && caster.CastRemainingSec > 0f
+                ? caster.CastRemainingSec
+                : (sameCast && caster.CastTotalSec > 0f ? caster.CastTotalSec : 0f));
         return new ActorCastInfo
         {
             ActionId = ev.ActionId,
             TargetEntityId = ev.TargetObjectId ?? (sameCast ? caster.CastTargetId : 0UL),
             LocationXZ = locXZ,
+            HasLocation = hasLoc,
             RotationRad = sameCast ? caster.CastRotationRad : caster.FacingRad,
             StartSec = evSec,
-            EndSec = evSec + durationSec,
+            EndSec = durationSec > 0f ? evSec + durationSec : 0f,
             IsInterruptible = sameCast && caster.IsCastInterruptible
         };
     }

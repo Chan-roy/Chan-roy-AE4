@@ -156,7 +156,7 @@ internal sealed class MemApiCombatFrameSnapshotSource(
         return new PlayerSnapshot(player.EntityId, jobId, player.Level, player.Position, player.Rotation,
             player.CurrentHp, player.MaxHp, player.CurrentMp, player.MaxMp, isMoving, cast?.IsCasting,
             CastingActionId(cast), CastRemainingMs(cast, local: true),
-            player.CurrentHp == 0, condition[ConditionFlag.InCombat], player.TargetObject?.EntityId)
+            player.CurrentHp == 0, condition[ConditionFlag.InCombat], targetManager.Target?.EntityId)
         {
             Role = ToJobRole(jobId, MemApiCombat.ReadClassJobRole(player.ClassJob)),
             HitboxRadiusYalms = player.HitboxRadius,
@@ -510,7 +510,9 @@ internal sealed class MemApiCombatFrameSnapshotSource(
                     _dispellableByStatus[status.StatusId] = canDispel;
                 }
                 destination[count] = new StatusSnapshot(actorId, status.StatusId,
-                    sanitizedSource == 0 ? null : sanitizedSource, Math.Max(0, (long)(Math.Abs(status.RemainingTime) * 1000)),
+                    sanitizedSource == 0 ? null : sanitizedSource,
+                    float.IsFinite(status.RemainingTime) && MathF.Abs(status.RemainingTime) < long.MaxValue / 1000f
+                        ? (long)(MathF.Abs(status.RemainingTime) * 1000f) : 0L,
                     stacks)
                 {
                     CanDispel = canDispel,
@@ -699,6 +701,9 @@ internal sealed class MemApiCombatFrameSnapshotSource(
         _copiedDiffCount = 0;
         _lastPlayerVelocityId = 0;
         _lastPlayerVelocity = null;
+        _combatStartedAtMs = null;
+        if (_eventCapture is MemApiCombatEventCapture capture)
+            capture.ClearLastCasts();
     }
 
     private void DiffEnemyCasts(long nowMs)
@@ -983,9 +988,9 @@ internal sealed class MemApiCombatFrameSnapshotSource(
                     && entry.TargetCompatibility != (byte)ActionTargetCompatibility.Ground
                     && actions.CanQueueGcd(resolved, remaining)));
             destination[count++] = new ActionStateSnapshot(entry.Key, Availability.Available, entry.CanonicalId, resolved,
-                unlocked, usable, (long)Math.Max(0, duration), (long)Math.Max(0, remaining),
+                unlocked, usable, MemApiAction.ToCooldownMs(duration), MemApiAction.ToCooldownMs(remaining),
                 (byte)Math.Clamp(current, 0u, byte.MaxValue), (byte)Math.Clamp(maximum, 0, byte.MaxValue),
-                (long)Math.Max(0, nextCharge), actions.GetCastTimeMs(resolved), animationLockMs, actions.RecastGroup(resolved),
+                MemApiAction.ToCooldownMs(nextCharge), actions.GetCastTimeMs(resolved), animationLockMs, actions.RecastGroup(resolved),
                 actions.GetActionRange(resolved), (ActionTargetCompatibility)entry.TargetCompatibility,
                 IsOffCooldown: actions.IsActionOffCooldown(resolved), IsResourceSufficient: actions.IsResourceSufficient(resolved))
             {
@@ -1054,7 +1059,15 @@ internal sealed class MemApiCombatFrameSnapshotSource(
         if (!clientState.IsLoggedIn || ShouldSkipHeavySampling())
             return true;
 
-        var ui = UIState.Instance();
+        UIState* ui;
+        try
+        {
+            ui = UIState.Instance();
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
         if (ui == null)
             return false;
 
@@ -1115,6 +1128,8 @@ internal sealed class MemApiCombatFrameSnapshotSource(
             // 否则池化退场的 EventObj（EventState == 7）会始终退化为 0 导致地面毒区永不清退。
             eventState = ReadEventState(gameObject.Address);
         }
+        if (cast is not { IsCasting: true } && _eventCapture is MemApiCombatEventCapture castCapture)
+            castCapture.RemoveLastCast(gameObject.EntityId);
         return new EntitySnapshot(gameObject.EntityId, gameObject.BaseId, category,
             gameObject.Position, gameObject.HitboxRadius, gameObject.Rotation,
             IsMoving: null, IsCasting: cast?.IsCasting, CastActionId: CastingActionId(cast),
@@ -1139,8 +1154,8 @@ internal sealed class MemApiCombatFrameSnapshotSource(
             Role = player is null ? null : ToJobRole(playerJobId, MemApiCombat.ReadClassJobRole(player.ClassJob)),
             IsCastInterruptible = cast is { IsCasting: true } currentCast ? currentCast.Interruptible : null,
             CastTargetObjectId = ResolveCastTarget(cast, useFrameMap),
-            CastLocation = ReadCastLocation(cast),
-            CastRotation = ReadCastRotation(cast),
+            CastLocation = ReadCastLocation(gameObject.EntityId, cast),
+            CastRotation = ReadCastRotation(gameObject.Address, gameObject.EntityId, cast, isCharacter: gameObject is ICharacter),
             ObjectKind = ToEntityObjectKind(gameObject.ObjectKind),
             OwnerObjectId = gameObject.OwnerId is > 0 and not 0xE0000000 and var ownerId ? ownerId : null,
             EventState = eventState,
@@ -1179,14 +1194,34 @@ internal sealed class MemApiCombatFrameSnapshotSource(
             ? fate->FateId : null;
     }
 
-    private static unsafe ushort? ReadFateId(nint address) =>
-        address == 0 ? null : ((NativeGameObject*)address)->FateId;
+    private static unsafe ushort? ReadFateId(nint address)
+    {
+        if (address == 0)
+            return null;
+
+        ushort rawFateId = 0;
+        return NativeCaptureMemory.TryCopy(
+            (ushort*)((byte*)address + NativeTrustOffsets.FateId),
+            MemoryMarshal.CreateSpan(ref rawFateId, 1))
+            ? rawFateId
+            : null;
+    }
 
     // 野外藏宝图敌人的姓名板宝箱图标。
     private const uint TreasureHuntEnemyIconId = 60094;
 
-    private static unsafe bool? ReadTreasureHuntMarker(nint address) =>
-        address == 0 ? null : ((NativeGameObject*)address)->NamePlateIconId == TreasureHuntEnemyIconId;
+    private static unsafe bool? ReadTreasureHuntMarker(nint address)
+    {
+        if (address == 0)
+            return null;
+
+        uint rawIconId = 0;
+        return NativeCaptureMemory.TryCopy(
+            (uint*)((byte*)address + NativeTrustOffsets.NamePlateIconId),
+            MemoryMarshal.CreateSpan(ref rawIconId, 1))
+            ? rawIconId == TreasureHuntEnemyIconId
+            : null;
+    }
 
     // 读取原生 GameObject.EventState；经进程内有界复制防止离线模拟或无效指针触发硬件异常。
     private static unsafe byte? ReadEventState(nint address)
@@ -1202,7 +1237,7 @@ internal sealed class MemApiCombatFrameSnapshotSource(
             : null;
     }
 
-    // 仅在 Trust 活跃采样期间读取原生对象状态/模型姿态/动画与渲染标志，全部经进程内有界复制防止野指针崩溃。
+    // 仅在 Trust 活跃采样期间读取原生对象状态/模型姿态/动画与渲染标志，全部经进程内有界复制并尽量合并连续区间以减少 ReadProcessMemory 次数。
     // 字段偏移在类型加载期基于 FFXIVClientStructs 真实字段布局一次计算，避免运行时解引用无效基址触发硬件异常。
     private static unsafe void ReadTrustNativeFields(
         nint address,
@@ -1223,24 +1258,51 @@ internal sealed class MemApiCombatFrameSnapshotSource(
             return;
 
         var basePtr = (byte*)address;
-        eventState = ReadEventState(address);
-
-        VisibilityFlags rawRenderFlags = default;
-        if (NativeCaptureMemory.TryCopy((VisibilityFlags*)(basePtr + NativeTrustOffsets.RenderFlags), MemoryMarshal.CreateSpan(ref rawRenderFlags, 1)))
-            renderFlags = unchecked((int)(ulong)rawRenderFlags);
+        if (NativeTrustOffsets.ObjectSpanSize <= 256)
+        {
+            Span<byte> objSlice = stackalloc byte[(int)NativeTrustOffsets.ObjectSpanSize];
+            if (NativeCaptureMemory.TryCopy(basePtr + NativeTrustOffsets.ObjectSpanStart, objSlice))
+            {
+                eventState = objSlice[(int)(NativeTrustOffsets.EventState - NativeTrustOffsets.ObjectSpanStart)];
+                var rawFlags = MemoryMarshal.Read<VisibilityFlags>(
+                    objSlice[(int)(NativeTrustOffsets.RenderFlags - NativeTrustOffsets.ObjectSpanStart)..]);
+                renderFlags = unchecked((int)(ulong)rawFlags);
+            }
+        }
+        else
+        {
+            eventState = ReadEventState(address);
+            VisibilityFlags rawRenderFlags = default;
+            if (NativeCaptureMemory.TryCopy((VisibilityFlags*)(basePtr + NativeTrustOffsets.RenderFlags), MemoryMarshal.CreateSpan(ref rawRenderFlags, 1)))
+                renderFlags = unchecked((int)(ulong)rawRenderFlags);
+        }
 
         if (!isCharacter)
             return;
 
-        byte rawModelState = 0;
-        if (NativeCaptureMemory.TryCopy(basePtr + NativeTrustOffsets.ModelState, MemoryMarshal.CreateSpan(ref rawModelState, 1)))
-            modelState = rawModelState;
-
-        Span<byte> animStates = stackalloc byte[2];
-        if (NativeCaptureMemory.TryCopy(basePtr + NativeTrustOffsets.AnimState, animStates))
+        if (NativeTrustOffsets.TimelineSpanSize <= 256)
         {
-            animState1 = animStates[0];
-            animState2 = animStates[1];
+            Span<byte> timelineSlice = stackalloc byte[(int)NativeTrustOffsets.TimelineSpanSize];
+            if (NativeCaptureMemory.TryCopy(basePtr + NativeTrustOffsets.TimelineSpanStart, timelineSlice))
+            {
+                modelState = timelineSlice[(int)(NativeTrustOffsets.ModelState - NativeTrustOffsets.TimelineSpanStart)];
+                var animOffset = (int)(NativeTrustOffsets.AnimState - NativeTrustOffsets.TimelineSpanStart);
+                animState1 = timelineSlice[animOffset];
+                animState2 = timelineSlice[animOffset + 1];
+            }
+        }
+        else
+        {
+            byte rawModelState = 0;
+            if (NativeCaptureMemory.TryCopy(basePtr + NativeTrustOffsets.ModelState, MemoryMarshal.CreateSpan(ref rawModelState, 1)))
+                modelState = rawModelState;
+
+            Span<byte> animStates = stackalloc byte[2];
+            if (NativeCaptureMemory.TryCopy(basePtr + NativeTrustOffsets.AnimState, animStates))
+            {
+                animState1 = animStates[0];
+                animState2 = animStates[1];
+            }
         }
     }
 
@@ -1248,18 +1310,38 @@ internal sealed class MemApiCombatFrameSnapshotSource(
     {
         public static readonly nuint EventState;
         public static readonly nuint RenderFlags;
+        public static readonly nuint FateId;
+        public static readonly nuint NamePlateIconId;
         public static readonly nuint ModelState;
         public static readonly nuint AnimState;
+        public static readonly nuint CastRotation;
+        public static readonly nuint ObjectSpanStart;
+        public static readonly nuint ObjectSpanSize;
+        public static readonly nuint TimelineSpanStart;
+        public static readonly nuint TimelineSpanSize;
 
         static NativeTrustOffsets()
         {
             NativeGameObject obj = default;
             EventState = (nuint)((byte*)&obj.EventState - (byte*)&obj);
             RenderFlags = (nuint)((byte*)&obj.RenderFlags - (byte*)&obj);
+            FateId = (nuint)((byte*)&obj.FateId - (byte*)&obj);
+            NamePlateIconId = (nuint)((byte*)&obj.NamePlateIconId - (byte*)&obj);
+
+            var objMin = Math.Min(EventState, RenderFlags);
+            var objMax = Math.Max(EventState + 1, RenderFlags + (nuint)sizeof(VisibilityFlags));
+            ObjectSpanStart = objMin;
+            ObjectSpanSize = objMax - objMin;
 
             Character chara = default;
             ModelState = (nuint)((byte*)&chara.Timeline.ModelState - (byte*)&chara);
             AnimState = (nuint)((byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(chara.Timeline.AnimationState)) - (byte*)&chara);
+            CastRotation = (nuint)((byte*)&chara.CastRotation - (byte*)&chara);
+
+            var tlMin = Math.Min(ModelState, AnimState);
+            var tlMax = Math.Max(ModelState + 1, AnimState + 2);
+            TimelineSpanStart = tlMin;
+            TimelineSpanSize = tlMax - tlMin;
         }
     }
 
@@ -1304,10 +1386,13 @@ internal sealed class MemApiCombatFrameSnapshotSource(
     // 非本地角色额外加 0.3s（游戏上报的 NPC 读条剩余固定短约 0.3s），玩家自身不加以免偏移滑步窗口。
     private static uint? CastingActionId(in CastInfo? cast) => cast is { IsCasting: true } value ? value.ActionId : null;
 
-    private static System.Numerics.Vector3? ReadCastLocation(in CastInfo? cast)
+    private System.Numerics.Vector3? ReadCastLocation(ulong entityId, in CastInfo? cast)
     {
         if (cast is not { IsCasting: true } value)
             return null;
+        if (_eventCapture is MemApiCombatEventCapture capture
+            && capture.TryGetLastCastLocation(entityId, value.ActionId, out var packetLoc))
+            return packetLoc;
         System.Numerics.Vector3 location = value.TargetLocation;
         return float.IsFinite(location.X)
             && float.IsFinite(location.Y)
@@ -1317,10 +1402,32 @@ internal sealed class MemApiCombatFrameSnapshotSource(
             : null;
     }
 
-    private static float? ReadCastRotation(in CastInfo? cast)
+    private unsafe float? ReadCastRotation(nint address, ulong entityId, in CastInfo? cast, bool isCharacter)
     {
         if (cast is not { IsCasting: true } value)
             return null;
+        // FFXIV 敌方/Helper 读条朝向由服务端写入 Character.CastRotation（+0x231C），CastInfo.Rotation 对 NPC 常为 0。
+        if (isCharacter && address != 0)
+        {
+            float charCastRot = 0f;
+            if (NativeCaptureMemory.TryCopy(
+                    (float*)((byte*)address + NativeTrustOffsets.CastRotation),
+                    MemoryMarshal.CreateSpan(ref charCastRot, 1))
+                && float.IsFinite(charCastRot))
+            {
+                if (MathF.Abs(charCastRot) > 1e-6f)
+                    return charCastRot;
+                if (float.IsFinite(value.Rotation) && MathF.Abs(value.Rotation) > 1e-6f)
+                    return value.Rotation;
+                if (_eventCapture is MemApiCombatEventCapture rotCapture
+                    && rotCapture.TryGetLastCastRotation(entityId, value.ActionId, out var packetRot))
+                    return packetRot;
+                return charCastRot;
+            }
+        }
+        if (_eventCapture is MemApiCombatEventCapture fallbackCapture
+            && fallbackCapture.TryGetLastCastRotation(entityId, value.ActionId, out var fallbackRot))
+            return fallbackRot;
         return float.IsFinite(value.Rotation) ? value.Rotation : null;
     }
 

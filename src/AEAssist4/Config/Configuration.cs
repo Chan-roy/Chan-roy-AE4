@@ -14,12 +14,20 @@ public class Configuration : IPluginConfiguration
 
     public int Version { get; set; } = CurrentVersion;
 
+    /// <summary>四坦共享的支援减热键栏设置。</summary>
+    public TankSupportBarSettings TankSupportBar { get; set; } = new();
+
     // 更新日志的已读版本上限，独立于配置结构版本。回退或调试构建不降低它。
     public string? LastSeenReleaseVersion { get; set; }
 
     // 界面语言覆盖：空串 = 跟随游戏客户端语言（Dalamud `PluginInterface.UiLanguage`）；
     // 非空为显式选择（`zh-CN` / `en`）。只影响插件自己的文案，与游戏语言无关。
     public string UiLanguage { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 可选的自定义用户数据根目录（绝对路径）；留空时生产环境默认使用 <c>pluginConfigs/AEAssist4/</c>，修改后重载插件生效。
+    /// </summary>
+    public string DataRootOverride { get; set; } = string.Empty;
 
     internal const int DefaultDockIconSize = 48;
     internal const int MinDockIconSize = 24;
@@ -35,6 +43,9 @@ public class Configuration : IPluginConfiguration
 
     // 限制插件 UI 窗口始终保持在游戏屏幕内（默认开启）；关闭后可将窗口移出屏幕或拖至副屏。
     public bool KeepWindowsInScreen { get; set; } = true;
+
+    // 主窗口关闭后是否显示悬浮图标（默认开启）；关闭后可通过状态胶囊右键或 /ae 重新打开主窗口。
+    public bool ShowDockIcon { get; set; } = true;
 
     // 毛玻璃背景与鼠标背景光（默认开）；关掉后窗口恢复不透明底色。
     public bool GlassEffect { get; set; } = true;
@@ -92,7 +103,18 @@ public class Configuration : IPluginConfiguration
     // 规范化反序列化后的嵌套配置，防止 JSON 中显式写入 null 导致运行期空引用。
     public Configuration Normalize()
     {
+        TankSupportBar ??= new();
+        TankSupportBar.Normalize();
+
+        GlassOpacity = ClampGlassOpacity(GlassOpacity, AEAssist4.ImGuiEx.Effects.UiGlass.WindowSurfaceAlpha);
+        GlassPanelOpacity = ClampGlassOpacity(GlassPanelOpacity, AEAssist4.ImGuiEx.Effects.UiGlass.PanelSurfaceAlpha);
+        GlassCardOpacity = ClampGlassOpacity(GlassCardOpacity, AEAssist4.ImGuiEx.Effects.UiGlass.CardSurfaceAlpha);
+        GlassBlur = float.IsFinite(GlassBlur)
+            ? Math.Clamp(GlassBlur, 0f, AEAssist4.ImGuiEx.Effects.UiGlass.MaxBlur)
+            : AEAssist4.ImGuiEx.Effects.UiGlass.DefaultBlur;
+
         UiLanguage ??= string.Empty;
+        DataRootOverride = DataRootOverride?.Trim() ?? string.Empty;
         StatusCapsule = StatusCapsule?.Normalize();
         OverlayStyle ??= new();
         OverlayStyle.Normalize();
@@ -111,6 +133,11 @@ public class Configuration : IPluginConfiguration
         DutyActions.DisabledOccultCrescentActions ??= [];
         DutyActions.DisabledVariantActions ??= [];
         DutyActions.OccultCrescentConditions ??= [];
+        foreach (var (actionId, conditions) in DutyActions.OccultCrescentConditions.ToArray())
+        {
+            if (conditions is null)
+                DutyActions.OccultCrescentConditions.Remove(actionId);
+        }
         DebugRpc ??= new();
         Probe ??= new();
         WaymarkPeerDiscovery ??= new();
@@ -120,6 +147,11 @@ public class Configuration : IPluginConfiguration
         DutyFlow.Normalize();
         return this;
     }
+
+    private static float ClampGlassOpacity(float value, float fallback)
+        => float.IsFinite(value)
+            ? Math.Clamp(value, AEAssist4.ImGuiEx.Effects.UiGlass.MinOpacity, 1f)
+            : fallback;
 
     // 一次性配置迁移。只在新版本第一次启动时跑：跑完把 Version 推到 CurrentVersion 并落盘，
     // 否则用户之后主动关闭的东西会被每次启动重新打开。

@@ -77,21 +77,11 @@ public sealed class StudioProjector
         {
             foreach (var entry in dutyCat.Manifest.Entries)
             {
-                var catName = entry.HasCustomScript ? "CustomScript" : "Declarative";
-                catCounts[catName] = catCounts.GetValueOrDefault(catName) + 1;
-
-                var sources = new List<string>(4);
-                if (!string.IsNullOrWhiteSpace(entry.MechanicsFile))
-                    sources.Add(entry.MechanicsFile);
-                if (!string.IsNullOrWhiteSpace(entry.StrategiesFile))
-                    sources.Add(entry.StrategiesFile);
-                if (!string.IsNullOrWhiteSpace(entry.WaymarksFile))
-                    sources.Add(entry.WaymarksFile);
-
                 var strategyIds = Array.Empty<string>();
                 var displayName = entry.DutyKey;
                 var contentType = "Unknown";
                 var partySize = 4;
+                var catName = "Unknown";
                 if (dutyCat.TryGetByDutyKey(entry.DutyKey, out var bundle))
                 {
                     if (bundle.Strategies.HasStrategies)
@@ -100,7 +90,18 @@ public sealed class StudioProjector
                         displayName = bundle.Metadata.Name;
                     contentType = bundle.Metadata.ContentType.ToString();
                     partySize = bundle.Metadata.PartySize;
+                    catName = MapEncounterCategory(bundle.Metadata);
                 }
+
+                catCounts[catName] = catCounts.GetValueOrDefault(catName) + 1;
+
+                var sources = new List<string>(4);
+                if (entry.HasCustomScript)
+                    sources.Add(entry.GetEffectiveScriptDirectory());
+                if (!string.IsNullOrWhiteSpace(entry.StrategiesFile))
+                    sources.Add(entry.StrategiesFile);
+                if (!string.IsNullOrWhiteSpace(entry.WaymarksFile))
+                    sources.Add(entry.WaymarksFile);
 
                 encounters.Add(new TrustEncounterSummaryDto
                 {
@@ -127,7 +128,7 @@ public sealed class StudioProjector
                     ContentType = contentType,
                     PartySize = partySize,
                     HasFlow = flowTerritoryIds.Contains(entry.TerritoryId),
-                    HasMechanics = !string.IsNullOrWhiteSpace(entry.MechanicsFile),
+                    HasMechanics = entry.HasCustomScript,
                     HasCustomScript = entry.HasCustomScript,
                 });
             }
@@ -201,6 +202,7 @@ public sealed class StudioProjector
                 DutyFlowNodeKind.Interactable => node.InteractTimeoutSec,
                 DutyFlowNodeKind.Shortcut or DutyFlowNodeKind.Transition => node.TransitionTimeoutSec,
                 DutyFlowNodeKind.Wait => node.WaitTimeoutSec,
+                DutyFlowNodeKind.Script => node.ScriptTimeoutSec,
                 _ => (float?)null,
             };
 
@@ -268,16 +270,21 @@ public sealed class StudioProjector
         var sourceText = _workspace.TryReadFlowSourceText(doc.TerritoryId, out _, out var fileName)
             ?? JsonSerializer.Serialize(doc, DutyFlowJsonContext.Default.DutyFlowDocument);
 
+        var hasOverride = _workspace.HasAnyOverrideForDuty(doc.DutyKey);
         var encounters = new List<TrustEncounterSummaryDto>(1);
         if (_workspace.TryFindDuty(doc.DutyKey, doc.TerritoryId, out var matchedEntry))
         {
+            var matchedCategory = "Unknown";
+            if (_workspace.DutyCatalog.TryGetByDutyKey(matchedEntry.DutyKey, out var matchedBundle))
+                matchedCategory = MapEncounterCategory(matchedBundle.Metadata);
+
             encounters.Add(new TrustEncounterSummaryDto
             {
                 ModuleKey = matchedEntry.DutyKey,
                 DutyKey = matchedEntry.DutyKey,
                 TerritoryId = matchedEntry.TerritoryId,
                 EncounterId = matchedEntry.ContentFinderConditionId,
-                Category = matchedEntry.HasCustomScript ? "CustomScript" : "Declarative",
+                Category = matchedCategory,
                 TypeName = matchedEntry.HasCustomScript ? $"{matchedEntry.DutyKey} (script)" : $"{matchedEntry.DutyKey} (json)",
                 HasOverride = _workspace.HasAnyOverrideForDuty(matchedEntry.DutyKey),
             });
@@ -295,9 +302,9 @@ public sealed class StudioProjector
             FlowTypeName = "DeclarativeJsonFlow",
             FlowSourcePath = $"flows/{fileName}",
             FileName = fileName,
-            HasOverride = _workspace.HasAnyOverrideForDuty(doc.DutyKey),
+            HasOverride = hasOverride,
             MinLevel = (byte)Math.Clamp(doc.MinLevel, 0, 255),
-            MaxLevel = 100,
+            MaxLevel = (byte)Math.Clamp(doc.MinLevel > 0 ? Math.Max(doc.MinLevel, 100) : 100, 0, 255),
             PartySize = doc.PartySize,
             SupportsTrust = doc.SupportsTrust,
             SupportsDutySupport = doc.SupportsDutySupport,
@@ -316,7 +323,7 @@ public sealed class StudioProjector
                 {
                     FileName = fileName,
                     RelativePath = $"flows/{fileName}",
-                    HasOverride = false,
+                    HasOverride = hasOverride,
                     SourceText = sourceText,
                 }
             ],
@@ -399,7 +406,7 @@ public sealed class StudioProjector
         return list;
     }
 
-    /// <summary>直接投影纯 JSON <c>DutyMechanicsDocument</c> 与多攻略目录（零反射）。</summary>
+    /// <summary>直接投影副本元数据、C# 机制脚本与多攻略目录（零反射）。</summary>
     public (EncounterProjectionResponse? Result, string? Error, string? ErrorCode) ProjectEncounter(string? moduleKey, uint territoryId)
     {
         if (!_workspace.TryFindDuty(moduleKey, territoryId, out var entry)
@@ -410,35 +417,6 @@ public sealed class StudioProjector
 
         var phases = new List<EncounterPhaseDto>();
         var allStates = new List<EncounterStateDto>();
-        uint stateSeq = 1u;
-
-        if (bundle.Mechanics is not null)
-        {
-            foreach (var stage in bundle.Mechanics.Stages)
-            {
-                var states = new List<EncounterStateDto>(stage.Rules.Count);
-                foreach (var r in stage.Rules)
-                {
-                    var dto = new EncounterStateDto
-                    {
-                        Id = stateSeq++,
-                        Name = string.IsNullOrWhiteSpace(r.RuleId) ? $"{r.Action}/{r.Shape}" : r.RuleId,
-                        PhaseId = stage.StageId,
-                        TriggerKind = r.Trigger.Kind.ToString(),
-                        TriggerActionId = r.Trigger.Id,
-                        DurationSec = Math.Max(0.5f, r.DurationSec),
-                    };
-                    states.Add(dto);
-                    allStates.Add(dto);
-                }
-
-                phases.Add(new EncounterPhaseDto(
-                    stage.StageId,
-                    states.Count,
-                    states.Sum(static s => s.DurationSec),
-                    states.Select(static s => s.Name).ToList()));
-            }
-        }
 
         var presets = bundle.Strategies.Profiles.Select(static p => new StrategyPresetDto
         {
@@ -458,13 +436,36 @@ public sealed class StudioProjector
                 HasOverride = s.HasOverride,
             }).ToList();
 
+        var primarySource = sourceFiles.FirstOrDefault();
+        var defaultArena = bundle.Metadata.DefaultArena;
+        var defaultBounds = defaultArena is not null
+            ? new ArenaBoundsDto
+            {
+                Shape = defaultArena.Shape.ToString(),
+                CenterX = defaultArena.CenterX,
+                CenterZ = defaultArena.CenterZ,
+                HalfWidthOrRadius = defaultArena.HalfWidthOrRadius,
+                HalfLength = defaultArena.HalfLength,
+                RotationRad = defaultArena.RotationRad,
+                Vertices = defaultArena.Vertices?.Select(static v => new Vec2Dto(v.X, v.Z)).ToList() ?? [],
+            }
+            : new ArenaBoundsDto();
+
+        var hasOverride = sourceFiles.Any(static s => s.HasOverride);
+        var category = MapEncounterCategory(bundle.Metadata);
+
         return (new EncounterProjectionResponse
         {
             Ok = true,
             ModuleKey = entry.DutyKey,
             DutyKey = entry.DutyKey,
             TerritoryId = entry.TerritoryId,
+            EncounterId = entry.ContentFinderConditionId,
+            Category = category,
             TypeName = entry.HasCustomScript ? $"{entry.DutyKey} (script)" : $"{entry.DutyKey} (json)",
+            FileName = primarySource?.FileName ?? string.Empty,
+            HasOverride = hasOverride,
+            DefaultBounds = defaultBounds,
             Phases = phases,
             States = allStates,
             StrategyCatalog = new StrategyCatalogDto
@@ -473,10 +474,21 @@ public sealed class StudioProjector
                 DefaultPresetId = bundle.Strategies.DefaultProfile?.StrategyId,
                 Presets = presets,
             },
-            SourceText = sourceFiles.FirstOrDefault()?.SourceText ?? string.Empty,
+            SourceText = primarySource?.SourceText ?? string.Empty,
             SourceFiles = sourceFiles,
         }, null, null);
     }
+
+    private static string MapEncounterCategory(DutyMetadataEntry meta) => meta.ContentType switch
+    {
+        DutyContentType.Ultimate => "Ultimate",
+        DutyContentType.Raid => meta.IsHighEnd ? "Savage" : "Raid",
+        DutyContentType.Trial => "Trial",
+        DutyContentType.Dungeon => "DungeonBoss",
+        DutyContentType.DeepDungeon => "DeepDungeon",
+        DutyContentType.Special => "FieldOperation",
+        _ => "Unknown",
+    };
 
     /// <summary>执行草稿或覆写 <c>.cs</c> 脚本的 Roslyn 编译与安全扫描校验（JSON 文件走结构校验）。</summary>
     public CompileCheckResponse CompileCheck(CompileCheckRequest req)
@@ -582,13 +594,15 @@ public sealed class StudioProjector
 
         var sources = csSources.Select(static s => new ScriptSource(s.RelativePath, s.FullPath, s.SourceText)).ToArray();
         var compiled = _compiler.CompileOrLoadFromCache(sources, cacheDir, CreateCompileOptions(entry.DutyKey));
-        if (!compiled.Success || compiled.Assembly is null || compiled.LoadContext is null)
-        {
-            compiled.LoadContext?.Unload();
-            return (null, compiled.ErrorSummary ?? "Custom override compilation failed.");
-        }
+        var ok = compiled.Success && compiled.Assembly is not null;
+        var err = ok ? null : (compiled.ErrorSummary ?? "Custom override compilation failed.");
+        compiled.LoadContext?.Unload();
+        if (!ok)
+            return (null, err);
 
-        return (new CompiledOverrideLease(entry.DutyKey, compiled.LoadContext, csSources[0].FullPath), null);
+        // 返回经编译校验的覆写目录，交由回放内核的 EncounterHost 隔离加载并实际执行覆写脚本。
+        var overrideDir = Path.GetDirectoryName(csSources[0].FullPath);
+        return (new CompiledOverrideLease(entry.DutyKey, overrideDir ?? csSources[0].FullPath), null);
     }
 
     private RoslynScriptCompileOptions CreateCompileOptions(string key) => new()
@@ -601,29 +615,24 @@ public sealed class StudioProjector
         CoreAssemblyDirectory = _workspace.CoreAssemblyDirectory,
     };
 
-    /// <summary>可回收覆写脚本编译租约（回放结束后自动卸载 ALC）。</summary>
+    /// <summary>已通过校验的用户覆写脚本描述（由回放内核自行隔离装载与卸载）。</summary>
     public sealed class CompiledOverrideLease : IDisposable
     {
-        private CollectibleScriptLoadContext? _alc;
-
-        internal CompiledOverrideLease(string dutyKey, CollectibleScriptLoadContext alc, string? scriptPath)
+        internal CompiledOverrideLease(string dutyKey, string? scriptPath)
         {
             DutyKey = dutyKey;
-            _alc = alc;
             ScriptPath = scriptPath;
         }
 
         /// <summary>副本键。</summary>
         public string DutyKey { get; }
 
-        /// <summary>脚本路径（若存在）。</summary>
+        /// <summary>覆写脚本目录或路径。</summary>
         public string? ScriptPath { get; }
 
         /// <inheritdoc />
         public void Dispose()
         {
-            var alc = Interlocked.Exchange(ref _alc, null);
-            alc?.Unload();
         }
     }
 }

@@ -20,6 +20,8 @@ namespace AEAssist4.CombatRoutine.Tests;
 
 // 运行时路径布局与分层目录加载：验证平铺 Core 路径、开发布局、生产持久化拆分布局，
 // 以及 RotationManager / EncounterTimelineLoader 跨插件内置只读目录与用户持久化目录的分层解析。
+// DebugRpcPaths.LogDirectory 会回退读取进程级静态 App.LogDirectory，需与初始化 CoreEntry 的测试串行执行。
+[Collection(CoreLoggerSinkCollection.Name)]
 public sealed class RuntimePathLayoutTests
 {
     [Fact]
@@ -64,8 +66,74 @@ public sealed class RuntimePathLayoutTests
         Assert.Equal(Path.Combine(installDir, "ACR"), layout.BundledAcrRootDirectory);
         Assert.Equal(Path.Combine(configDir, "Timelines"), layout.TimelinesDirectory);
         Assert.Equal(Path.Combine(installDir, "Timelines"), layout.BundledTimelinesDirectory);
-        Assert.Equal(Path.Combine(installDir, "Duties"), layout.DutiesDirectory);
-        Assert.Equal(Path.Combine(installDir, "TimelineSkills"), layout.TimelineSkillsDirectory);
+        Assert.Equal(Path.Combine(configDir, "Duties"), layout.DutiesDirectory);
+        Assert.Equal(Path.Combine(installDir, "Duties"), layout.BundledDutiesDirectory);
+        Assert.Equal(Path.Combine(configDir, "Tools"), layout.ToolsDirectory);
+        Assert.Equal(Path.Combine(configDir, "Tools", "TimelineSkills"), layout.TimelineSkillsDirectory);
+        Assert.Equal(configDir, layout.EffectiveDataRootDirectory);
+    }
+
+    [Fact]
+    public void DataRootOverrideRedirectsAllWritableDirectoriesAndKeepsBundledReadOnly()
+    {
+        using var root = new TemporaryDirectory();
+        var installDir = Path.Combine(root.Path, "installedPlugins", "AEAssist4", "1.4.0.0");
+        var configDir = Path.Combine(root.Path, "pluginConfigs", "AEAssist4");
+        var customDataDir = Path.Combine(root.Path, "CustomAE4Data");
+        Directory.CreateDirectory(installDir);
+
+        var layout = RuntimePathLayout.Resolve(installDir, configDir, customDataDir);
+
+        Assert.Equal(customDataDir, layout.EffectiveDataRootDirectory);
+        Assert.Equal(Path.Combine(customDataDir, "Log"), layout.LogDirectory);
+        Assert.Equal(Path.Combine(customDataDir, "ACR"), layout.AcrRootDirectory);
+        Assert.Equal(Path.Combine(installDir, "ACR"), layout.BundledAcrRootDirectory);
+        Assert.Equal(Path.Combine(customDataDir, "Timelines"), layout.TimelinesDirectory);
+        Assert.Equal(Path.Combine(installDir, "Timelines"), layout.BundledTimelinesDirectory);
+        Assert.Equal(Path.Combine(customDataDir, "Duties"), layout.DutiesDirectory);
+        Assert.Equal(Path.Combine(installDir, "Duties"), layout.BundledDutiesDirectory);
+        Assert.Equal(Path.Combine(customDataDir, "Tools"), layout.ToolsDirectory);
+        Assert.Equal(Path.Combine(customDataDir, "Tools", "TimelineSkills"), layout.TimelineSkillsDirectory);
+
+        // 相对路径等非法覆盖值须被安全忽略，回退到默认 pluginConfigs 目录。
+        var fallback = RuntimePathLayout.Resolve(installDir, configDir, "relative/bad-path");
+        Assert.Equal(configDir, fallback.EffectiveDataRootDirectory);
+        Assert.Equal(Path.Combine(configDir, "Log"), fallback.LogDirectory);
+    }
+
+    [Fact]
+    public void FlatUserTimelinesRemainVisibleAlongsideBundledBaselineRepository()
+    {
+        using var root = new TemporaryDirectory();
+        var installDir = Path.Combine(root.Path, "install");
+        var configDir = Path.Combine(root.Path, "config");
+        var bundledTimelines = Path.Combine(installDir, "Timelines");
+        var userTimelines = Path.Combine(configDir, "Timelines");
+        WriteTimelineManifest(bundledTimelines, "_baseline", official: true);
+        var encHash = WriteTestEncounter(bundledTimelines, "_baseline/encounters/1228/m2s.encounter.json", "m2s", 1228);
+        WriteTestJob(userTimelines, "jobs/1228/ai.bard/m2s.job.json", "ai.bard", "m2s", encHash, 1228);
+
+        var layout = RuntimePathLayout.Resolve(installDir, configDir);
+        var loader = new EncounterTimelineLoader(pluginInterface: null, layout);
+        var candidates = loader.FindCandidatesInTimelinesRoots(userTimelines, bundledTimelines, 1228, "ai.bard");
+
+        var local = Assert.Single(candidates, c => c.RepositoryId == "local");
+        Assert.Equal("local", local.RepositoryId);
+        Assert.EndsWith("@local", local.Name, StringComparison.Ordinal);
+        Assert.Contains(candidates, c => c.RepositoryId == TimelineRepositoryLayout.BaselineRepositoryId);
+
+        var loaded = loader.LoadWithoutScriptCompilation(
+            local.FilePath,
+            PackageSessionKey.Create("test"),
+            mutationKeys: new HashSet<string> { "burst.on" },
+            commandNames: new HashSet<string>(),
+            hotkeyKeys: new HashSet<string>(),
+            actionKeys: new HashSet<string>(),
+            factNames: new HashSet<string>());
+        Assert.Equal(EncounterTimelineLoadOutcome.Loaded, loaded.Outcome);
+        Assert.Equal(
+            Path.Combine(bundledTimelines, "_baseline", "encounters", "1228", "m2s.encounter.json"),
+            loaded.EncounterFilePath);
     }
 
     [Fact]
@@ -138,7 +206,7 @@ public sealed class RuntimePathLayoutTests
             _ => DispatchProxyStub.Default(method.ReturnType),
         });
 
-        var host = new MockDalamudHost(new SimulatedCombatWorld());
+        using var host = new MockDalamudHost(new SimulatedCombatWorld());
         var services = new ServiceCollection();
         services.AddSingleton<IDalamudHost>(host);
         ServiceRegistrar.Register(services);
@@ -180,7 +248,9 @@ public sealed class RuntimePathLayoutTests
             _ => DispatchProxyStub.Default(method.ReturnType),
         });
         var layout = RuntimePathLayout.Resolve(installDir, configDir);
-        using var manager = CreateRotationManager(pluginInterface, layout);
+        var (manager, services) = CreateRotationManager(pluginInterface, layout);
+        using var _servicesScope = services;
+        using var _managerScope = manager;
 
         manager.ReloadAll();
 
@@ -267,7 +337,65 @@ public sealed class RuntimePathLayoutTests
         Assert.Null(coordinator.EffectiveBundledTimelinesDirectory);
     }
 
-    private static RotationManager CreateRotationManager(IDalamudPluginInterface pluginInterface, RuntimePathLayout layout)
+    [Fact]
+    public void LegacyFlatUserTimelinesUseLocalFlatWhenExplicitLocalRepoExists()
+    {
+        using var root = new TemporaryDirectory();
+        var installDir = Path.Combine(root.Path, "installedPlugins", "AEAssist4", "1.4.0.0");
+        var configDir = Path.Combine(root.Path, "pluginConfigs", "AEAssist4");
+        var bundledTimelines = Path.Combine(installDir, "Timelines");
+        var userTimelines = Path.Combine(configDir, "Timelines");
+
+        WriteTimelineManifest(bundledTimelines, "_baseline", official: true);
+        var encHash = WriteTestEncounter(bundledTimelines, "_baseline/encounters/1228/m2s.encounter.json", "m2s", 1228);
+
+        // User directory has BOTH an explicit Timelines/local/ repo (from Studio Deploy) AND legacy flat jobs/.
+        WriteTimelineManifest(userTimelines, "local", official: false);
+        WriteTestJob(userTimelines, "local/jobs/1228/bard/deployed-bard.job.json", "bard", "m2s", encHash, 1228);
+        WriteTestJob(userTimelines, "jobs/1228/bard/flat-bard.job.json", "bard", "m2s", encHash, 1228);
+
+        var layout = RuntimePathLayout.Resolve(installDir, configDir);
+        var loader = new EncounterTimelineLoader(pluginInterface: null, layout);
+        var candidates = loader.FindCandidatesInTimelinesRoots(layout.TimelinesDirectory, layout.BundledTimelinesDirectory, 1228, "bard");
+
+        Assert.Contains(candidates, c => c.RepositoryId == "local" && c.Name == "deployed-bard.job@local");
+        Assert.Contains(candidates, c => c.RepositoryId == "local-flat" && c.Name == "flat-bard.job@local-flat");
+    }
+
+    [Fact]
+    public void DutyFlowStudioLauncherEmitsUserAcrDirWhenDistinctFromBundled()
+    {
+        var args = new List<string>();
+        AEAssist4.DutyFlow.DutyFlowStudioLauncher.AppendStudioArguments(
+            args,
+            bundledDutiesDir: @"C:\Install\Duties",
+            userDutiesDir: @"C:\Data\Duties",
+            logsDir: @"C:\Data\Log",
+            acrDir: @"C:\Install\ACR",
+            uiLanguage: "zh-CN",
+            openDuty: "m2s",
+            userAcrDir: @"C:\Data\ACR");
+
+        Assert.Contains("--acr-dir", args);
+        Assert.Contains(@"C:\Install\ACR", args);
+        Assert.Contains("--user-acr-dir", args);
+        Assert.Contains(@"C:\Data\ACR", args);
+
+        var sameArgs = new List<string>();
+        AEAssist4.DutyFlow.DutyFlowStudioLauncher.AppendStudioArguments(
+            sameArgs,
+            bundledDutiesDir: @"C:\Dev\Duties",
+            userDutiesDir: @"C:\Dev\Duties",
+            logsDir: @"C:\Dev\Log",
+            acrDir: @"C:\Dev\ACR",
+            uiLanguage: "en",
+            openDuty: null,
+            userAcrDir: @"C:\Dev\ACR");
+
+        Assert.DoesNotContain("--user-acr-dir", sameArgs);
+    }
+
+    private static (RotationManager Manager, ServiceProvider Services) CreateRotationManager(IDalamudPluginInterface pluginInterface, RuntimePathLayout layout)
     {
         var combatRoutine = (CombatRoutineService)RuntimeHelpers.GetUninitializedObject(typeof(CombatRoutineService));
         typeof(CombatRoutineService).GetField("_execution", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
@@ -281,7 +409,7 @@ public sealed class RuntimePathLayoutTests
         var duty = DispatchProxyStub.Create<IMemApiDuty>((method, _) => DispatchProxyStub.Default(method.ReturnType));
         var services = new ServiceCollection().AddSingleton<IClock>(new Clock()).BuildServiceProvider();
 
-        return new RotationManager(
+        var manager = new RotationManager(
             combatRoutine,
             client,
             new RotationUiService(),
@@ -295,6 +423,7 @@ public sealed class RuntimePathLayoutTests
             new TimelineInterpreter(),
             layout,
             duty);
+        return (manager, services);
     }
 
     private static void WriteTimelineManifest(string timelinesRoot, string id, bool official)

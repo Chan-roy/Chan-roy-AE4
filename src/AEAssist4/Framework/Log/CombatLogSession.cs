@@ -15,6 +15,7 @@ public sealed partial class CombatLogSession : IDisposable
     private static readonly TimeSpan FlushTimeout = TimeSpan.FromSeconds(2);
 
     private readonly IClock? _clock;
+    private readonly Func<DateTime>? _utcNowProvider;
     private readonly int[] _countsByLevel = new int[4];
     private readonly int[] _countsByCategory = new int[10];
 
@@ -65,13 +66,15 @@ public sealed partial class CombatLogSession : IDisposable
         string logDirectory,
         string? coreVersion,
         IClock? clock = null,
-        int maxRetainedFiles = DefaultMaxRetainedFiles)
+        int maxRetainedFiles = DefaultMaxRetainedFiles,
+        Func<DateTime>? utcNowProvider = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(logDirectory);
 
         CombatsDirectory = Path.Combine(logDirectory, "combats");
         _defaultCoreVersion = coreVersion;
         _clock = clock;
+        _utcNowProvider = utcNowProvider;
         MaxRetainedFiles = Math.Max(1, maxRetainedFiles);
     }
 
@@ -119,9 +122,14 @@ public sealed partial class CombatLogSession : IDisposable
             var fightSeq = ++_fightSequence;
             fileName = $"{fileStamp}_T{info.TerritoryId}_{jobCode}_{fightSeq:D4}.jsonl";
             filePath = Path.Combine(CombatsDirectory, fileName);
+            var targetPath = filePath;
             try
             {
-                writer = new CombatLogWriter(filePath, _clock);
+                // 将旧日志文件清理投递到写入器后台线程，避免开战首帧同步扫盘阻塞。
+                writer = new CombatLogWriter(
+                    targetPath,
+                    _clock,
+                    startupMaintenance: () => PruneOldFiles(CombatsDirectory, MaxRetainedFiles - 1, targetPath));
                 break;
             }
             catch (IOException) when (collisions < MaxRetainedFiles && File.Exists(filePath))
@@ -129,7 +137,7 @@ public sealed partial class CombatLogSession : IDisposable
                 // 多个会话可能在同一秒开战，只有同名文件冲突才立即尝试下一序号。
                 continue;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
             {
                 CoreLogger.Warning($"Cannot start combat log: {ex.Message}");
                 return;
@@ -138,7 +146,6 @@ public sealed partial class CombatLogSession : IDisposable
 
         var fightId = Path.GetFileNameWithoutExtension(fileName);
         _openRetryGate.Reset();
-        PruneOldFiles(CombatsDirectory, MaxRetainedFiles - 1, filePath);
 
         var hadCombat = info.Trigger == CombatStartTrigger.InCombat || info.CombatElapsedMs.HasValue;
         var hadCountdown = info.Trigger == CombatStartTrigger.Countdown || info.CountdownRemainingMs.HasValue;
@@ -546,6 +553,8 @@ public sealed partial class CombatLogSession : IDisposable
         return len == 0 ? "UNK" : new string(buffer[..len]);
     }
 
+    private DateTime UtcNow() => _utcNowProvider?.Invoke() ?? DefaultUtcNow();
+
     [SuppressMessage("AEAssist4", "AEAS0008", Justification = "Wall-clock UTC metadata for combat log filenames and start/end headers.")]
-    private static DateTime UtcNow() => DateTime.UtcNow;
+    private static DateTime DefaultUtcNow() => DateTime.UtcNow;
 }

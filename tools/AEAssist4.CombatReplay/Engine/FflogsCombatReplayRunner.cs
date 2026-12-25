@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Numerics;
 using AEAssist4.CombatReplay.Engine;
+using AEAssist4.CombatReplay.Evaluation;
 using AEAssist4.CombatRoutine;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Config;
@@ -58,18 +59,31 @@ public sealed class FflogsCombatReplayRunner
         var simNowMs = BaseSimTimeMs;
 
         var dutiesDir = ReplayActionGeometryFactory.ResolveDutiesDirectory(options.DutiesDirectory);
+        var tempOverlayDir = Path.Combine(Path.GetTempPath(), "ae-fflogs-replay-" + Guid.NewGuid().ToString("N"));
+        var tempCacheDir = Path.Combine(tempOverlayDir, "script-cache");
+        var effectiveDutiesDir = dutiesDir;
+        var hasCustomOverlay = false;
+        if (!string.IsNullOrWhiteSpace(options.CustomScriptPath))
+        {
+            hasCustomOverlay = ReplayOverrideStaging.TryStageCustomScriptOverlay(
+                dutiesDir,
+                resolvedModuleKey,
+                territoryId,
+                options.CustomScriptPath,
+                Path.Combine(tempOverlayDir, "duties"),
+                out var stagedDir);
+            if (hasCustomOverlay && stagedDir is not null)
+                effectiveDutiesDir = stagedDir;
+        }
+
         var dutyCatalog = new DutyDataCatalog();
-        if (!string.IsNullOrWhiteSpace(dutiesDir) && Directory.Exists(dutiesDir))
-            dutyCatalog.LoadFromDirectory(dutiesDir);
+        if (!string.IsNullOrWhiteSpace(effectiveDutiesDir) && Directory.Exists(effectiveDutiesDir))
+            dutyCatalog.LoadFromDirectory(effectiveDutiesDir);
 
         var mockData = new MockMemApiData();
         if (dutyCatalog.Count > 0)
             ReplayActionGeometryFactory.PopulateFromCatalog(mockData, dutyCatalog, territoryId);
 
-        using var delayedExecutor = new DeterministicDelayedTacticalExecutor(
-            () => simNowMs,
-            kernel: null,
-            defaultLatencyMs: options.SimulatedComputeLatencyMs);
         var quantizer = new ClientPositionPacketQuantizer(options.NetworkProfile);
 
         var config = new Configuration();
@@ -77,23 +91,25 @@ public sealed class FflogsCombatReplayRunner
         config.Mechanics.AsyncSolverEnabled = options.AsyncSolverEnabled;
         config.Mechanics.Radar.Enabled = true;
         config.Mechanics.Coop.ForceHumanPartyMode = true;
-        config.Mechanics.CustomDutiesDirectory = dutiesDir ?? string.Empty;
+        config.Mechanics.CustomDutiesDirectory = effectiveDutiesDir ?? string.Empty;
         config.Mechanics.ActiveStrategyProfileId = NormalizeGlobalStrategyId(effectivePresetId);
         if (effectiveSelection is not null && !string.IsNullOrWhiteSpace(resolvedModuleKey))
             config.Mechanics.EncounterStrategies[resolvedModuleKey] = CloneSelection(effectiveSelection);
 
-        using var host = new EncounterHost(config, new PartyPositionResolver(), pathLayout: null, computeClock: clock);
+        var hintsChannel = new MechanicsWorldHintsChannel();
+        using var host = new EncounterHost(config, new PartyPositionResolver(), pathLayout: null, computeClock: clock, scriptCacheDirectoryOverride: tempCacheDir);
         using var solveDispatcher = new MechanicsSolveDispatcher(config, clock);
         using var coordinator = new MechanicsCoordinator(
             config,
             host,
             new AutoHazardSensor(mockData),
             solveDispatcher,
-            new MechanicsWorldHintsChannel(),
+            hintsChannel,
             new MechanicsUnplannedHitTracker());
 
-        var strategyAppliedToModule = true;
         host.EnsureCatalogLoaded();
+        if ((hasCustomOverlay || !string.IsNullOrWhiteSpace(effectiveDutiesDir)) && territoryId != 0u)
+            _ = host.PrewarmTerritoryForReplay(territoryId, TimeSpan.FromSeconds(15));
 
         // 解析本机视角轨道与 7 名队友轨道。
         var actorById = new Dictionary<long, ReplayActorTrack>(timeline.Actors.Count);
@@ -158,10 +174,9 @@ public sealed class FflogsCombatReplayRunner
         var currentWeatherId = timeline.InitialWeatherId;
 
         var previousHazards = new List<HazardPrimitive>(32);
-        var previousMandatoryGoals = new List<GoalSpec>(8);
-        var previousCombatHints = new List<CombatHintSpec>(16);
 
         var hitEvents = new List<ReplayHitEvent>(32);
+        var fourAxis = new FourAxisMetricsTracker();
         var frameTrace = options.CaptureFrameTrace ? new List<ReplayFrameSnapshot>((int)(timeline.DurationMs / stepMs) + 4) : null;
         var auditEntries = new List<ReplayLogAuditEntry>(128);
         var visitedPhases = new List<string>(8);
@@ -175,7 +190,6 @@ public sealed class FflogsCombatReplayRunner
         var casterInterruptedCount = 0;
         var totalMoveDistance = 0.0;
         var sprintActivationCount = 0;
-        var sprintReservationViolations = 0;
         var sprintCooldownRemSec = 0f;
         var sprintBuffRemSec = 0f;
         var scriptFrameUsSum = 0L;
@@ -205,6 +219,8 @@ public sealed class FflogsCombatReplayRunner
         var statusBuf = new List<StatusSnapshot>(32);
         var frameActionEffects = new List<ReplayTimelineEvent>(8);
 
+        try
+        {
         for (long elapsedMs = 0L; elapsedMs <= totalDurationMs; elapsedMs += stepMs)
         {
             frameIndex++;
@@ -212,8 +228,7 @@ public sealed class FflogsCombatReplayRunner
             if (elapsedMs > 0L)
                 world.Advance(stepMs);
 
-            // 1. 推进虚拟延迟求解队列并清理过期读条/状态。
-            delayedExecutor.FlushDueDeliveries(simNowMs);
+            // 1. 清理过期读条/状态。
             PruneExpiredCasts(activeCasts, elapsedMs);
             PruneExpiredStatuses(activeStatuses, elapsedMs);
 
@@ -416,8 +431,6 @@ public sealed class FflogsCombatReplayRunner
                     elapsedMs,
                     lastPhaseId,
                     previousHazards,
-                    previousMandatoryGoals,
-                    previousCombatHints,
                     hitEvents,
                     auditEntries,
                     frameIndex,
@@ -695,12 +708,18 @@ public sealed class FflogsCombatReplayRunner
                     frameEvents),
             };
 
-            // 6. 执行真实 MechanicsCoordinator 帧决策（含 EncounterHost + AutoHazardSensor）。
+            // 6. 执行真实 MechanicsCoordinator 帧决策（含 EncounterHost + AutoHazardSensor）并计时。
+            var frameStartTicks = Stopwatch.GetTimestamp();
             coordinator.OnCombatFrame(in frame, isCombatPaused: false, isCombatStopped: false);
-            _ = strategyAppliedToModule;
+            var frameElapsedUs = (Stopwatch.GetTimestamp() - frameStartTicks) * 1_000_000L / Stopwatch.Frequency;
+            scriptFrameUsSum += frameElapsedUs;
+            scriptFrameCount++;
+            if (frameElapsedUs > maxScriptFrameUs)
+                maxScriptFrameUs = frameElapsedUs;
 
-            // 记录阶段切换。
-            var curPhase = host.ActiveDutyKey;
+            // 记录阶段切换（优先使用声明式引擎 ActiveStageId，回退 ActiveDutyKey）。
+            var curStage = host.ActiveStageId;
+            var curPhase = !string.IsNullOrEmpty(curStage) ? curStage : host.ActiveDutyKey;
             if (!string.IsNullOrEmpty(curPhase) && !string.Equals(curPhase, lastPhaseId, StringComparison.Ordinal))
             {
                 auditEntries.Add(new ReplayLogAuditEntry(
@@ -734,12 +753,12 @@ public sealed class FflogsCombatReplayRunner
             }
 
             // 7. 疾跑状态步进（对齐 combat-log-v1 字段 sprintReady）。
-            _ = sprintReservationViolations;
             if (coordinator.LatestMicroRequest.IsActive
                 && Vector2.Distance(new Vector2(playerPos.X, playerPos.Z), new Vector2(coordinator.LatestMicroRequest.TargetPoint3D.X, coordinator.LatestMicroRequest.TargetPoint3D.Z)) > 8f
                 && sprintCooldownRemSec <= 0f)
             {
                 sprintActivationCount++;
+                fourAxis.RecordSprintTriggered();
                 sprintBuffRemSec = SprintDurationSec;
                 sprintCooldownRemSec = SprintCooldownSec;
                 auditEntries.Add(new ReplayLogAuditEntry(
@@ -820,18 +839,42 @@ public sealed class FflogsCombatReplayRunner
                 simCastRemainMs = 0L;
                 simCastCooldownMs = SimulatedCasterGcdPauseMs;
                 casterInterruptedCount++;
+                fourAxis.RecordCastInterrupt(isInvoluntary: true, isUnforced: true);
             }
 
             // Boss 输出圈 Uptime 统计（Hitbox + 3.0y）。
+            var bossTargetableNow = false;
+            var outOfMeleeNow = false;
             if (primaryBossSnap is { } activeBoss && activeBoss.PositionYalms is { } bossPos3D)
             {
+                bossTargetableNow = true;
                 bossTargetableSec += stepSec;
                 var bossXZ = new Vector2(bossPos3D.X, bossPos3D.Z);
                 var bossHitbox = activeBoss.HitboxRadiusYalms ?? 4.0f;
                 var distToBoss = Vector2.Distance(new Vector2(playerPos.X, playerPos.Z), bossXZ);
                 if (distToBoss > bossHitbox + DefaultBossMeleeReachBonusYalms)
+                {
                     meleeOutOfRangeSec += stepSec;
+                    outOfMeleeNow = true;
+                }
             }
+
+            var frameHints = hintsChannel.LatestOutput.WorldHints;
+            var requireStayStill = frameHints.ImminentSpecialMode is WorldSpecialMode.NoMovement or WorldSpecialMode.Pyretic;
+            var isMeleeRole = selfRole is JobRole.MeleeDps or JobRole.Tank;
+            fourAxis.RecordFrame(new FourAxisFrameSample(
+                AtMs: elapsedMs,
+                StepMs: stepMs,
+                PlayerX: playerPos.X,
+                PlayerZ: playerPos.Z,
+                PlayerFacingRad: playerFacing,
+                BossTargetable: bossTargetableNow,
+                GcdActiveThisFrame: bossTargetableNow && (!outOfMeleeNow || !isMeleeRole),
+                IsMeleeRole: isMeleeRole,
+                OutOfMeleeRange: outOfMeleeNow,
+                SprintActive: sprintBuffRemSec > 0f,
+                RequireStayStill: requireStayStill,
+                CurrentTargetObjectId: primaryTargetObjId));
 
             world.SetPlayer(world.Player with
             {
@@ -843,8 +886,7 @@ public sealed class FflogsCombatReplayRunner
 
             // 9. 快照当帧活跃危险原语，供下一帧 ActionEffect 精确判定与 2D 轨迹导出。
             previousHazards.Clear();
-            previousMandatoryGoals.Clear();
-            previousCombatHints.Clear();
+
             List<ReplayHazardTraceItem>? traceHazards = null;
             if (coordinator.TryGetSnapshot(out var radarSnap))
             {
@@ -873,8 +915,8 @@ public sealed class FflogsCombatReplayRunner
                 {
                     FrameIndex = frameIndex,
                     AtMs = elapsedMs,
-                    PhaseId = host.ActiveDutyKey,
-                    StateName = host.ActiveDutyKey,
+                    PhaseId = curPhase,
+                    StateName = curPhase,
                     ClientX = playerPos.X,
                     ClientZ = playerPos.Z,
                     ServerX = serverNowXZ.X,
@@ -882,14 +924,14 @@ public sealed class FflogsCombatReplayRunner
                     MoveTargetX = moveTargetX,
                     MoveTargetZ = moveTargetZ,
                     SprintActive = sprintBuffRemSec > 0f,
-                    ScriptFrameUs = 0L,
+                    ScriptFrameUs = frameElapsedUs,
                     Actors = traceActors ?? [],
                     Hazards = traceHazards ?? [],
                 });
             }
         }
 
-        // 10. 稳态热路径 0 B 堆分配探针。
+        // 10. 稳态热路径 0 B 堆分配探针（在回放结束后单独测量，不污染运行期统计）。
         long steadyStateAllocBytes = 0L;
         if (options.MeasureSteadyStateAllocations && hasLastSteadyFrame && host.HasActiveEncounterEngine)
         {
@@ -903,10 +945,35 @@ public sealed class FflogsCombatReplayRunner
             steadyStateAllocBytes = Math.Max(0L, after - before);
         }
 
+        var debugInfo = host.GetDebugInfo();
+        var isTripped = debugInfo.ScriptState is EncounterScriptState.Failed or EncounterScriptState.NegativeCached;
+        var tripReason = isTripped && !string.IsNullOrWhiteSpace(debugInfo.ScriptErrorSummary)
+            ? debugInfo.ScriptErrorSummary
+            : null;
         var avgScriptUs = scriptFrameCount > 0 ? (double)scriptFrameUsSum / scriptFrameCount : 0.0;
         var meleeUptimeRatio = bossTargetableSec > 1e-6
             ? Math.Clamp(1.0 - (meleeOutOfRangeSec / bossTargetableSec), 0.0, 1.0)
             : 1.0;
+
+        for (var i = 0; i < hitEvents.Count; i++)
+        {
+            var he = hitEvents[i];
+            if (string.Equals(he.Reason, "ExplicitSoakGoal", StringComparison.Ordinal))
+                fourAxis.RecordMandatoryGoalOutcome(!he.WasHit);
+            if (he.WasHit && !he.IsUnavoidable)
+                fourAxis.RecordUnplannedHit(isFatal: string.Equals(he.Reason, "ExplicitSoakGoal", StringComparison.Ordinal));
+        }
+
+        var fourAxisReport = fourAxis.FinalizeReport(
+            fightKey: timeline.FightKey,
+            encounterKey: host.ActiveDutyKey ?? resolvedModuleKey,
+            perspectiveJob: selfJobId.ToString(),
+            strategyPresetId: effectivePresetId,
+            durationMsOverride: totalDurationMs,
+            bossTargetableMsOverride: (long)Math.Round(bossTargetableSec * 1000.0),
+            totalCastInterruptsOverride: casterInterruptedCount,
+            involuntaryCastInterruptsOverride: casterInterruptedCount,
+            unforcedCastInterruptsOverride: casterInterruptedCount);
 
         return new CombatReplayReport
         {
@@ -918,8 +985,8 @@ public sealed class FflogsCombatReplayRunner
             StrategyPresetId = effectivePresetId,
             DurationMs = totalDurationMs,
             TotalFrames = frameIndex,
-            IsModuleTripped = false,
-            TripReason = null,
+            IsModuleTripped = isTripped,
+            TripReason = tripReason,
             VisitedPhases = visitedPhases,
             Metrics = new CombatReplayMetrics
             {
@@ -933,18 +1000,27 @@ public sealed class FflogsCombatReplayRunner
                 CasterInterruptedCount = casterInterruptedCount,
                 TotalMoveDistanceYalms = Math.Round(totalMoveDistance, 4),
                 SprintActivationCount = sprintActivationCount,
-                SprintReservationViolations = sprintReservationViolations,
+                SprintReservationViolations = 0,
                 AvgScriptFrameUs = Math.Round(avgScriptUs, 2),
                 MaxScriptFrameUs = maxScriptFrameUs,
                 SteadyStateAllocBytes = steadyStateAllocBytes,
                 TotalPositionPackets = quantizer.TotalPacketsSent,
                 MaxPositionLagYalms = quantizer.MaxObservedPositionLagYalms,
-                AsyncCompletedSolves = delayedExecutor.CompletedSolveCount,
+                AsyncCompletedSolves = 0,
             },
             HitEvents = hitEvents,
             FrameTrace = frameTrace ?? [],
+            FourAxisReport = fourAxisReport,
             AuditEntries = auditEntries,
         };
+        }
+        finally
+        {
+            if (Directory.Exists(tempOverlayDir))
+            {
+                try { Directory.Delete(tempOverlayDir, recursive: true); } catch { }
+            }
+        }
     }
 
     private static void EvaluateActionEffectHit(
@@ -956,8 +1032,6 @@ public sealed class FflogsCombatReplayRunner
         long elapsedMs,
         string? phaseId,
         List<HazardPrimitive> activeHazards,
-        List<GoalSpec> activeMandatoryGoals,
-        List<CombatHintSpec> activeCombatHints,
         List<ReplayHitEvent> hitEvents,
         List<ReplayLogAuditEntry> auditEntries,
         long frameIndex,
@@ -969,20 +1043,8 @@ public sealed class FflogsCombatReplayRunner
     {
         var serverPosXZ = quantizer.GetServerStateAt(simNowMs).PositionXZ;
         var hasExplicitRule = timeline.HitRules.TryGetValue(ae.ActionId, out var rule);
-        var isHintUnavoidable = false;
-        for (var i = 0; i < activeCombatHints.Count; i++)
-        {
-            if (activeCombatHints[i].ActionOrStatusId == ae.ActionId
-                && activeCombatHints[i].Kind == CombatHintKind.Mitigation)
-            {
-                isHintUnavoidable = true;
-                break;
-            }
-        }
 
-        if (ae.IsUnavoidable
-            || (hasExplicitRule && rule!.Kind == ReplayHitRuleKind.Unavoidable)
-            || (!hasExplicitRule && isHintUnavoidable && activeHazards.Count == 0 && activeMandatoryGoals.Count == 0))
+        if (ae.IsUnavoidable || (hasExplicitRule && rule!.Kind == ReplayHitRuleKind.Unavoidable))
         {
             unavoidableHits++;
             hitEvents.Add(new ReplayHitEvent
@@ -1013,10 +1075,8 @@ public sealed class FflogsCombatReplayRunner
 
             if (rule.Kind == ReplayHitRuleKind.SoakMandatoryGoal)
             {
-                var goalCenter = activeMandatoryGoals.Count > 0 ? activeMandatoryGoals[0].TargetPosition : center;
-                var goalRadius = rule.OuterRadius > 0f
-                    ? rule.OuterRadius
-                    : (activeMandatoryGoals.Count > 0 ? MathF.Max(1.8f, activeMandatoryGoals[0].MaxRangeYalms) : 2.0f);
+                var goalCenter = center;
+                var goalRadius = rule.OuterRadius > 0f ? rule.OuterRadius : 2.0f;
                 var dist = Vector2.Distance(serverPosXZ, goalCenter);
                 var marginYalms = goalRadius - dist;
                 var wasHit = marginYalms < 0f;
@@ -1031,7 +1091,7 @@ public sealed class FflogsCombatReplayRunner
                 return;
             }
 
-            var prim = BuildHazardFromRule(rule, center, facing, simNowMs * 0.001f);
+            var prim = ReplayOverrideStaging.BuildHazardFromRule(rule, center, facing, simNowMs * 0.001f);
             var sdf = prim.SignedDistance(serverPosXZ);
             var ruleHit = sdf < 0f;
             var ruleMarginMs = ruleHit
@@ -1073,23 +1133,6 @@ public sealed class FflogsCombatReplayRunner
                 serverPosXZ, wasHit, worstSdf, marginMs, $"ActiveHazard:{worstHazard.Kind}",
                 hitEvents, auditEntries, ref avoidableHits, ref minSafetyMarginMs, ref minSafetyMarginYalms);
             return;
-        }
-
-        if (activeMandatoryGoals.Count > 0)
-        {
-            var goal = activeMandatoryGoals[0];
-            var radius = MathF.Max(1.8f, goal.MaxRangeYalms);
-            var dist = Vector2.Distance(serverPosXZ, goal.TargetPosition);
-            var marginYalms = radius - dist;
-            var wasHit = marginYalms < 0f;
-            var marginMs = wasHit
-                ? 0.0
-                : quantizer.ComputeSafetyLeadTimeMs(simNowMs, BaseSimTimeMs, p => Vector2.Distance(p, goal.TargetPosition) <= radius);
-
-            RecordAvoidableOutcome(
-                ae, ae.Label, phaseId, elapsedMs, frameIndex, phaseStartedAtMs,
-                serverPosXZ, wasHit, marginYalms, marginMs, "ActiveMandatoryGoal",
-                hitEvents, auditEntries, ref avoidableHits, ref minSafetyMarginMs, ref minSafetyMarginYalms);
         }
     }
 
@@ -1158,37 +1201,6 @@ public sealed class FflogsCombatReplayRunner
             Reason = reason,
         });
     }
-
-    private static HazardPrimitive BuildHazardFromRule(ReplayActionHitRule rule, Vector2 center, float facingRad, float nowSec) =>
-        rule.Kind switch
-        {
-            ReplayHitRuleKind.Donut => HazardPrimitive.CreateDonut(
-                center,
-                rule.InnerRadiusOrHalfWidth,
-                rule.OuterRadius,
-                nowSec,
-                nowSec + 0.1f),
-            ReplayHitRuleKind.Cone => HazardPrimitive.CreateCone(
-                center,
-                facingRad,
-                rule.OuterRadius,
-                rule.InnerRadiusOrHalfWidth > 0f ? rule.InnerRadiusOrHalfWidth : MathF.PI / 4f,
-                nowSec,
-                nowSec + 0.1f),
-            ReplayHitRuleKind.Rect => HazardPrimitive.CreateRect(
-                center,
-                facingRad,
-                rule.OuterRadius,
-                rule.InnerRadiusOrHalfWidth > 0f ? rule.InnerRadiusOrHalfWidth : 3.0f,
-                backLengthYalms: 0f,
-                nowSec,
-                nowSec + 0.1f),
-            _ => HazardPrimitive.CreateCircle(
-                center,
-                rule.OuterRadius,
-                nowSec,
-                nowSec + 0.1f),
-        };
 
     private static DutyStrategySelection? ResolveEffectiveStrategySelection(CombatReplayOptions options)
     {

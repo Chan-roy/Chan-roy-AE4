@@ -49,7 +49,7 @@ public sealed class BossAvoidanceEpochRegressionTests
             entities: [BossEnemy(), HelperCaster(HerpekarisPoisonActionId, isCasting: true, remainingMs: 5_000L, totalMs: 5_000L)],
             events: [castStarted]);
 
-        Span<HazardPrimitive> resolved = stackalloc HazardPrimitive[16];
+        Span<HazardPrimitive> resolved = new HazardPrimitive[16];
         var resolvedCount = rig.Coordinator.CopyResolvedHazardPrimitives(resolved);
         Assert.True(resolvedCount >= 1);
         Assert.InRange(resolved[0].EndSec, 460.7f, 461.0f);
@@ -342,6 +342,8 @@ public sealed class BossAvoidanceEpochRegressionTests
 
     private sealed class OrigenicsRig : IDisposable
     {
+        private readonly string _scriptCacheDir;
+
         public OrigenicsRig()
         {
             Config = new Configuration();
@@ -351,8 +353,10 @@ public sealed class BossAvoidanceEpochRegressionTests
             Config.Mechanics.Radar.ShowWorld3DOverlay = true;
             Config.Mechanics.AsyncSolverEnabled = false;
             Config.Mechanics.CustomDutiesDirectory = FindDutiesDirectory();
+            _scriptCacheDir = Path.Combine(Path.GetTempPath(), "ae4-origenics-cache-" + Guid.NewGuid().ToString("N"));
             var clock = new ZeroClock();
-            Host = new EncounterHost(Config, computeClock: clock);
+            Host = new EncounterHost(Config, computeClock: clock, scriptCacheDirectoryOverride: _scriptCacheDir);
+            Host.PrewarmTerritoryForReplay(OrigenicsTerritoryId, TimeSpan.FromSeconds(30));
             Hints = new MechanicsWorldHintsChannel();
             Coordinator = new MechanicsCoordinator(
                 Config,
@@ -396,7 +400,20 @@ public sealed class BossAvoidanceEpochRegressionTests
             Coordinator.OnCombatFrame(in frame, isCombatPaused: false, isCombatStopped: false);
         }
 
-        public void Dispose() => Coordinator.Dispose();
+        public void Dispose()
+        {
+            Coordinator.Dispose();
+            Host.Dispose();
+            try
+            {
+                if (Directory.Exists(_scriptCacheDir))
+                    Directory.Delete(_scriptCacheDir, recursive: true);
+            }
+            catch
+            {
+                // 忽略临时脚本缓存目录清理时的延迟释放。
+            }
+        }
     }
 
     private sealed class ZeroClock : IComputeClock

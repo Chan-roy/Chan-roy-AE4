@@ -32,6 +32,7 @@ public sealed class DutyFlowHostTests : IDisposable
 
     private readonly string _flows = Directory.CreateTempSubdirectory("ae4-dutyflow-").FullName;
     private readonly SimulatedCombatWorld _world = new();
+    private readonly MockDalamudHost _host;
     private readonly ServiceProvider _provider;
     private readonly CombatRoutineService _routine;
     private readonly DutyFlowService _duty;
@@ -48,8 +49,9 @@ public sealed class DutyFlowHostTests : IDisposable
             { "id": "boss", "kind": "BossArena", "position": { "x": 24, "y": 1, "z": 0 }, "primaryBossDataId": 272 }
             """);
 
+        _host = new MockDalamudHost(_world);
         var services = new ServiceCollection();
-        services.AddSingleton<IDalamudHost>(new MockDalamudHost(_world));
+        services.AddSingleton<IDalamudHost>(_host);
         ServiceRegistrar.Register(services);
         SimulatorEnvironment.Apply(services, _world);
         _configuration = new Configuration { Probe = new ProbeSettings { Enabled = false } };
@@ -644,11 +646,11 @@ public sealed class DutyFlowHostTests : IDisposable
 
         var samples = recorder.BuildRecording(DutyEntryMode.DutySupport).Samples;
 
-        // 起点、进战状态变化、超过 1 秒后的小位移；静止重复采样与 Stop 完全重复的最终采样均不追加。
-        Assert.Equal(3, samples.Count);
+        // 起点与进战状态断点保留；静止重复采样以及进战后的移动采样均不追加。
+        Assert.Equal(2, samples.Count);
         Assert.False(samples[0].InCombat);
         Assert.True(samples[1].InCombat);
-        Assert.Equal(1f, samples[2].Position.X);
+        Assert.Equal(0f, samples[1].Position.X);
     }
 
     private sealed class ManualClock : AEAssist4.Framework.Services.IClock
@@ -713,15 +715,20 @@ public sealed class DutyFlowHostTests : IDisposable
         recorder.Start(1041u, 7u, "rec_test", "Recorded Test", 50, new Vector3(0f, 1f, 0f));
         recorder.UpdateFrame(RecorderWorld(1041u, new Vector3(0f, 1f, 0f), inCombat: true), [], isYesNoOpen: false);
         recorder.UpdateFrame(RecorderWorld(1041u, new Vector3(0.5f, 1f, 0f), inCombat: true), [], isYesNoOpen: false);
+        recorder.UpdateFrame(RecorderWorld(1041u, new Vector3(2f, 1f, 0f), inCombat: false), [], isYesNoOpen: false);
+        recorder.UpdateFrame(RecorderWorld(1041u, new Vector3(4f, 1f, 0f), inCombat: false), [], isYesNoOpen: false);
         recorder.Stop();
 
         var samples = recorder.BuildRecording(DutyEntryMode.DutySupport).Samples;
 
-        Assert.Equal(3, samples.Count);
+        // 起点 -> 进战断点（跳过战中 0.5f）-> 脱战重锚 2f -> Stop 强制补采脱战终点 4f。
+        Assert.Equal(4, samples.Count);
         Assert.False(samples[0].InCombat);
         Assert.True(samples[1].InCombat);
-        Assert.True(samples[2].InCombat);
-        Assert.Equal(0.5f, samples[2].Position.X);
+        Assert.False(samples[2].InCombat);
+        Assert.Equal(2f, samples[2].Position.X);
+        Assert.False(samples[3].InCombat);
+        Assert.Equal(4f, samples[3].Position.X);
     }
 
     [Fact]
@@ -830,6 +837,7 @@ public sealed class DutyFlowHostTests : IDisposable
     public void Dispose()
     {
         _provider.Dispose();
+        _host.Dispose();
         Directory.Delete(_flows, recursive: true);
     }
 

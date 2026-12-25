@@ -551,23 +551,6 @@ public sealed class MechanicsRadarOverlayRenderer : IUiOverlayRenderer
         UiFont.Draw(drawList, labelPos, textCol, NorthLabel, tiny);
     }
 
-    private static void DrawRadarBoundsOutline(ImDrawListPtr drawList, in RadarCanvasTransform transform, ArenaBounds bounds, uint borderCol)
-    {
-        if (bounds.Kind == ArenaBoundsKind.Circle)
-        {
-            var c = transform.WorldToScreen(bounds.Center);
-            drawList.AddCircle(c, bounds.Param1 * transform.PixelsPerYalm, borderCol, 48, 1.5f);
-        }
-        else if (bounds.TryComputeAabb(out var min, out var max))
-        {
-            var p0 = transform.WorldToScreen(min);
-            var p1 = transform.WorldToScreen(new Vector2(max.X, min.Y));
-            var p2 = transform.WorldToScreen(max);
-            var p3 = transform.WorldToScreen(new Vector2(min.X, max.Y));
-            drawList.AddQuad(p0, p1, p2, p3, borderCol, 1.5f);
-        }
-    }
-
     private static void DrawRadarBoundsDeck(ImDrawListPtr drawList, in RadarCanvasTransform transform, ArenaBounds bounds, uint fillCol, uint borderCol)
     {
         if (bounds.Kind == ArenaBoundsKind.Circle)
@@ -745,6 +728,9 @@ public sealed class MechanicsRadarOverlayRenderer : IUiOverlayRenderer
         uint fillCol,
         uint strokeCol)
     {
+        if (!float.IsFinite(prim.Origin.X) || !float.IsFinite(prim.Origin.Y))
+            return;
+
         var pxPerYalm = transform.PixelsPerYalm;
         switch (prim.Kind)
         {
@@ -758,11 +744,31 @@ public sealed class MechanicsRadarOverlayRenderer : IUiOverlayRenderer
             }
             case HazardKind.Donut:
             {
+                const int segs = 32;
                 var center = transform.WorldToScreen(prim.Origin);
                 var outer = MathF.Max(2f, prim.Param1 * pxPerYalm);
-                var inner = MathF.Max(0f, prim.Param2 * pxPerYalm);
-                var thick = MathF.Max(2f, outer - inner);
-                drawList.AddCircle(center, (outer + inner) * 0.5f, strokeCol, 32, thick);
+                var inner = Math.Clamp(prim.Param2 * pxPerYalm, 0f, outer);
+                if (inner <= 0.5f)
+                {
+                    drawList.AddCircleFilled(center, outer, fillCol, segs);
+                    drawList.AddCircle(center, outer, strokeCol, segs, 1.2f);
+                    break;
+                }
+
+                Span<Vector2> outerPts = stackalloc Vector2[segs + 1];
+                Span<Vector2> innerPts = stackalloc Vector2[segs + 1];
+                for (var s = 0; s <= segs; s++)
+                {
+                    var ang = (MathF.Tau * s) / segs;
+                    var dir = new Vector2(MathF.Cos(ang), MathF.Sin(ang));
+                    outerPts[s] = center + (dir * outer);
+                    innerPts[s] = center + (dir * inner);
+                    if (s > 0)
+                        drawList.AddQuadFilled(innerPts[s - 1], outerPts[s - 1], outerPts[s], innerPts[s], fillCol);
+                }
+
+                drawList.AddCircle(center, outer, strokeCol, segs, 1.2f);
+                drawList.AddCircle(center, inner, strokeCol, segs, 1.2f);
                 break;
             }
             case HazardKind.Cone:
@@ -832,27 +838,136 @@ public sealed class MechanicsRadarOverlayRenderer : IUiOverlayRenderer
             }
             case HazardKind.Capsule:
             {
+                if (!float.IsFinite(prim.SecondaryPoint.X) || !float.IsFinite(prim.SecondaryPoint.Y) || !float.IsFinite(prim.Param1))
+                    break;
                 var delta = prim.SecondaryPoint - prim.Origin;
                 var len = delta.Length();
                 if (len < 1e-3f)
                 {
                     var c = transform.WorldToScreen(prim.Origin);
-                    drawList.AddCircleFilled(c, MathF.Max(2f, prim.Param1 * pxPerYalm), fillCol, 16);
+                    var r = MathF.Max(2f, prim.Param1 * pxPerYalm);
+                    drawList.AddCircleFilled(c, r, fillCol, 16);
+                    drawList.AddCircle(c, r, strokeCol, 16, 1.2f);
                     break;
                 }
+                const int capSegs = 8;
+                var radius = MathF.Max(0.1f, prim.Param1);
                 var dir = delta / len;
                 var right = new Vector2(dir.Y, -dir.X);
-                DrawRectQuad(drawList, in transform, prim.Origin, dir, right, len, 0f, prim.Param1, fillCol, strokeCol);
+                Span<Vector2> contour = stackalloc Vector2[(capSegs + 1) * 2];
+                var idx = 0;
+                for (var s = 0; s <= capSegs; s++)
+                {
+                    var ang = -MathF.PI * 0.5f + (MathF.PI * s / capSegs);
+                    var offset = (dir * (MathF.Cos(ang) * radius)) + (right * (MathF.Sin(ang) * radius));
+                    contour[idx++] = transform.WorldToScreen(prim.SecondaryPoint + offset);
+                }
+                for (var s = 0; s <= capSegs; s++)
+                {
+                    var ang = MathF.PI * 0.5f + (MathF.PI * s / capSegs);
+                    var offset = (dir * (MathF.Cos(ang) * radius)) + (right * (MathF.Sin(ang) * radius));
+                    contour[idx++] = transform.WorldToScreen(prim.Origin + offset);
+                }
+                drawList.AddConvexPolyFilled(ref contour[0], idx, fillCol);
+                drawList.AddPolyline(ref contour[0], idx, strokeCol, ImDrawFlags.Closed, 1.2f);
                 break;
             }
             case HazardKind.Polygon when prim.VertexCount >= 3:
             {
                 Span<Vector2> pts = stackalloc Vector2[8];
                 var n = Math.Min((int)prim.VertexCount, 8);
+                var valid = true;
                 for (var v = 0; v < n; v++)
-                    pts[v] = transform.WorldToScreen(prim.PolygonVertices[v]);
-                drawList.AddConvexPolyFilled(ref pts[0], n, fillCol);
-                drawList.AddPolyline(ref pts[0], n, strokeCol, ImDrawFlags.Closed, 1.2f);
+                {
+                    var pv = prim.PolygonVertices[v];
+                    if (!float.IsFinite(pv.X) || !float.IsFinite(pv.Y))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    pts[v] = transform.WorldToScreen(pv);
+                }
+                if (valid)
+                {
+                    drawList.AddConvexPolyFilled(ref pts[0], n, fillCol);
+                    drawList.AddPolyline(ref pts[0], n, strokeCol, ImDrawFlags.Closed, 1.2f);
+                }
+                break;
+            }
+            case HazardKind.LineOfSight:
+            {
+                var maxRange = MathF.Max(0.5f, prim.Param1);
+                if (prim.LoSMode == LineOfSightMode.Rect)
+                {
+                    var fwd = HazardPrimitive.DirectionFromFacing(prim.FacingRadians);
+                    var right = new Vector2(fwd.Y, -fwd.X);
+                    var hw = prim.Param2 > 0f ? prim.Param2 : maxRange;
+                    DrawRectQuad(drawList, in transform, prim.Origin, fwd, right, maxRange, 0f, hw, fillCol, strokeCol);
+                }
+                else
+                {
+                    var center = transform.WorldToScreen(prim.Origin);
+                    var radiusPx = MathF.Max(2f, maxRange * pxPerYalm);
+                    drawList.AddCircleFilled(center, radiusPx, fillCol, 32);
+                    drawList.AddCircle(center, radiusPx, strokeCol, 32, 1.2f);
+                }
+
+                // 绘制存活遮挡体及其后方安全阴影区（青绿色半透明覆盖，便于 2D 雷达直观辨识掩体）。
+                const uint ShadowFill = 0x554CE0A0u;
+                const uint ShadowStroke = 0xCC4CE0A0u;
+                const uint BlockerFill = 0xAA8A9BA8u;
+                const uint BlockerStroke = 0xFFE6EEF2u;
+                var blockerCount = Math.Min((int)prim.LoSBlockerCount, LineOfSightShelterSpec.MaxBlockers);
+                var blockers = prim.LoSBlockers;
+                var rectDir = prim.LoSMode == LineOfSightMode.Rect ? HazardPrimitive.DirectionFromFacing(prim.FacingRadians) : Vector2.Zero;
+                var rectRight = new Vector2(rectDir.Y, -rectDir.X);
+                const int segs = 6;
+                Span<Vector2> innerPts = stackalloc Vector2[segs + 1];
+                Span<Vector2> outerPts = stackalloc Vector2[segs + 1];
+                for (var b = 0; b < blockerCount; b++)
+                {
+                    var blocker = blockers[b];
+                    if (!float.IsFinite(blocker.CenterXZ.X) || !float.IsFinite(blocker.CenterXZ.Y) || blocker.RadiusYalms <= 0.05f)
+                        continue;
+
+                    if (prim.LoSMode == LineOfSightMode.Rect)
+                    {
+                        var startOffset = prim.LoSSafeInsideHitbox ? -blocker.RadiusYalms : 0.1f;
+                        var shadowOrigin = blocker.CenterXZ + (rectDir * startOffset);
+                        var shadowLen = MathF.Max(0.5f, maxRange + blocker.RadiusYalms);
+                        DrawRectQuad(drawList, in transform, shadowOrigin, rectDir, rectRight, shadowLen, 0f, blocker.RadiusYalms, ShadowFill, ShadowStroke);
+                    }
+                    else
+                    {
+                        var toB = blocker.CenterXZ - prim.Origin;
+                        var distB = toB.Length();
+                        if (distB > blocker.RadiusYalms + 1e-3f)
+                        {
+                            var angleToB = MathF.Atan2(toB.X, toB.Y);
+                            var halfAngle = MathF.Asin(Math.Clamp(blocker.RadiusYalms / distB, 0f, 1f));
+                            var innerR = prim.LoSSafeInsideHitbox ? MathF.Max(0f, distB - blocker.RadiusYalms) : (distB + 0.1f);
+                            var outerR = MathF.Max(innerR + 0.5f, maxRange);
+                            for (var s = 0; s <= segs; s++)
+                            {
+                                var ang = angleToB + halfAngle * ((2f * s / segs) - 1f);
+                                var dir = HazardPrimitive.DirectionFromFacing(ang);
+                                innerPts[s] = transform.WorldToScreen(prim.Origin + (dir * innerR));
+                                outerPts[s] = transform.WorldToScreen(prim.Origin + (dir * outerR));
+                                if (s > 0)
+                                    drawList.AddQuadFilled(innerPts[s - 1], outerPts[s - 1], outerPts[s], innerPts[s], ShadowFill);
+                            }
+                            drawList.AddPolyline(ref innerPts[0], segs + 1, ShadowStroke, ImDrawFlags.None, 1.0f);
+                            drawList.AddPolyline(ref outerPts[0], segs + 1, ShadowStroke, ImDrawFlags.None, 1.0f);
+                            drawList.AddLine(innerPts[0], outerPts[0], ShadowStroke, 1.0f);
+                            drawList.AddLine(innerPts[segs], outerPts[segs], ShadowStroke, 1.0f);
+                        }
+                    }
+
+                    var bc = transform.WorldToScreen(blocker.CenterXZ);
+                    var br = MathF.Max(2f, blocker.RadiusYalms * pxPerYalm);
+                    drawList.AddCircleFilled(bc, br, BlockerFill, 16);
+                    drawList.AddCircle(bc, br, BlockerStroke, 16, 1.2f);
+                }
                 break;
             }
             default:
@@ -907,9 +1022,13 @@ public sealed class MechanicsRadarOverlayRenderer : IUiOverlayRenderer
             ref readonly var kb = ref snapshot.Knockbacks[i];
             if (kb.ImmunityState == KnockbackImmunityState.ImmuneCovered)
                 continue;
+            if (!float.IsFinite(kb.RemainingSec) || kb.RemainingSec > 8.0f)
+                continue;
 
             if (kb.LandingSafety == KnockbackLandingSafety.AmbiguousOrigin)
             {
+                if (!float.IsFinite(kb.OriginXZ.X) || !float.IsFinite(kb.OriginXZ.Y))
+                    continue;
                 var orig = transform.WorldToScreen(kb.OriginXZ);
                 drawList.AddCircle(orig, 5.5f * transform.DpiScale, dangerCol, 12, 1.6f * transform.DpiScale);
                 continue;
@@ -919,6 +1038,8 @@ public sealed class MechanicsRadarOverlayRenderer : IUiOverlayRenderer
             var endXZ = isUnsafe && Vector2.DistanceSquared(snapshot.SelfPosition, kb.ClampedLandingXZ) >= 0.04f
                 ? kb.ClampedLandingXZ
                 : kb.PredictedLandingXZ;
+            if (!float.IsFinite(endXZ.X) || !float.IsFinite(endXZ.Y))
+                continue;
             var to = transform.WorldToScreen(endXZ);
             var col = isUnsafe
                 ? dangerCol

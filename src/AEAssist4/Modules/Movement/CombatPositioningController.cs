@@ -7,19 +7,31 @@ using AEAssist4.Mechanics;
 namespace AEAssist4.Movement;
 
 /// <summary>
-/// 4 人本非首领拉怪（及首领场内超距）战斗走位控制器：
-/// 按职能射程、迟滞死区与 0.5s 停稳锁决定接敌站位；远距/高差/视线受阻走 Navex 寻路，
-/// 近距清晰视线走本地直行并与避险危险区校验融合，绝不踩进已知 AoE。
+/// 3D 走廊、高低差地形与拐角视线绕障战斗走位控制器：
+/// 在 4 人本走廊拉怪、跨区域远距接敌、存在显著高度差或视线被墙柱遮挡时主导 3D Navex 寻路与安全接近；
+/// 当机制避险启用移动控制且处于无 3D 障碍的平面首领场地（或机制当帧主动避险/保锁）时主动礼让，消除双脑站位冲突。
 /// </summary>
 public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatPositioningSource
 {
     /// <summary>停止移动后的最小驻留防抖时长（秒）。</summary>
     public const float StopHoldDurationSec = 0.5f;
 
-    /// <summary>近距离直行与远距离 Navex 路由的水平距离分界（雅尔姆）。</summary>
-    public const float DirectMoveMaxDistanceYalms = 9.0f;
+    /// <summary>进入 Navex 寻路模式的水平距离迟滞上限（雅尔姆）。</summary>
+    public const float NavexEnterDistanceYalms = 10.5f;
 
-    /// <summary>触发 Navex 寻路的最小高度差（雅尔姆）。</summary>
+    /// <summary>退出 Navex 寻路回切直行的水平距离迟滞下限（雅尔姆）。</summary>
+    public const float NavexExitDistanceYalms = 7.5f;
+
+    /// <summary>视线恢复清晰后退出 Navex 模式前需连续保持的最短时长（秒）。</summary>
+    public const float NavexLosClearExitHoldSec = 0.35f;
+
+    /// <summary>既往视线通畅的目标在地面视线查询变阻时，切入 <c>los_blocked</c> 前需持续保持的最短防抖时长（秒）。</summary>
+    public const float GroundLosBlockedDebounceSec = 0.25f;
+
+    /// <summary>Navex 寻路期间锁定锚点实体移动超过该距离才重算落点，避免随玩家移动旋转漂移。</summary>
+    public const float NavexAnchorRecomputeMoveYalms = 2.0f;
+
+    /// <summary>触发 Navex 寻路与 3D 高度差覆写的最小高度差（雅尔姆）。</summary>
     public const float NavexHeightDeltaThresholdYalms = 2.0f;
 
     /// <summary>触发亲信坦克兜底跟随的水平距离阈值（雅尔姆）。</summary>
@@ -45,13 +57,15 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
     private const float PackClusterRadiusYalms = 10.0f;
     private const float MinEffectiveMoveDeltaYalms = 0.45f;
     private const float MaxSearchFromPlayerYalms = 35.0f;
+    private static readonly Vector3 LosSnapHalfExtents = new(3.0f, 4.0f, 3.0f);
     private const int MaxCapturedHostiles = 64;
     private const int MaxCapturedParty = 8;
     private const int MaxCapturedEnemyList = 32;
 
     private readonly CombatPositioningGoalChannel? _goalChannel;
+    private readonly CorridorNavexRouter _router = new();
 
-    // 帧快照缓存（零堆分配，由 OnCombatFrame 写入、EvaluateLatest 消费）。
+    // 帧快照缓存（零堆分配，由 OnCombatFrame 写入、UpdateFromCapturedFrame 消费）。
     private readonly EntitySnapshot[] _capturedHostiles = new EntitySnapshot[MaxCapturedHostiles];
     private readonly PartyMemberSnapshot[] _capturedParty = new PartyMemberSnapshot[MaxCapturedParty];
     private readonly ulong[] _capturedEnemyListIds = new ulong[MaxCapturedEnemyList];
@@ -66,9 +80,39 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
     private bool _capturedHasCloseAoeAction;
     private bool _hasCapturedFrame;
 
+    private IMemApiNavigation? _cachedNavigation;
+    private CorridorNavQueries _cachedNavQueries;
+
+    private enum HealerMoveIntent : byte
+    {
+        None = 0,
+        FollowTank = 1,
+        EngageTarget = 2
+    }
+
+    private readonly record struct RoleEngagementPlan(
+        bool NeedMoveToStart,
+        bool SatisfiedToStop,
+        Vector3 DesiredDest,
+        Vector3 NavexAnchorPos,
+        float GoalMinRange,
+        float GoalMaxRange,
+        float EffectiveStopRange,
+        bool UseMeleeRingGoal,
+        string Reason);
+
+    private readonly record struct DiagBase(
+        bool Enabled,
+        bool HasCapturedFrame,
+        int HostileCount,
+        bool PartyOrPlayerInCombat,
+        JobRole EffectiveRole,
+        CombatPositioningDutyContext DutyContext);
+
     private bool _isMoving;
     private float _stopHoldUntilSec = float.NegativeInfinity;
     private ulong _lastTrackedTargetId;
+    private HealerMoveIntent _healerIntent;
 
     /// <summary>构造战斗走位控制器。</summary>
     public CombatPositioningController(CombatPositioningGoalChannel? goalChannel = null)
@@ -105,16 +149,41 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         _ => fallbackRole ?? JobRole.None
     };
 
-    /// <summary>复位迟滞锁与缓存状态。</summary>
+    /// <summary>
+    /// 判定本帧是否应将平面战斗站位礼让给机制避险模块（消除双脑打架与微抖动）：
+    /// 机制未开移动控制时不礼让；存在 3D 视线阻断或显著高度差时仅在机制主动保命/锁向帧暂让，其余时刻保留 3D Navex 绕障与爬坡；
+    /// 平面首领场地内无 3D 障碍时全权礼让机制避险；走廊清怪期仅在机制主动驱动/保锁时礼让。
+    /// </summary>
+    public static bool ShouldYieldToPlanarMechanics(
+        in CombatPositioningDutyContext dutyContext,
+        in CombatPositioningMechanicsContext mechanicsContext,
+        bool losClear,
+        bool hasElevationObstacle)
+    {
+        if (!mechanicsContext.IsControlMovementEnabled)
+            return false;
+
+        if (!losClear || hasElevationObstacle)
+            return mechanicsContext.IsMicroActivelyDriving;
+
+        var inPlanarBossArena = (dutyContext.IsBossArena && dutyContext.IsInsideBossArena)
+            || mechanicsContext.HasActiveBoundedArena
+            || (mechanicsContext.IsBossEngaged && !dutyContext.IsNonBossCombatHold);
+        return inPlanarBossArena || mechanicsContext.IsMicroActivelyDriving;
+    }
+
+    /// <summary>复位全部迟滞锁与缓存状态。</summary>
     public void Reset()
     {
         _isMoving = false;
+        _healerIntent = HealerMoveIntent.None;
         _stopHoldUntilSec = float.NegativeInfinity;
         _lastTrackedTargetId = 0UL;
+        _router.ResetAll();
+        _goalChannel?.Clear();
         LastPartyOrPlayerInCombat = false;
         LatestCombatPositioningRequest = CombatPositioningRequest.None;
         LastDiagnostics = CombatPositioningDiagnostics.None;
-        _goalChannel?.Clear();
     }
 
     /// <inheritdoc />
@@ -132,28 +201,10 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         _capturedCurrentTarget = frame.CurrentTarget;
 
         var partySpan = frame.Party.Span;
-        var pCount = 0;
-        for (var i = 0; i < partySpan.Length && pCount < MaxCapturedParty; i++)
-            _capturedParty[pCount++] = partySpan[i];
-        _capturedPartyCount = pCount;
+        _capturedPartyCount = Math.Min(partySpan.Length, MaxCapturedParty);
+        partySpan[.._capturedPartyCount].CopyTo(_capturedParty);
 
-        var entities = frame.Entities.Span;
-        var hCount = 0;
-        for (var i = 0; i < entities.Length && hCount < MaxCapturedHostiles; i++)
-        {
-            ref readonly var e = ref entities[i];
-            if (e.ObjectId != 0
-                && e.ObjectId != frame.Player.ObjectId
-                && e.Category == CombatEntityCategory.Hostile
-                && e.IsHostile == true
-                && e.IsDead == false
-                && e.IsTargetable == true
-                && e.PositionYalms is not null)
-            {
-                _capturedHostiles[hCount++] = e;
-            }
-        }
-        _capturedHostileCount = hCount;
+        _capturedHostileCount = CaptureLiveHostiles(frame.Entities.Span, frame.Player.ObjectId, _capturedHostiles);
         _capturedEnemyListCount = CaptureEnemyListIds(frame.EnemyList, _capturedEnemyListIds);
 
         var effectiveRole = ResolveEffectiveRole(frame.Player.JobId, frame.Player.Role);
@@ -171,7 +222,7 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         Reset();
     }
 
-    /// <summary>基于最近捕获的战斗帧、实时副本上下文与活跃危险原语更新当帧战斗走位请求。</summary>
+    /// <summary>基于最近捕获的战斗帧、实时副本上下文、机制平面上下文与活跃危险原语更新当帧战斗走位请求。</summary>
     public CombatPositioningRequest UpdateFromCapturedFrame(
         in CombatPositioningDutyContext dutyContext,
         in CombatPositioningRangeFeedback rangeFeedback,
@@ -180,72 +231,46 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         float nowSec,
         bool enabled,
         float hazardSafetyMarginYalms = HazardSafetyMarginYalms,
-        float hardHazardSafetyMarginYalms = HazardSafetyMarginYalms)
+        float hardHazardSafetyMarginYalms = HazardSafetyMarginYalms,
+        in CombatPositioningNavexFeedback navexFeedback = default,
+        in CombatPositioningMechanicsContext mechanicsContext = default)
     {
         if (!enabled)
         {
             var role = _hasCapturedFrame ? ResolveEffectiveRole(_capturedPlayer.JobId, _capturedPlayer.Role) : JobRole.None;
             Reset();
-            LastDiagnostics = MakeDiagnostics(
-                enabled: false,
-                hasCapturedFrame: _hasCapturedFrame,
-                capturedHostileCount: _capturedHostileCount,
-                partyOrPlayerInCombat: false,
-                effectiveRole: role,
-                isActive: false,
-                skipReason: "Disabled",
-                reason: string.Empty,
-                selectedTargetId: 0UL,
-                targetDistanceYalms: float.NaN,
-                destination3D: Vector3.Zero,
-                preferNavex: false,
-                in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(new DiagBase(false, _hasCapturedFrame, _capturedHostileCount, false, role, dutyContext), false, "Disabled");
         }
 
         if (!_hasCapturedFrame)
         {
             Reset();
-            LastDiagnostics = MakeDiagnostics(
-                enabled: true,
-                hasCapturedFrame: false,
-                capturedHostileCount: 0,
-                partyOrPlayerInCombat: false,
-                effectiveRole: JobRole.None,
-                isActive: false,
-                skipReason: "NoFrame",
-                reason: string.Empty,
-                selectedTargetId: 0UL,
-                targetDistanceYalms: float.NaN,
-                destination3D: Vector3.Zero,
-                preferNavex: false,
-                in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(new DiagBase(true, false, 0, false, JobRole.None, dutyContext), false, "NoFrame");
         }
 
-        Func<Vector3, Vector3, bool>? losCheck = navigation is { IsAvailable: true, IsGroundReady: true }
-            ? navigation.QueryGroundHasLineOfSight
-            : null;
+        var navQueries = CorridorNavQueries.None;
+        if (navigation is { IsAvailable: true, IsGroundReady: true })
+        {
+            if (!ReferenceEquals(_cachedNavigation, navigation))
+            {
+                _cachedNavigation = navigation;
+                _cachedNavQueries = new CorridorNavQueries(
+                    navigation.QueryGroundHasLineOfSight,
+                    p => navigation.QueryGroundContains(p),
+                    navigation.QueryGroundIsConnected,
+                    p => navigation.QueryGroundNearestPoint(p, LosSnapHalfExtents));
+            }
+            navQueries = _cachedNavQueries;
+        }
 
         var req = EvaluateCore(
-            _capturedHeader.SampledAtMs,
-            in _capturedPlayer,
-            in _capturedEncounter,
-            in _capturedCurrentTarget,
+            _capturedHeader.SampledAtMs, in _capturedPlayer, in _capturedEncounter, in _capturedCurrentTarget,
             _capturedParty.AsSpan(0, _capturedPartyCount),
             _capturedHostiles.AsSpan(0, _capturedHostileCount),
             _capturedEnemyListIds.AsSpan(0, _capturedEnemyListCount),
-            _capturedPrimaryActionRange,
-            _capturedHasCloseAoeAction,
-            hasCapturedFrame: true,
-            in dutyContext,
-            in rangeFeedback,
-            activeHazards,
-            losCheck,
-            nowSec,
-            enabled,
-            hazardSafetyMarginYalms,
-            hardHazardSafetyMarginYalms);
+            _capturedPrimaryActionRange, _capturedHasCloseAoeAction,
+            in dutyContext, in rangeFeedback, activeHazards, in navQueries, in navexFeedback, in mechanicsContext,
+            nowSec, enabled, hazardSafetyMarginYalms, hardHazardSafetyMarginYalms);
 
         LatestCombatPositioningRequest = req;
         return req;
@@ -261,53 +286,28 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         float nowSec,
         bool enabled = true,
         float hazardSafetyMarginYalms = HazardSafetyMarginYalms,
-        float hardHazardSafetyMarginYalms = HazardSafetyMarginYalms)
+        float hardHazardSafetyMarginYalms = HazardSafetyMarginYalms,
+        Func<Vector3, bool>? isPointWalkable = null,
+        Func<Vector3, Vector3, bool>? isConnected = null,
+        Func<Vector3, Vector3?>? nearestWalkablePoint = null,
+        in CombatPositioningNavexFeedback navexFeedback = default,
+        in CombatPositioningMechanicsContext mechanicsContext = default)
     {
         var effectiveRole = ResolveEffectiveRole(frame.Player.JobId, frame.Player.Role);
         InspectActionRanges(frame.ActionStates.Span, effectiveRole, out var primaryRange, out var hasCloseAoe);
-
-        // 筛选活体可选敌对单位（复用预分配缓冲，零堆分配）。
-        var entities = frame.Entities.Span;
-        var hCount = 0;
-        for (var i = 0; i < entities.Length && hCount < MaxCapturedHostiles; i++)
-        {
-            ref readonly var e = ref entities[i];
-            if (e.ObjectId != 0
-                && e.ObjectId != frame.Player.ObjectId
-                && e.Category == CombatEntityCategory.Hostile
-                && e.IsHostile == true
-                && e.IsDead == false
-                && e.IsTargetable == true
-                && e.PositionYalms is not null)
-            {
-                _capturedHostiles[hCount++] = e;
-            }
-        }
-
+        var hCount = CaptureLiveHostiles(frame.Entities.Span, frame.Player.ObjectId, _capturedHostiles);
         var elCount = CaptureEnemyListIds(frame.EnemyList, _capturedEnemyListIds);
+        var navQueries = new CorridorNavQueries(hasLineOfSight, isPointWalkable, isConnected, nearestWalkablePoint);
 
         var player = frame.Player;
         var encounter = frame.Encounter;
         var currentTarget = frame.CurrentTarget;
         var req = EvaluateCore(
-            frame.Header.SampledAtMs,
-            in player,
-            in encounter,
-            in currentTarget,
-            frame.Party.Span,
-            _capturedHostiles.AsSpan(0, hCount),
-            _capturedEnemyListIds.AsSpan(0, elCount),
-            primaryRange,
-            hasCloseAoe,
-            hasCapturedFrame: true,
-            in dutyContext,
-            in rangeFeedback,
-            activeHazards,
-            hasLineOfSight,
-            nowSec,
-            enabled,
-            hazardSafetyMarginYalms,
-            hardHazardSafetyMarginYalms);
+            frame.Header.SampledAtMs, in player, in encounter, in currentTarget,
+            frame.Party.Span, _capturedHostiles.AsSpan(0, hCount), _capturedEnemyListIds.AsSpan(0, elCount),
+            primaryRange, hasCloseAoe,
+            in dutyContext, in rangeFeedback, activeHazards, in navQueries, in navexFeedback, in mechanicsContext,
+            nowSec, enabled, hazardSafetyMarginYalms, hardHazardSafetyMarginYalms);
 
         LatestCombatPositioningRequest = req;
         return req;
@@ -323,23 +323,24 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         ReadOnlySpan<ulong> enemyListIds,
         float primaryActionRange,
         bool hasCloseAoeAction,
-        bool hasCapturedFrame,
         in CombatPositioningDutyContext dutyContext,
         in CombatPositioningRangeFeedback rangeFeedback,
         ReadOnlySpan<HazardPrimitive> activeHazards,
-        Func<Vector3, Vector3, bool>? hasLineOfSight,
+        in CorridorNavQueries nav,
+        in CombatPositioningNavexFeedback navexFeedback,
+        in CombatPositioningMechanicsContext mechanicsContext,
         float nowSec,
         bool enabled,
         float hazardSafetyMarginYalms,
         float hardHazardSafetyMarginYalms)
     {
         var role = ResolveEffectiveRole(player.JobId, player.Role);
+        var diag = new DiagBase(enabled, true, liveHostiles.Length, false, role, dutyContext);
 
         if (!enabled)
         {
             Reset();
-            LastDiagnostics = MakeDiagnostics(false, hasCapturedFrame, liveHostiles.Length, false, role, false, "Disabled", string.Empty, 0UL, float.NaN, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(in diag, false, "Disabled");
         }
 
         if (!dutyContext.IsDutyFlowEnabled
@@ -347,86 +348,47 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
             || (!dutyContext.IsNonBossCombatHold && !(dutyContext.IsBossArena && dutyContext.IsInsideBossArena)))
         {
             Reset();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, false, role, false, "NotCombatHold", string.Empty, 0UL, float.NaN, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(in diag, false, "NotCombatHold");
         }
 
-        if (encounter.IsPvp == true
-            || encounter.IsBetweenAreas == true
-            || player.IsDead == true
-            || player.PositionYalms is not { } playerPos
-            || !IsFinite(playerPos))
+        if (encounter.IsPvp == true || encounter.IsBetweenAreas == true || player.IsDead == true
+            || player.PositionYalms is not { } playerPos || !CorridorNavexRouter.IsFinite(playerPos))
         {
-            var skip = encounter.IsPvp == true
-                ? "Pvp"
-                : encounter.IsBetweenAreas == true
-                    ? "BetweenAreas"
-                    : player.IsDead == true
-                        ? "PlayerDead"
-                        : "InvalidPlayerPos";
+            var skip = encounter.IsPvp == true ? "Pvp"
+                : encounter.IsBetweenAreas == true ? "BetweenAreas"
+                : player.IsDead == true ? "PlayerDead" : "InvalidPlayerPos";
             Reset();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, false, role, false, skip, string.Empty, 0UL, float.NaN, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(in diag, false, skip);
         }
 
         var localInCombat = player.InCombat == true || encounter.InCombat == true;
-        var anyEngagedHostile = false;
-        for (var i = 0; i < liveHostiles.Length; i++)
-        {
-            if (IsEngagedHostile(in liveHostiles[i], player.ObjectId, party, enemyListIds))
-            {
-                anyEngagedHostile = true;
-                break;
-            }
-        }
-
-        var partyOrPlayerInCombat = localInCombat || anyEngagedHostile;
+        var partyOrPlayerInCombat = localInCombat || HasAnyEngagedHostile(liveHostiles, player.ObjectId, party, enemyListIds);
         LastPartyOrPlayerInCombat = partyOrPlayerInCombat;
+        diag = diag with { PartyOrPlayerInCombat = partyOrPlayerInCombat };
         if (!partyOrPlayerInCombat && !(dutyContext.IsNonBossCombatHold && liveHostiles.Length > 0))
         {
             Reset();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, false, role, false, "NotInCombat", string.Empty, 0UL, float.NaN, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(in diag, false, "NotInCombat");
         }
 
-        // 1. 选择战斗锚点目标：当前目标 → 最近进战/仇恨列表/锁队友敌对 → 亲信坦克兜底。
-        var hasTarget = TrySelectCombatTarget(
-            in player,
-            currentTarget.ObjectId ?? 0UL,
-            party,
-            liveHostiles,
-            enemyListIds,
-            localInCombat,
-            in dutyContext,
-            out var target);
+        var prefMargin = float.IsFinite(hazardSafetyMarginYalms) && hazardSafetyMarginYalms >= 0f ? hazardSafetyMarginYalms : HazardSafetyMarginYalms;
 
-        var prefMargin = float.IsFinite(hazardSafetyMarginYalms) && hazardSafetyMarginYalms >= 0f
-            ? hazardSafetyMarginYalms
-            : HazardSafetyMarginYalms;
-
-        if (!hasTarget)
+        // 1. 选择战斗锚点目标：当前目标 → 最近已进战/仇恨列表/锁队友敌对 → 亲信坦克兜底。
+        if (!TrySelectCombatTarget(in player, currentTarget.ObjectId ?? 0UL, party, liveHostiles, enemyListIds, localInCombat, in dutyContext, out var target))
         {
+            if (ShouldYieldToPlanarMechanics(in dutyContext, in mechanicsContext, losClear: true, hasElevationObstacle: false))
+            {
+                ClearMovementLatches(armStopHold: false, nowSec: 0f);
+                return RecordInactive(in diag, false, "YieldToPlanarMechanics");
+            }
+
             return TryBuildNpcTankFallback(
-                in player,
-                role,
-                playerPos,
-                party,
-                liveHostiles.Length > 0,
-                liveHostiles.Length,
-                localInCombat,
-                partyOrPlayerInCombat,
-                hasCapturedFrame,
-                in dutyContext,
-                activeHazards,
-                hasLineOfSight,
-                nowSec,
-                sampledAtMs,
-                prefMargin);
+                in diag, player.ObjectId, playerPos, party, liveHostiles.Length > 0, localInCombat,
+                in dutyContext, activeHazards, nav.HasLineOfSight, nowSec, prefMargin);
         }
 
         var targetPos = target.PositionYalms!.Value;
-        var isCastProtected = role is JobRole.MagicDps or JobRole.Healer;
-        var targetHitboxDist = FrameQuery.HitboxDistanceYalms(player, target) ?? HorizontalDistance(playerPos, targetPos);
+        var targetHitboxDist = FrameQuery.HitboxDistanceYalms(player, target) ?? CorridorNavexRouter.HorizontalDistance(playerPos, targetPos);
         var combinedHitbox = MathF.Max(0f, player.HitboxRadiusYalms ?? 0.5f) + MathF.Max(0f, target.HitboxRadiusYalms ?? 0.5f);
 
         var feedbackValid = rangeFeedback.AtMs > 0
@@ -436,241 +398,139 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         var feedbackLosBlocked = feedbackValid && rangeFeedback.IsLineOfSightBlocked;
         var feedbackOutOfRange = feedbackValid && rangeFeedback.IsOutOfRange;
 
-        var groundLosClear = hasLineOfSight is null || hasLineOfSight(playerPos, targetPos);
-        var losClear = groundLosClear && !feedbackLosBlocked;
-
         if (_lastTrackedTargetId != 0UL && _lastTrackedTargetId != target.ObjectId)
+        {
             _stopHoldUntilSec = float.NegativeInfinity;
+            _router.ResetForTargetSwitch();
+        }
         _lastTrackedTargetId = target.ObjectId;
 
-        var packCount = CountClusterHostiles(liveHostiles, targetPos, PackClusterRadiusYalms);
+        var rawGroundLosClear = nav.HasLineOfSight is null || nav.HasLineOfSight(playerPos, targetPos);
+        var groundLosClear = _router.UpdateDebouncedGroundLos(rawGroundLosClear, nowSec);
+        var losClear = groundLosClear && !feedbackLosBlocked;
+        _router.UpdateFailedLosTracking(losClear, targetPos, in navexFeedback);
 
-        // 2. 按职能计算进出迟滞距离与理想落点。
-        bool needMoveToStart;
-        bool satisfiedToStop;
-        Vector3 desiredDest;
-        float goalMinRange;
-        float goalMaxRange;
-        bool useMeleeRingGoal;
-        string reason;
+        var hasElevationObstacle = _router.UpdateElevationObstacle(playerPos, targetPos, losClear, in nav);
 
-        switch (role)
+        // 2. 平面机制礼让边界：无 3D 视线/高低差障碍的平面首领场地或机制主动避险/保锁帧，全权礼让机制避险。
+        if (ShouldYieldToPlanarMechanics(in dutyContext, in mechanicsContext, losClear, hasElevationObstacle))
         {
-            case JobRole.Tank:
-            {
-                var anchorPoint = targetPos;
-                var metricDist = targetHitboxDist;
-                if (dutyContext.IsNonBossCombatHold && packCount >= 2
-                    && TryComputePackCentroid(liveHostiles, player.ObjectId, party, enemyListIds, targetPos, PackClusterRadiusYalms, out var centroid))
-                {
-                    anchorPoint = centroid;
-                    var centroidGap = MathF.Max(0f, HorizontalDistance(playerPos, centroid) - combinedHitbox);
-                    metricDist = MathF.Max(targetHitboxDist, centroidGap);
-                }
-
-                needMoveToStart = metricDist > TankEnterRangeYalms;
-                satisfiedToStop = metricDist <= TankStopRangeYalms;
-                desiredDest = ComputeStandPoint(playerPos, anchorPoint, combinedHitbox + 1.4f);
-                goalMinRange = MathF.Max(0.4f, combinedHitbox * 0.5f);
-                goalMaxRange = combinedHitbox + TankStopRangeYalms;
-                useMeleeRingGoal = true;
-                reason = "tank_engage";
-                break;
-            }
-
-            case JobRole.MeleeDps:
-            {
-                needMoveToStart = targetHitboxDist > MeleeEnterRangeYalms;
-                satisfiedToStop = targetHitboxDist <= MeleeStopRangeYalms;
-                desiredDest = ComputeStandPoint(playerPos, targetPos, combinedHitbox + 1.4f);
-                goalMinRange = MathF.Max(0.4f, combinedHitbox * 0.5f);
-                goalMaxRange = combinedHitbox + MeleeStopRangeYalms;
-                useMeleeRingGoal = true;
-                reason = "melee_engage";
-                break;
-            }
-
-            case JobRole.MagicDps:
-            {
-                var enterRange = primaryActionRange is >= 12f and <= 30f
-                    ? MathF.Min(DefaultRangedEnterRangeYalms, primaryActionRange - 3.0f)
-                    : DefaultRangedEnterRangeYalms;
-                enterRange = Math.Clamp(enterRange, 12.0f, DefaultRangedEnterRangeYalms);
-                var stopRange = MathF.Min(DefaultRangedStopRangeYalms, enterRange - 3.0f);
-
-                needMoveToStart = targetHitboxDist > enterRange;
-                satisfiedToStop = targetHitboxDist <= stopRange;
-                desiredDest = ComputeStandPoint(playerPos, targetPos, combinedHitbox + MathF.Max(2.0f, stopRange - 1.0f));
-                goalMinRange = 0f;
-                goalMaxRange = combinedHitbox + stopRange;
-                useMeleeRingGoal = false;
-                reason = "caster_engage";
-                break;
-            }
-
-            case JobRole.RangedDps:
-            {
-                var closeAoe = packCount >= 3 && hasCloseAoeAction;
-                var enterRange = closeAoe ? RangedCloseAoeEnterRangeYalms : DefaultRangedEnterRangeYalms;
-                var stopRange = closeAoe ? RangedCloseAoeStopRangeYalms : DefaultRangedStopRangeYalms;
-
-                needMoveToStart = targetHitboxDist > enterRange;
-                satisfiedToStop = targetHitboxDist <= stopRange;
-                desiredDest = ComputeStandPoint(playerPos, targetPos, combinedHitbox + MathF.Max(2.0f, stopRange - 1.0f));
-                goalMinRange = 0f;
-                goalMaxRange = combinedHitbox + stopRange;
-                useMeleeRingGoal = false;
-                reason = closeAoe ? "ranged_aoe_engage" : "ranged_engage";
-                break;
-            }
-
-            case JobRole.Healer:
-            {
-                var hasAllyAnchor = TryGetHealerAllyAnchor(party, player.ObjectId, out var allyPos);
-                var allyDist = hasAllyAnchor ? HorizontalDistance(playerPos, allyPos) : 0f;
-
-                var allyNeedsMove = hasAllyAnchor && (_isMoving ? allyDist > HealerTankStopRangeYalms : allyDist > HealerTankEnterRangeYalms);
-                var targetNeedsMove = _isMoving ? targetHitboxDist > DefaultRangedStopRangeYalms : targetHitboxDist > DefaultRangedEnterRangeYalms;
-
-                if (allyNeedsMove)
-                {
-                    needMoveToStart = true;
-                    satisfiedToStop = false;
-                    desiredDest = ComputeStandPoint(playerPos, allyPos, HealerTankStopRangeYalms - 1.0f);
-                    goalMinRange = 0f;
-                    goalMaxRange = HealerTankStopRangeYalms;
-                    useMeleeRingGoal = false;
-                    reason = "healer_follow_tank";
-                }
-                else
-                {
-                    needMoveToStart = targetNeedsMove;
-                    satisfiedToStop = !targetNeedsMove && (!hasAllyAnchor || allyDist <= HealerTankStopRangeYalms);
-                    desiredDest = ComputeStandPoint(playerPos, targetPos, combinedHitbox + DefaultRangedStopRangeYalms - 1.0f);
-                    if (hasAllyAnchor && HorizontalDistance(desiredDest, allyPos) > HealerTankEnterRangeYalms - 1.0f)
-                        desiredDest = ClampToRadius(desiredDest, allyPos, HealerTankEnterRangeYalms - 1.0f);
-                    goalMinRange = 0f;
-                    goalMaxRange = combinedHitbox + DefaultRangedStopRangeYalms;
-                    useMeleeRingGoal = false;
-                    reason = "healer_engage";
-                }
-                break;
-            }
-
-            default:
-            {
-                needMoveToStart = targetHitboxDist > DefaultRangedEnterRangeYalms;
-                satisfiedToStop = targetHitboxDist <= DefaultRangedStopRangeYalms;
-                desiredDest = ComputeStandPoint(playerPos, targetPos, combinedHitbox + DefaultRangedStopRangeYalms - 1.0f);
-                goalMinRange = 0f;
-                goalMaxRange = combinedHitbox + DefaultRangedStopRangeYalms;
-                useMeleeRingGoal = false;
-                reason = "default_engage";
-                break;
-            }
+            ClearMovementLatches(armStopHold: false, nowSec: 0f);
+            return RecordInactive(in diag, false, "YieldToPlanarMechanics", targetId: target.ObjectId, targetDist: targetHitboxDist);
         }
 
-        var urgent = !losClear || feedbackOutOfRange || feedbackLosBlocked;
+        // 3. 按职能计算进出迟滞距离与理想落点（仅在走廊推图、3D 绕障或纯 DutyFlow 模式下执行）。
+        var plan = ComputeRoleEngagementPlan(
+            role, playerPos, targetPos, targetHitboxDist, combinedHitbox, player.ObjectId,
+            party, liveHostiles, enemyListIds, primaryActionRange, hasCloseAoeAction, in dutyContext);
+
+        var desiredDest = plan.DesiredDest;
+        var reason = plan.Reason;
+        var isRangedLike = role is JobRole.MagicDps or JobRole.RangedDps or JobRole.Healer;
+        var effectiveOutOfRangeUrgent = feedbackOutOfRange
+            && (!isRangedLike || targetHitboxDist > MathF.Max(8.0f, plan.EffectiveStopRange - 2.0f));
+        var urgent = !losClear || effectiveOutOfRangeUrgent || feedbackLosBlocked;
         if (feedbackLosBlocked || !groundLosClear)
             reason = "los_blocked";
-        else if (feedbackOutOfRange)
+        else if (effectiveOutOfRangeUrgent)
             reason = "out_of_range";
 
-        // 反馈触发超距或视线受阻且按射程已落点原地时，向目标本身推进以消除遮挡/边界误差。
-        if (urgent && HorizontalDistance(playerPos, desiredDest) < 1.5f)
-            desiredDest = ComputeStandPoint(playerPos, targetPos, combinedHitbox + MathF.Min(2.0f, goalMaxRange * 0.5f));
-
-        // 3. 进出迟滞与 0.5s 停稳锁。
-        if (!_isMoving)
-        {
-            if (!needMoveToStart && !urgent)
-            {
-                _goalChannel?.Clear();
-                LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, partyOrPlayerInCombat, role, false, "WithinRange", reason, target.ObjectId, targetHitboxDist, Vector3.Zero, false, in dutyContext);
-                return CombatPositioningRequest.None;
-            }
-
-            if (!urgent && nowSec < _stopHoldUntilSec)
-            {
-                _goalChannel?.Clear();
-                LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, partyOrPlayerInCombat, role, false, "StopHoldLock", reason, target.ObjectId, targetHitboxDist, Vector3.Zero, false, in dutyContext);
-                return CombatPositioningRequest.None;
-            }
-
-            _isMoving = true;
-        }
-        else if (satisfiedToStop && !urgent)
-        {
-            _isMoving = false;
-            _stopHoldUntilSec = nowSec + StopHoldDurationSec;
-            _goalChannel?.Clear();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, partyOrPlayerInCombat, role, false, "WithinRange", reason, target.ObjectId, targetHitboxDist, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
-        }
-
-        // 4. 拴绳钳位：绝不拉离当前节点/场地允许半径。
-        if (dutyContext.LeashRadiusYalms > 0f && IsFinite(dutyContext.AnchorPosition))
-            desiredDest = ClampToRadius(desiredDest, dutyContext.AnchorPosition, dutyContext.LeashRadiusYalms);
-
-        var moveHorizontalDist = HorizontalDistance(playerPos, desiredDest);
-        var heightDelta = MathF.Abs(desiredDest.Y - playerPos.Y);
-        if (moveHorizontalDist <= MinEffectiveMoveDeltaYalms && heightDelta <= NavexHeightDeltaThresholdYalms && losClear)
-        {
-            _isMoving = false;
-            _stopHoldUntilSec = nowSec + StopHoldDurationSec;
-            _goalChannel?.Clear();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, partyOrPlayerInCombat, role, false, "WithinMinDelta", reason, target.ObjectId, targetHitboxDist, desiredDest, false, in dutyContext);
-            return CombatPositioningRequest.None;
-        }
-
-        // 5. 混合路由：远距/高差/视线受阻走 Navex，近距清晰视线走直行；两条路径均须校验危险区安全。
-        var preferNavex = moveHorizontalDist > DirectMoveMaxDistanceYalms
-            || heightDelta > NavexHeightDeltaThresholdYalms
-            || !groundLosClear
-            || feedbackLosBlocked;
         var hardMargin = float.IsFinite(hardHazardSafetyMarginYalms) && hardHazardSafetyMarginYalms >= 0f
             ? MathF.Min(prefMargin, hardHazardSafetyMarginYalms)
             : MathF.Min(prefMargin, HazardSafetyMarginYalms);
 
-        if (activeHazards.Length > 0)
+        if (!losClear)
         {
-            var playerXZ = new Vector2(playerPos.X, playerPos.Z);
-            var destXZ = new Vector2(desiredDest.X, desiredDest.Z);
-            var isPathSafe = !preferNavex
-                ? IsDestinationAndSegmentSafe(activeHazards, playerXZ, destXZ, nowSec, prefMargin)
-                : (!IsPointInsideAnyHazard(activeHazards, destXZ, nowSec, prefMargin)
-                    && (!groundLosClear || IsDestinationAndSegmentSafe(activeHazards, playerXZ, destXZ, nowSec, prefMargin)));
-
-            if (!isPathSafe)
-            {
-                var ringRadius = MathF.Max(combinedHitbox + 1.0f, HorizontalDistance(targetPos, desiredDest));
-                if (TryFindSafeStandPoint(activeHazards, playerPos, targetPos, ringRadius, in dutyContext, nowSec, prefMargin, checkSegment: !preferNavex || groundLosClear, out var safeDest)
-                    || (hardMargin < prefMargin - 1e-3f
-                        && TryFindSafeStandPoint(activeHazards, playerPos, targetPos, ringRadius, in dutyContext, nowSec, hardMargin, checkSegment: !preferNavex || groundLosClear, out safeDest)))
-                {
-                    desiredDest = safeDest;
-                }
-                else
-                {
-                    // 整个接敌环被 AoE 覆盖：绝不主动踩火，交由避险层接管或原地等待。
-                    _goalChannel?.Clear();
-                    LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, partyOrPlayerInCombat, role, false, "HazardBlocked", reason, target.ObjectId, targetHitboxDist, desiredDest, preferNavex, in dutyContext);
-                    return CombatPositioningRequest.None;
-                }
-            }
+            desiredDest = _router.ResolveLosBlockedDestination(
+                playerPos, targetPos, combinedHitbox, party, player.ObjectId, activeHazards,
+                in nav, in navexFeedback, nowSec, hardMargin);
+        }
+        else if (urgent && CorridorNavexRouter.HorizontalDistance(playerPos, desiredDest) < 1.5f)
+        {
+            var urgentStandDist = isRangedLike
+                ? combinedHitbox + MathF.Max(8.0f, plan.EffectiveStopRange - 3.0f)
+                : combinedHitbox + MathF.Min(2.0f, plan.GoalMaxRange * 0.5f);
+            desiredDest = CorridorNavexRouter.ComputeStandPoint(playerPos, targetPos, urgentStandDist);
         }
 
-        if (!preferNavex)
+        // 非首领走廊持战期抑制穿透至 MacroNavex；首领房内仅在机制未控移且已进战时保留持锁，避免与机制争锁。
+        var suppressMacroHold = dutyContext.IsNonBossCombatHold
+            ? partyOrPlayerInCombat
+            : (localInCombat && !mechanicsContext.IsControlMovementEnabled);
+
+        // 4. 进出迟滞与 0.5s 停稳锁。
+        if (!_isMoving)
         {
-            // 向避险求解器发布近距接敌 GoalSpec，使走廊躲 AoE 时顺带贴近攻击环。
-            if (_goalChannel is not null)
+            if (!plan.NeedMoveToStart && !urgent)
             {
-                var targetXZ = new Vector2(targetPos.X, targetPos.Z);
-                var goal = useMeleeRingGoal
-                    ? GoalSpec.CreateMeleeTargetRing(targetXZ, goalMinRange, goalMaxRange, uptimeWeight: 2.5f)
-                    : GoalSpec.CreateRangedCircle(targetXZ, goalMaxRange, uptimeWeight: 1.5f);
-                _goalChannel.Publish(in goal, sampledAtMs);
+                ClearMovementLatches(armStopHold: false, nowSec: 0f);
+                return RecordInactive(in diag, suppressMacroHold, "WithinRange", reason, target.ObjectId, targetHitboxDist);
             }
+
+            if (!urgent && nowSec < _stopHoldUntilSec)
+            {
+                _healerIntent = HealerMoveIntent.None;
+                _goalChannel?.Clear();
+                return RecordInactive(in diag, suppressMacroHold, "StopHoldLock", reason, target.ObjectId, targetHitboxDist);
+            }
+
+            _isMoving = true;
+        }
+        else if (plan.SatisfiedToStop && !urgent)
+        {
+            ClearMovementLatches(armStopHold: true, nowSec: nowSec);
+            return RecordInactive(in diag, suppressMacroHold, "WithinRange", reason, target.ObjectId, targetHitboxDist);
+        }
+
+        // 5. 拴绳钳位与最小位移死区校验。
+        desiredDest = _router.ApplyLeashClamp(playerPos, desiredDest, losClear, in dutyContext, in nav);
+        var moveHorizontalDist = CorridorNavexRouter.HorizontalDistance(playerPos, desiredDest);
+        var heightDelta = MathF.Abs(desiredDest.Y - playerPos.Y);
+        if (moveHorizontalDist <= MinEffectiveMoveDeltaYalms && heightDelta <= NavexHeightDeltaThresholdYalms && losClear)
+        {
+            ClearMovementLatches(armStopHold: true, nowSec: nowSec);
+            return RecordInactive(in diag, suppressMacroHold, "WithinMinDelta", reason, target.ObjectId, targetHitboxDist, desiredDest);
+        }
+
+        // 6. 混合路由与 Navex 锚点锁定。
+        var preferNavex = _router.UpdatePreferNavexHysteresis(moveHorizontalDist, heightDelta, groundLosClear, feedbackLosBlocked, nowSec);
+        if (preferNavex)
+        {
+            if (losClear
+                && nav.IsPointWalkable is not null
+                && (!nav.IsPointWalkable(desiredDest) || (nav.IsConnected is not null && !nav.IsConnected(playerPos, desiredDest))))
+            {
+                var walkableTarget = CorridorNavexRouter.ResolveWalkableTargetOrSnap(playerPos, targetPos, in nav);
+                if (walkableTarget is { } validTarget)
+                    desiredDest = validTarget;
+            }
+
+            desiredDest = _router.ResolveLockedNavexDestination(
+                playerPos, target.ObjectId, plan.NavexAnchorPos, desiredDest, !losClear,
+                in navexFeedback, in dutyContext, activeHazards, nowSec, prefMargin);
+        }
+        else
+        {
+            _router.ClearLockedNavex();
+        }
+
+        // 7. 走廊 AoE 安全校验：绝不主动踩入已知危险区。
+        if (!_router.TryEnsureSafeDestination(
+            activeHazards, playerPos, targetPos, combinedHitbox, target.ObjectId, plan.NavexAnchorPos,
+            groundLosClear, feedbackLosBlocked, in dutyContext, in nav, nowSec, prefMargin, hardMargin,
+            ref desiredDest, ref preferNavex))
+        {
+            _goalChannel?.Clear();
+            return RecordInactive(in diag, suppressMacroHold, "HazardBlocked", reason, target.ObjectId, targetHitboxDist, desiredDest, preferNavex);
+        }
+
+        if (!preferNavex && _goalChannel is not null)
+        {
+            var targetXZ = new Vector2(targetPos.X, targetPos.Z);
+            var goal = plan.UseMeleeRingGoal
+                ? GoalSpec.CreateMeleeTargetRing(targetXZ, plan.GoalMinRange, plan.GoalMaxRange, uptimeWeight: 2.5f)
+                : GoalSpec.CreateRangedCircle(targetXZ, plan.GoalMaxRange, uptimeWeight: 1.5f);
+            _goalChannel.Publish(in goal, sampledAtMs);
         }
         else
         {
@@ -678,226 +538,264 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         }
 
         var arrivalTol = role is JobRole.Tank or JobRole.MeleeDps ? 0.45f : 0.65f;
-        LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, liveHostiles.Length, partyOrPlayerInCombat, role, true, "Active", reason, target.ObjectId, targetHitboxDist, desiredDest, preferNavex, in dutyContext);
+        LastDiagnostics = new CombatPositioningDiagnostics(
+            true, diag.HasCapturedFrame, diag.HostileCount, diag.PartyOrPlayerInCombat, role,
+            IsActive: true, SkipReason: "Active", Reason: reason, SelectedTargetId: target.ObjectId,
+            TargetDistanceYalms: targetHitboxDist, Destination3D: desiredDest, PreferNavex: preferNavex, DutyContext: dutyContext);
         return new CombatPositioningRequest(
             IsActive: true,
             Destination3D: desiredDest,
             ArrivalToleranceYalms: arrivalTol,
             PreferNavex: preferNavex,
-            RequireCastProtection: isCastProtected,
-            Reason: reason);
+            RequireCastProtection: role is JobRole.MagicDps or JobRole.Healer,
+            Reason: reason,
+            SuppressMacroFallback: suppressMacroHold);
+    }
+
+    private RoleEngagementPlan ComputeRoleEngagementPlan(
+        JobRole role,
+        Vector3 playerPos,
+        Vector3 targetPos,
+        float targetHitboxDist,
+        float combinedHitbox,
+        ulong playerId,
+        ReadOnlySpan<PartyMemberSnapshot> party,
+        ReadOnlySpan<EntitySnapshot> liveHostiles,
+        ReadOnlySpan<ulong> enemyListIds,
+        float primaryActionRange,
+        bool hasCloseAoeAction,
+        in CombatPositioningDutyContext dutyContext)
+    {
+        switch (role)
+        {
+            case JobRole.Tank:
+            {
+                var anchorPoint = targetPos;
+                var metricDist = targetHitboxDist;
+                if (dutyContext.IsNonBossCombatHold
+                    && TryComputeEngagedPackCentroid(liveHostiles, playerId, party, enemyListIds, targetPos, PackClusterRadiusYalms, minPackCount: 2, out var centroid))
+                {
+                    anchorPoint = CorridorNavexRouter.ClampToRadius(centroid, targetPos, combinedHitbox + TankStopRangeYalms);
+                    metricDist = MathF.Max(targetHitboxDist, MathF.Max(0f, CorridorNavexRouter.HorizontalDistance(playerPos, anchorPoint) - combinedHitbox));
+                }
+
+                var dest = CorridorNavexRouter.ClampToRadius(
+                    CorridorNavexRouter.ComputeStandPoint(playerPos, anchorPoint, combinedHitbox + 1.4f),
+                    targetPos,
+                    combinedHitbox + TankStopRangeYalms);
+                return new RoleEngagementPlan(metricDist > TankEnterRangeYalms, metricDist <= TankStopRangeYalms, dest, anchorPoint, MathF.Max(0.4f, combinedHitbox * 0.5f), combinedHitbox + TankStopRangeYalms, TankStopRangeYalms, true, "tank_engage");
+            }
+
+            case JobRole.MeleeDps:
+                return new RoleEngagementPlan(
+                    targetHitboxDist > MeleeEnterRangeYalms, targetHitboxDist <= MeleeStopRangeYalms,
+                    CorridorNavexRouter.ComputeStandPoint(playerPos, targetPos, combinedHitbox + 1.4f), targetPos,
+                    MathF.Max(0.4f, combinedHitbox * 0.5f), combinedHitbox + MeleeStopRangeYalms, MeleeStopRangeYalms, true, "melee_engage");
+
+            case JobRole.MagicDps:
+            {
+                var enterRange = primaryActionRange is >= 12f and <= 30f
+                    ? Math.Clamp(MathF.Min(DefaultRangedEnterRangeYalms, primaryActionRange - 3.0f), 12.0f, DefaultRangedEnterRangeYalms)
+                    : DefaultRangedEnterRangeYalms;
+                var stopRange = MathF.Min(DefaultRangedStopRangeYalms, enterRange - 3.0f);
+                return new RoleEngagementPlan(
+                    targetHitboxDist > enterRange, targetHitboxDist <= stopRange,
+                    CorridorNavexRouter.ComputeStandPoint(playerPos, targetPos, combinedHitbox + MathF.Max(2.0f, stopRange - 1.0f)), targetPos,
+                    0f, combinedHitbox + stopRange, stopRange, false, "caster_engage");
+            }
+
+            case JobRole.RangedDps:
+            {
+                var closeAoe = hasCloseAoeAction && CountClusterHostiles(liveHostiles, targetPos, PackClusterRadiusYalms) >= 3;
+                var enterRange = closeAoe ? RangedCloseAoeEnterRangeYalms : DefaultRangedEnterRangeYalms;
+                var stopRange = closeAoe ? RangedCloseAoeStopRangeYalms : DefaultRangedStopRangeYalms;
+                return new RoleEngagementPlan(
+                    targetHitboxDist > enterRange, targetHitboxDist <= stopRange,
+                    CorridorNavexRouter.ComputeStandPoint(playerPos, targetPos, combinedHitbox + MathF.Max(2.0f, stopRange - 1.0f)), targetPos,
+                    0f, combinedHitbox + stopRange, stopRange, false, closeAoe ? "ranged_aoe_engage" : "ranged_engage");
+            }
+
+            case JobRole.Healer:
+            {
+                // 治疗拆分“跟坦”与“接敌”两个独立迟滞态，消除 15y < allyDist <= 20y 时的反向乒乓拉扯。
+                var hasAlly = TryGetHealerAllyAnchor(party, playerId, out var allyPos);
+                var allyDist = hasAlly ? CorridorNavexRouter.HorizontalDistance(playerPos, allyPos) : 0f;
+                var followTank = hasAlly && (_healerIntent == HealerMoveIntent.FollowTank ? allyDist > HealerTankStopRangeYalms : allyDist > HealerTankEnterRangeYalms);
+                var engageTarget = _healerIntent == HealerMoveIntent.EngageTarget ? targetHitboxDist > DefaultRangedStopRangeYalms : targetHitboxDist > DefaultRangedEnterRangeYalms;
+
+                if (followTank)
+                {
+                    _healerIntent = HealerMoveIntent.FollowTank;
+                    return new RoleEngagementPlan(true, false, CorridorNavexRouter.ComputeStandPoint(playerPos, allyPos, HealerTankStopRangeYalms - 1.0f), allyPos, 0f, HealerTankStopRangeYalms, HealerTankStopRangeYalms, false, "healer_follow_tank");
+                }
+
+                var dest = CorridorNavexRouter.ComputeStandPoint(playerPos, targetPos, combinedHitbox + DefaultRangedStopRangeYalms - 1.0f);
+                if (engageTarget)
+                {
+                    _healerIntent = HealerMoveIntent.EngageTarget;
+                    if (hasAlly && CorridorNavexRouter.HorizontalDistance(dest, allyPos) > HealerTankEnterRangeYalms - 1.0f)
+                        dest = CorridorNavexRouter.ClampToRadius(dest, allyPos, HealerTankEnterRangeYalms - 1.0f);
+                }
+                else
+                {
+                    _healerIntent = HealerMoveIntent.None;
+                }
+
+                return new RoleEngagementPlan(engageTarget, !engageTarget, dest, targetPos, 0f, combinedHitbox + DefaultRangedStopRangeYalms, DefaultRangedStopRangeYalms, false, "healer_engage");
+            }
+
+            default:
+                return new RoleEngagementPlan(
+                    targetHitboxDist > DefaultRangedEnterRangeYalms, targetHitboxDist <= DefaultRangedStopRangeYalms,
+                    CorridorNavexRouter.ComputeStandPoint(playerPos, targetPos, combinedHitbox + DefaultRangedStopRangeYalms - 1.0f), targetPos,
+                    0f, combinedHitbox + DefaultRangedStopRangeYalms, DefaultRangedStopRangeYalms, false, "default_engage");
+        }
     }
 
     private CombatPositioningRequest TryBuildNpcTankFallback(
-        in PlayerSnapshot player,
-        JobRole role,
+        in DiagBase diag,
+        ulong playerId,
         Vector3 playerPos,
         ReadOnlySpan<PartyMemberSnapshot> party,
         bool hasAnyLiveHostile,
-        int capturedHostileCount,
         bool localInCombat,
-        bool partyOrPlayerInCombat,
-        bool hasCapturedFrame,
         in CombatPositioningDutyContext dutyContext,
         ReadOnlySpan<HazardPrimitive> activeHazards,
         Func<Vector3, Vector3, bool>? hasLineOfSight,
         float nowSec,
-        long sampledAtMs,
         float prefMargin)
     {
         if (!dutyContext.IsNonBossCombatHold || (!hasAnyLiveHostile && !localInCombat))
         {
             Reset();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, false, !dutyContext.IsNonBossCombatHold ? "NotCombatHold" : "NoTargetNoNpcTank", string.Empty, 0UL, float.NaN, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(in diag, false, !dutyContext.IsNonBossCombatHold ? "NotCombatHold" : "NoTargetNoNpcTank");
         }
 
-        Vector3 npcTankPos = default;
-        var npcTankId = 0UL;
-        var foundNpcTank = false;
-        for (var i = 0; i < party.Length; i++)
-        {
-            ref readonly var m = ref party[i];
-            if (m.ObjectId == 0UL
-                || m.ObjectId == player.ObjectId
-                || !m.IsNpcBuddy
-                || ResolveEffectiveRole(m.JobId, m.Role) != JobRole.Tank
-                || m.IsDead == true
-                || m.PositionYalms is not { } pos
-                || !IsFinite(pos))
-            {
-                continue;
-            }
-
-            npcTankPos = pos;
-            npcTankId = m.ObjectId;
-            foundNpcTank = true;
-            break;
-        }
-
-        if (!foundNpcTank)
+        if (!TryFindNpcTank(party, playerId, out var npcTankId, out var npcTankPos))
         {
             Reset();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, false, "NoTargetNoNpcTank", string.Empty, 0UL, float.NaN, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            return RecordInactive(in diag, false, "NoTargetNoNpcTank");
         }
 
-        var distToTank = HorizontalDistance(playerPos, npcTankPos);
+        var distToTank = CorridorNavexRouter.HorizontalDistance(playerPos, npcTankPos);
+        var suppressMacroHold = diag.PartyOrPlayerInCombat;
         if (!_isMoving)
         {
             if (distToTank <= NpcTankFallbackDistanceYalms)
             {
-                _goalChannel?.Clear();
-                LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, false, "WithinRange", "npc_tank_fallback", npcTankId, distToTank, Vector3.Zero, false, in dutyContext);
-                return CombatPositioningRequest.None;
+                ClearMovementLatches(armStopHold: false, nowSec: 0f);
+                return RecordInactive(in diag, suppressMacroHold, "WithinRange", "npc_tank_fallback", npcTankId, distToTank);
             }
 
             if (nowSec < _stopHoldUntilSec)
             {
                 _goalChannel?.Clear();
-                LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, false, "StopHoldLock", "npc_tank_fallback", npcTankId, distToTank, Vector3.Zero, false, in dutyContext);
-                return CombatPositioningRequest.None;
+                return RecordInactive(in diag, suppressMacroHold, "StopHoldLock", "npc_tank_fallback", npcTankId, distToTank);
             }
 
             _isMoving = true;
         }
         else if (distToTank <= NpcTankTrailOffsetYalms + 2.0f)
         {
-            _isMoving = false;
-            _stopHoldUntilSec = nowSec + StopHoldDurationSec;
-            _goalChannel?.Clear();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, false, "WithinRange", "npc_tank_fallback", npcTankId, distToTank, Vector3.Zero, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            ClearMovementLatches(armStopHold: true, nowSec: nowSec);
+            return RecordInactive(in diag, suppressMacroHold, "WithinRange", "npc_tank_fallback", npcTankId, distToTank);
         }
 
-        var dest = ComputeStandPoint(playerPos, npcTankPos, NpcTankTrailOffsetYalms);
-        if (dutyContext.LeashRadiusYalms > 0f && IsFinite(dutyContext.AnchorPosition))
-            dest = ClampToRadius(dest, dutyContext.AnchorPosition, dutyContext.LeashRadiusYalms);
+        var dest = CorridorNavexRouter.ComputeStandPoint(playerPos, npcTankPos, NpcTankTrailOffsetYalms);
+        if (dutyContext.LeashRadiusYalms > 0f && CorridorNavexRouter.IsFinite(dutyContext.AnchorPosition))
+            dest = CorridorNavexRouter.ClampToRadius(dest, dutyContext.AnchorPosition, dutyContext.LeashRadiusYalms);
 
-        var moveDist = HorizontalDistance(playerPos, dest);
+        var moveDist = CorridorNavexRouter.HorizontalDistance(playerPos, dest);
         if (moveDist <= MinEffectiveMoveDeltaYalms)
         {
-            _isMoving = false;
-            _stopHoldUntilSec = nowSec + StopHoldDurationSec;
-            _goalChannel?.Clear();
-            LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, false, "WithinMinDelta", "npc_tank_fallback", npcTankId, distToTank, dest, false, in dutyContext);
-            return CombatPositioningRequest.None;
+            ClearMovementLatches(armStopHold: true, nowSec: nowSec);
+            return RecordInactive(in diag, suppressMacroHold, "WithinMinDelta", "npc_tank_fallback", npcTankId, distToTank, dest);
         }
 
         var losClear = hasLineOfSight is null || hasLineOfSight(playerPos, dest);
-        var preferNavex = moveDist > DirectMoveMaxDistanceYalms
-            || MathF.Abs(dest.Y - playerPos.Y) > NavexHeightDeltaThresholdYalms
-            || !losClear;
+        var preferNavex = _router.UpdatePreferNavexHysteresis(moveDist, MathF.Abs(dest.Y - playerPos.Y), losClear, false, nowSec);
+        if (preferNavex)
+        {
+            dest = _router.ResolveLockedNavexDestination(
+                playerPos, npcTankId, npcTankPos, dest, isLosBlocked: false,
+                CombatPositioningNavexFeedback.None, in dutyContext, activeHazards, nowSec, prefMargin);
+        }
+        else
+        {
+            _router.ClearLockedNavex();
+        }
 
         if (activeHazards.Length > 0)
         {
             var playerXZ = new Vector2(playerPos.X, playerPos.Z);
             var destXZ = new Vector2(dest.X, dest.Z);
             var unsafeMove = !preferNavex
-                ? !IsDestinationAndSegmentSafe(activeHazards, playerXZ, destXZ, nowSec, prefMargin)
-                : IsPointInsideAnyHazard(activeHazards, destXZ, nowSec, prefMargin);
+                ? !CorridorNavexRouter.IsDestinationAndSegmentSafe(activeHazards, playerXZ, destXZ, nowSec, prefMargin)
+                : CorridorNavexRouter.IsPointInsideAnyHazard(activeHazards, destXZ, nowSec, prefMargin);
             if (unsafeMove)
             {
                 _goalChannel?.Clear();
-                LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, false, "HazardBlocked", "npc_tank_fallback", npcTankId, distToTank, dest, preferNavex, in dutyContext);
-                return CombatPositioningRequest.None;
+                return RecordInactive(in diag, suppressMacroHold, "HazardBlocked", "npc_tank_fallback", npcTankId, distToTank, dest, preferNavex);
             }
         }
 
         _goalChannel?.Clear();
-        LastDiagnostics = MakeDiagnostics(true, hasCapturedFrame, capturedHostileCount, partyOrPlayerInCombat, role, true, "Active", "npc_tank_fallback", npcTankId, distToTank, dest, preferNavex, in dutyContext);
+        LastDiagnostics = new CombatPositioningDiagnostics(
+            true, diag.HasCapturedFrame, diag.HostileCount, diag.PartyOrPlayerInCombat, diag.EffectiveRole,
+            IsActive: true, SkipReason: "Active", Reason: "npc_tank_fallback", SelectedTargetId: npcTankId,
+            TargetDistanceYalms: distToTank, Destination3D: dest, PreferNavex: preferNavex, DutyContext: dutyContext);
         return new CombatPositioningRequest(
             IsActive: true,
             Destination3D: dest,
             ArrivalToleranceYalms: 0.75f,
             PreferNavex: preferNavex,
-            RequireCastProtection: role is JobRole.MagicDps or JobRole.Healer,
-            Reason: "npc_tank_fallback");
+            RequireCastProtection: diag.EffectiveRole is JobRole.MagicDps or JobRole.Healer,
+            Reason: "npc_tank_fallback",
+            SuppressMacroFallback: suppressMacroHold);
     }
 
-    private static bool TrySelectCombatTarget(
-        in PlayerSnapshot player,
-        ulong currentTargetId,
-        ReadOnlySpan<PartyMemberSnapshot> party,
-        ReadOnlySpan<EntitySnapshot> liveHostiles,
-        ReadOnlySpan<ulong> enemyListIds,
-        bool localInCombat,
-        in CombatPositioningDutyContext dutyContext,
-        out EntitySnapshot selected)
+    private void ClearMovementLatches(bool armStopHold, float nowSec)
     {
-        var maxSearchFromAnchor = dutyContext.LeashRadiusYalms > 0f
-            ? dutyContext.LeashRadiusYalms + 25.0f
-            : float.PositiveInfinity;
-        var playerPos = player.PositionYalms!.Value;
+        _isMoving = false;
+        _healerIntent = HealerMoveIntent.None;
+        _router.ClearMovementLatches();
+        if (armStopHold)
+            _stopHoldUntilSec = nowSec + StopHoldDurationSec;
+        _goalChannel?.Clear();
+    }
 
-        // 1. 当前目标优先（已进战/仇恨列表/锁队友或玩家已进战，且在搜索范围内）。
-        if (currentTargetId != 0UL)
+    private CombatPositioningRequest RecordInactive(
+        in DiagBase diag,
+        bool suppressMacroHold,
+        string skipReason,
+        string reason = "",
+        ulong targetId = 0UL,
+        float targetDist = float.NaN,
+        Vector3 dest = default,
+        bool preferNavex = false)
+    {
+        LastDiagnostics = new CombatPositioningDiagnostics(
+            diag.Enabled, diag.HasCapturedFrame, diag.HostileCount, diag.PartyOrPlayerInCombat, diag.EffectiveRole,
+            IsActive: false, SkipReason: skipReason, Reason: reason, SelectedTargetId: targetId,
+            TargetDistanceYalms: targetDist, Destination3D: dest, PreferNavex: preferNavex, DutyContext: diag.DutyContext);
+        return suppressMacroHold ? CombatPositioningRequest.HoldPosition(skipReason) : CombatPositioningRequest.None;
+    }
+
+    private static int CaptureLiveHostiles(ReadOnlySpan<EntitySnapshot> entities, ulong playerObjectId, EntitySnapshot[] destination)
+    {
+        var count = 0;
+        for (var i = 0; i < entities.Length && count < destination.Length; i++)
         {
-            for (var i = 0; i < liveHostiles.Length; i++)
+            ref readonly var e = ref entities[i];
+            if (e.ObjectId != 0 && e.ObjectId != playerObjectId
+                && e.Category == CombatEntityCategory.Hostile && e.IsHostile == true
+                && e.IsDead == false && e.IsTargetable == true
+                && e.PositionYalms is { } pos && CorridorNavexRouter.IsFinite(pos))
             {
-                ref readonly var e = ref liveHostiles[i];
-                if (e.ObjectId != currentTargetId)
-                    continue;
-
-                var engaged = localInCombat || IsEngagedHostile(in e, player.ObjectId, party, enemyListIds);
-                if (engaged && IsWithinSearchScope(e.PositionYalms!.Value, playerPos, in dutyContext, maxSearchFromAnchor))
-                {
-                    selected = e;
-                    return true;
-                }
-                break;
+                destination[count++] = e;
             }
         }
-
-        // 2. 否则挑选最近的已进战/仇恨列表/锁队友敌对实体。
-        var bestIdx = -1;
-        var bestDistSq = float.PositiveInfinity;
-        for (var i = 0; i < liveHostiles.Length; i++)
-        {
-            ref readonly var e = ref liveHostiles[i];
-            if (!IsEngagedHostile(in e, player.ObjectId, party, enemyListIds))
-                continue;
-            var pos = e.PositionYalms!.Value;
-            if (!IsWithinSearchScope(pos, playerPos, in dutyContext, maxSearchFromAnchor))
-                continue;
-            var dSq = HorizontalDistanceSquared(playerPos, pos);
-            if (dSq < bestDistSq)
-            {
-                bestDistSq = dSq;
-                bestIdx = i;
-            }
-        }
-
-        if (bestIdx >= 0)
-        {
-            selected = liveHostiles[bestIdx];
-            return true;
-        }
-
-        selected = default;
-        return false;
-    }
-
-    private static bool IsWithinSearchScope(Vector3 pos, Vector3 playerPos, in CombatPositioningDutyContext dutyContext, float maxFromAnchor)
-    {
-        if (HorizontalDistance(pos, playerPos) <= MaxSearchFromPlayerYalms)
-            return true;
-        if (!float.IsFinite(maxFromAnchor) || !IsFinite(dutyContext.AnchorPosition))
-            return true;
-        return HorizontalDistance(pos, dutyContext.AnchorPosition) <= maxFromAnchor;
-    }
-
-    private static bool IsEngagedHostile(
-        in EntitySnapshot entity,
-        ulong playerId,
-        ReadOnlySpan<PartyMemberSnapshot> party,
-        ReadOnlySpan<ulong> enemyListIds)
-    {
-        if (entity.InCombat == true)
-            return true;
-        if (ContainsObjectId(enemyListIds, entity.ObjectId))
-            return true;
-        return IsPartyObject(entity.CurrentTargetObjectId, playerId, party);
+        return count;
     }
 
     private static int CaptureEnemyListIds(in EnemyListSnapshot enemyList, ulong[] destination)
@@ -916,56 +814,118 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         return count;
     }
 
-    private static bool ContainsObjectId(ReadOnlySpan<ulong> ids, ulong targetId)
+    private static bool TryFindNpcTank(ReadOnlySpan<PartyMemberSnapshot> party, ulong playerId, out ulong npcTankId, out Vector3 npcTankPos)
     {
-        if (targetId == 0UL)
-            return false;
-        for (var i = 0; i < ids.Length; i++)
+        for (var i = 0; i < party.Length; i++)
         {
-            if (ids[i] == targetId)
+            ref readonly var m = ref party[i];
+            if (m.ObjectId != 0UL && m.ObjectId != playerId && m.IsNpcBuddy
+                && ResolveEffectiveRole(m.JobId, m.Role) == JobRole.Tank
+                && m.IsDead != true && m.PositionYalms is { } pos && CorridorNavexRouter.IsFinite(pos))
+            {
+                npcTankId = m.ObjectId;
+                npcTankPos = pos;
+                return true;
+            }
+        }
+
+        npcTankId = 0UL;
+        npcTankPos = default;
+        return false;
+    }
+
+    private static bool TrySelectCombatTarget(
+        in PlayerSnapshot player,
+        ulong currentTargetId,
+        ReadOnlySpan<PartyMemberSnapshot> party,
+        ReadOnlySpan<EntitySnapshot> liveHostiles,
+        ReadOnlySpan<ulong> enemyListIds,
+        bool localInCombat,
+        in CombatPositioningDutyContext dutyContext,
+        out EntitySnapshot selected)
+    {
+        var maxSearchFromAnchor = dutyContext.LeashRadiusYalms > 0f ? dutyContext.LeashRadiusYalms + 25.0f : float.PositiveInfinity;
+        var playerPos = player.PositionYalms!.Value;
+
+        if (currentTargetId != 0UL)
+        {
+            for (var i = 0; i < liveHostiles.Length; i++)
+            {
+                ref readonly var e = ref liveHostiles[i];
+                if (e.ObjectId != currentTargetId)
+                    continue;
+
+                var engaged = localInCombat || IsEngagedHostile(in e, player.ObjectId, party, enemyListIds);
+                if (engaged && IsWithinSearchScope(e.PositionYalms!.Value, playerPos, in dutyContext, maxSearchFromAnchor))
+                {
+                    selected = e;
+                    return true;
+                }
+                break;
+            }
+        }
+
+        var bestIdx = -1;
+        var bestDistSq = float.PositiveInfinity;
+        for (var i = 0; i < liveHostiles.Length; i++)
+        {
+            ref readonly var e = ref liveHostiles[i];
+            if (!IsEngagedHostile(in e, player.ObjectId, party, enemyListIds))
+                continue;
+            var pos = e.PositionYalms!.Value;
+            if (!IsWithinSearchScope(pos, playerPos, in dutyContext, maxSearchFromAnchor))
+                continue;
+            var dSq = CorridorNavexRouter.HorizontalDistanceSquared(playerPos, pos);
+            if (dSq < bestDistSq)
+            {
+                bestDistSq = dSq;
+                bestIdx = i;
+            }
+        }
+
+        if (bestIdx >= 0)
+        {
+            selected = liveHostiles[bestIdx];
+            return true;
+        }
+
+        selected = default;
+        return false;
+    }
+
+    private static bool IsWithinSearchScope(Vector3 pos, Vector3 playerPos, in CombatPositioningDutyContext dutyContext, float maxFromAnchor) =>
+        CorridorNavexRouter.HorizontalDistance(pos, playerPos) <= MaxSearchFromPlayerYalms
+        || !float.IsFinite(maxFromAnchor)
+        || !CorridorNavexRouter.IsFinite(dutyContext.AnchorPosition)
+        || CorridorNavexRouter.HorizontalDistance(pos, dutyContext.AnchorPosition) <= maxFromAnchor;
+
+    private static bool HasAnyEngagedHostile(ReadOnlySpan<EntitySnapshot> liveHostiles, ulong playerId, ReadOnlySpan<PartyMemberSnapshot> party, ReadOnlySpan<ulong> enemyListIds)
+    {
+        for (var i = 0; i < liveHostiles.Length; i++)
+        {
+            if (IsEngagedHostile(in liveHostiles[i], playerId, party, enemyListIds))
                 return true;
         }
         return false;
     }
 
-    private static CombatPositioningDiagnostics MakeDiagnostics(
-        bool enabled,
-        bool hasCapturedFrame,
-        int capturedHostileCount,
-        bool partyOrPlayerInCombat,
-        JobRole effectiveRole,
-        bool isActive,
-        string skipReason,
-        string reason,
-        ulong selectedTargetId,
-        float targetDistanceYalms,
-        Vector3 destination3D,
-        bool preferNavex,
-        in CombatPositioningDutyContext dutyContext) => new(
-            Enabled: enabled,
-            HasCapturedFrame: hasCapturedFrame,
-            CapturedHostileCount: capturedHostileCount,
-            PartyOrPlayerInCombat: partyOrPlayerInCombat,
-            EffectiveRole: effectiveRole,
-            IsActive: isActive,
-            SkipReason: skipReason,
-            Reason: reason,
-            SelectedTargetId: selectedTargetId,
-            TargetDistanceYalms: targetDistanceYalms,
-            Destination3D: destination3D,
-            PreferNavex: preferNavex,
-            DutyContext: dutyContext);
-
-    private static bool IsPartyObject(ulong? objectId, ulong playerId, ReadOnlySpan<PartyMemberSnapshot> party)
+    private static bool IsEngagedHostile(in EntitySnapshot entity, ulong playerId, ReadOnlySpan<PartyMemberSnapshot> party, ReadOnlySpan<ulong> enemyListIds)
     {
-        if (objectId is not > 0UL)
+        if (entity.InCombat == true)
+            return true;
+        for (var i = 0; i < enemyListIds.Length; i++)
+        {
+            if (enemyListIds[i] == entity.ObjectId)
+                return true;
+        }
+        if (entity.CurrentTargetObjectId is not > 0UL)
             return false;
-        var id = objectId.Value;
-        if (id == playerId)
+        var tid = entity.CurrentTargetObjectId.Value;
+        if (tid == playerId)
             return true;
         for (var i = 0; i < party.Length; i++)
         {
-            if (party[i].ObjectId == id)
+            if (party[i].ObjectId == tid)
                 return true;
         }
         return false;
@@ -973,28 +933,22 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
 
     private static bool TryGetHealerAllyAnchor(ReadOnlySpan<PartyMemberSnapshot> party, ulong playerId, out Vector3 anchor)
     {
-        // 优先跟随存活的坦克队友。
-        for (var i = 0; i < party.Length; i++)
-        {
-            ref readonly var m = ref party[i];
-            if (m.ObjectId != 0UL && m.ObjectId != playerId && ResolveEffectiveRole(m.JobId, m.Role) == JobRole.Tank && m.IsDead != true && m.PositionYalms is { } pos && IsFinite(pos))
-            {
-                anchor = pos;
-                return true;
-            }
-        }
-
-        // 回退至全部存活非自身队友质心。
         var sum = Vector3.Zero;
         var count = 0;
         for (var i = 0; i < party.Length; i++)
         {
             ref readonly var m = ref party[i];
-            if (m.ObjectId != 0UL && m.ObjectId != playerId && m.IsDead != true && m.PositionYalms is { } pos && IsFinite(pos))
+            if (m.ObjectId == 0UL || m.ObjectId == playerId || m.IsDead == true || m.PositionYalms is not { } pos || !CorridorNavexRouter.IsFinite(pos))
+                continue;
+
+            if (ResolveEffectiveRole(m.JobId, m.Role) == JobRole.Tank)
             {
-                sum += pos;
-                count++;
+                anchor = pos;
+                return true;
             }
+
+            sum += pos;
+            count++;
         }
 
         if (count > 0)
@@ -1013,19 +967,20 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         var count = 0;
         for (var i = 0; i < liveHostiles.Length; i++)
         {
-            if (HorizontalDistanceSquared(liveHostiles[i].PositionYalms!.Value, center) <= rSq)
+            if (CorridorNavexRouter.HorizontalDistanceSquared(liveHostiles[i].PositionYalms!.Value, center) <= rSq)
                 count++;
         }
         return count;
     }
 
-    private static bool TryComputePackCentroid(
+    private static bool TryComputeEngagedPackCentroid(
         ReadOnlySpan<EntitySnapshot> liveHostiles,
         ulong playerId,
         ReadOnlySpan<PartyMemberSnapshot> party,
         ReadOnlySpan<ulong> enemyListIds,
         Vector3 seedPos,
         float radiusYalms,
+        int minPackCount,
         out Vector3 centroid)
     {
         var rSq = radiusYalms * radiusYalms;
@@ -1037,14 +992,14 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
             if (!IsEngagedHostile(in e, playerId, party, enemyListIds))
                 continue;
             var pos = e.PositionYalms!.Value;
-            if (HorizontalDistanceSquared(pos, seedPos) <= rSq)
+            if (CorridorNavexRouter.HorizontalDistanceSquared(pos, seedPos) <= rSq)
             {
                 sum += pos;
                 count++;
             }
         }
 
-        if (count > 0)
+        if (count >= minPackCount)
         {
             centroid = sum / count;
             return true;
@@ -1054,11 +1009,7 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         return false;
     }
 
-    private static void InspectActionRanges(
-        ReadOnlySpan<ActionStateSnapshot> actions,
-        JobRole role,
-        out float primaryRange,
-        out bool hasCloseAoe)
+    private static void InspectActionRanges(ReadOnlySpan<ActionStateSnapshot> actions, JobRole role, out float primaryRange, out bool hasCloseAoe)
     {
         primaryRange = role is JobRole.Tank or JobRole.MeleeDps ? 3.0f : 25.0f;
         hasCloseAoe = false;
@@ -1086,126 +1037,4 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         if (bestRanged > 0f && role is JobRole.MagicDps or JobRole.RangedDps or JobRole.Healer)
             primaryRange = bestRanged;
     }
-
-    private static Vector3 ComputeStandPoint(Vector3 playerPos, Vector3 anchorPos, float desiredCenterDistance)
-    {
-        var dx = playerPos.X - anchorPos.X;
-        var dz = playerPos.Z - anchorPos.Z;
-        var lenSq = (dx * dx) + (dz * dz);
-        if (lenSq < 1e-6f)
-            return anchorPos;
-
-        var len = MathF.Sqrt(lenSq);
-        if (len <= desiredCenterDistance)
-            return playerPos;
-
-        var scale = desiredCenterDistance / len;
-        return new Vector3(anchorPos.X + (dx * scale), anchorPos.Y, anchorPos.Z + (dz * scale));
-    }
-
-    private static Vector3 ClampToRadius(Vector3 point, Vector3 center, float maxRadius)
-    {
-        var dx = point.X - center.X;
-        var dz = point.Z - center.Z;
-        var lenSq = (dx * dx) + (dz * dz);
-        if (lenSq <= maxRadius * maxRadius || lenSq < 1e-6f)
-            return point;
-
-        var scale = maxRadius / MathF.Sqrt(lenSq);
-        return new Vector3(center.X + (dx * scale), point.Y, center.Z + (dz * scale));
-    }
-
-    private static bool TryFindSafeStandPoint(
-        ReadOnlySpan<HazardPrimitive> hazards,
-        Vector3 playerPos,
-        Vector3 targetPos,
-        float ringRadius,
-        in CombatPositioningDutyContext dutyContext,
-        float nowSec,
-        float marginYalms,
-        bool checkSegment,
-        out Vector3 safeDest)
-    {
-        const int Samples = 8;
-        var playerXZ = new Vector2(playerPos.X, playerPos.Z);
-        var bestDistSq = float.PositiveInfinity;
-        var found = false;
-        safeDest = default;
-
-        for (var i = 0; i < Samples; i++)
-        {
-            var angle = (MathF.PI * 2f * i) / Samples;
-            var cand = new Vector3(
-                targetPos.X + (MathF.Cos(angle) * ringRadius),
-                targetPos.Y,
-                targetPos.Z + (MathF.Sin(angle) * ringRadius));
-            if (dutyContext.LeashRadiusYalms > 0f && IsFinite(dutyContext.AnchorPosition))
-                cand = ClampToRadius(cand, dutyContext.AnchorPosition, dutyContext.LeashRadiusYalms);
-
-            var candXZ = new Vector2(cand.X, cand.Z);
-            var safe = checkSegment
-                ? IsDestinationAndSegmentSafe(hazards, playerXZ, candXZ, nowSec, marginYalms)
-                : !IsPointInsideAnyHazard(hazards, candXZ, nowSec, marginYalms);
-            if (!safe)
-                continue;
-
-            var dSq = Vector2.DistanceSquared(playerXZ, candXZ);
-            if (dSq < bestDistSq)
-            {
-                bestDistSq = dSq;
-                safeDest = cand;
-                found = true;
-            }
-        }
-
-        return found;
-    }
-
-    private static bool IsDestinationAndSegmentSafe(
-        ReadOnlySpan<HazardPrimitive> hazards,
-        Vector2 startXZ,
-        Vector2 destXZ,
-        float nowSec,
-        float marginYalms)
-    {
-        var dist = Vector2.Distance(startXZ, destXZ);
-        var steps = Math.Clamp((int)MathF.Ceiling(dist / 0.5f), 2, 48);
-        for (var s = 1; s <= steps; s++)
-        {
-            var t = s / (float)steps;
-            var p = Vector2.Lerp(startXZ, destXZ, t);
-            if (IsPointInsideAnyHazard(hazards, p, nowSec, marginYalms))
-                return false;
-        }
-        return true;
-    }
-
-    private static bool IsPointInsideAnyHazard(
-        ReadOnlySpan<HazardPrimitive> hazards,
-        Vector2 pointXZ,
-        float nowSec,
-        float marginYalms)
-    {
-        for (var i = 0; i < hazards.Length; i++)
-        {
-            ref readonly var h = ref hazards[i];
-            if (h.DangerWeight <= 0f || h.EndSec <= nowSec)
-                continue;
-            var evalSec = MathF.Max(nowSec, h.StartSec);
-            if (h.SignedDistanceAt(pointXZ, evalSec) < marginYalms)
-                return true;
-        }
-        return false;
-    }
-
-    private static float HorizontalDistance(Vector3 a, Vector3 b) => MathF.Sqrt(HorizontalDistanceSquared(a, b));
-
-    private static float HorizontalDistanceSquared(Vector3 a, Vector3 b)
-    {
-        var dx = a.X - b.X;
-        var dz = a.Z - b.Z;
-        return (dx * dx) + (dz * dz);
-    }
-
-    private static bool IsFinite(Vector3 v) => float.IsFinite(v.X) && float.IsFinite(v.Y) && float.IsFinite(v.Z);
 }

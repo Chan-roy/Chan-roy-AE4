@@ -8,7 +8,9 @@ public enum KnockbackKind : byte
     /// <summary>沿固定方向向量平移击退。</summary>
     Directional = 0,
     /// <summary>自击退源点沿径向推开。</summary>
-    RadialFromOrigin = 1
+    RadialFromOrigin = 1,
+    /// <summary>左右分裂定向击退（以 <see cref="KnockbackPreImage.OriginOrPushDirection"/> 与 <see cref="KnockbackPreImage.ReferenceFacingRad"/> 为分界线，两半平面各推向 +90° / -90°）。</summary>
+    SplitLeftRight = 2
 }
 
 /// <summary>玩家针对当前击退机制的免疫状态分级。</summary>
@@ -59,6 +61,8 @@ public readonly struct KnockbackPreImage
     public KnockbackKind Kind { get; init; }
     /// <summary>径向源点或定向单位推力方向。</summary>
     public Vector2 OriginOrPushDirection { get; init; }
+    /// <summary>左右分裂击退的参考分界朝向弧度（仅 <see cref="KnockbackKind.SplitLeftRight"/> 有效）。</summary>
+    public float ReferenceFacingRad { get; init; }
     /// <summary>击退距离（yalms）。</summary>
     public float DistanceYalms { get; init; }
     /// <summary>击退生效时刻（秒）。</summary>
@@ -90,6 +94,23 @@ public readonly struct KnockbackPreImage
         DistanceYalms = distanceYalms, ImpactSec = impactSec,
         EndSec = impactSec + MathF.Max(0.1f, durationSec), CanBePreventedByAntiKnockback = canBePreventedByAntiKnockback
     };
+
+    /// <summary>创建左右分裂定向击退解析逆像描述（如 D123 <c>ElectrifyingFlight</c> 47022）。</summary>
+    public static KnockbackPreImage CreateSplitLeftRight(Vector2 lineOrigin, float referenceFacingRad, float distanceYalms, float impactSec,
+        float durationSec = 0.5f, bool canBePreventedByAntiKnockback = true) => new()
+    {
+        Kind = KnockbackKind.SplitLeftRight, OriginOrPushDirection = lineOrigin,
+        ReferenceFacingRad = referenceFacingRad,
+        DistanceYalms = MathF.Max(0f, distanceYalms), ImpactSec = impactSec,
+        EndSec = impactSec + MathF.Max(0.1f, durationSec), CanBePreventedByAntiKnockback = canBePreventedByAntiKnockback
+    };
+
+    /// <summary>根据分界线与起跳点计算左右分裂击退的单位推力方向（+90° 半平面推 +90°，-90° 半平面推 -90°）。</summary>
+    public static Vector2 ResolveSplitLeftRightDirection(Vector2 lineOrigin, float referenceFacingRad, Vector2 launchPoint)
+    {
+        var dirPlus90 = MechanicsMath.DirectionFromFacing(referenceFacingRad + (MathF.PI * 0.5f));
+        return Vector2.Dot(launchPoint - lineOrigin, dirPlus90) >= 0f ? dirPlus90 : -dirPlus90;
+    }
 
     /// <summary>判断是否属于 6 个防击退免疫状态之一（含战士死斗 409）。</summary>
     public static bool IsAntiKnockbackImmunityStatus(uint statusId) =>
@@ -148,6 +169,15 @@ public readonly struct KnockbackPreImage
         out Vector2 clampedLanding,
         float safetyMarginYalms = 0.25f)
     {
+        if (!float.IsFinite(originPlayerPos.X) || !float.IsFinite(originPlayerPos.Y)
+            || !float.IsFinite(preImage.DistanceYalms)
+            || !float.IsFinite(preImage.OriginOrPushDirection.X) || !float.IsFinite(preImage.OriginOrPushDirection.Y))
+        {
+            predictedLanding = originPlayerPos;
+            clampedLanding = originPlayerPos;
+            return KnockbackLandingSafety.AmbiguousOrigin;
+        }
+
         if (preImage.Kind == KnockbackKind.RadialFromOrigin
             && preImage.DistanceYalms > 0f
             && Vector2.DistanceSquared(originPlayerPos, preImage.OriginOrPushDirection)
@@ -161,12 +191,22 @@ public readonly struct KnockbackPreImage
         }
 
         predictedLanding = preImage.ComputeLandingPoint(originPlayerPos);
+        if (!float.IsFinite(predictedLanding.X) || !float.IsFinite(predictedLanding.Y))
+        {
+            clampedLanding = predictedLanding;
+            return KnockbackLandingSafety.AmbiguousOrigin;
+        }
+
         clampedLanding = arena.IsUnbounded
             ? predictedLanding
             : arena.ClampInside(predictedLanding, applyPlayerInset: true);
 
-        if (!arena.IsUnbounded && arena.SignedDistanceInside(predictedLanding, applyPlayerInset: true) < 0f)
-            return KnockbackLandingSafety.OutOfBounds;
+        if (!arena.IsUnbounded)
+        {
+            var arenaSdf = arena.SignedDistanceInside(predictedLanding, applyPlayerInset: true);
+            if (!float.IsFinite(arenaSdf) || arenaSdf < 0f)
+                return KnockbackLandingSafety.OutOfBounds;
+        }
 
         var nowF = (float)nowSec;
         var impactSec = MathF.Max(nowF, preImage.ImpactSec);
@@ -182,25 +222,9 @@ public readonly struct KnockbackPreImage
             if (h.EndSec <= winStart || h.StartSec > winEnd)
                 continue;
 
-            if (h.IsMovingOrRotating && h.EndSec > h.StartSec + 1e-4f)
-            {
-                var hs = MathF.Max(winStart, h.StartSec);
-                var he = MathF.Min(winEnd, h.EndSec);
-                if (he > hs + 1e-4f)
-                {
-                    var span = he - hs;
-                    for (var k = 0; k < 4; k++)
-                    {
-                        var t = hs + (span * (k / 3f));
-                        if (h.SignedDistanceAt(predictedLanding, t) - margin < 0f)
-                            return KnockbackLandingSafety.LandsInHazard;
-                    }
-                    continue;
-                }
-            }
-
-            var evalSec = MathF.Max(winStart, MathF.Min(h.StartSec, winEnd));
-            if (h.SignedDistanceAt(predictedLanding, evalSec) - margin < 0f)
+            var hs = MathF.Max(winStart, h.StartSec);
+            var he = MathF.Min(winEnd, h.EndSec);
+            if (!HazardSweep.IsPointSafeAcross(in h, predictedLanding, hs, he, margin, margin))
                 return KnockbackLandingSafety.LandsInHazard;
         }
 
@@ -213,9 +237,14 @@ public readonly struct KnockbackPreImage
         if (kbHazard.Kind != HazardKind.KnockbackPreImage)
             return launchPoint;
 
-        return kbHazard.KnockbackMode is KnockbackPreImageMode.DirectionalInCircle or KnockbackPreImageMode.DirectionalInRect
-            ? CreateDirectional(kbHazard.Origin, kbHazard.Param1, kbHazard.StartSec).ComputeLandingPoint(launchPoint)
-            : CreateRadial(kbHazard.Origin, kbHazard.Param1, kbHazard.StartSec).ComputeLandingPoint(launchPoint);
+        return kbHazard.KnockbackMode switch
+        {
+            KnockbackPreImageMode.DirectionalInCircle or KnockbackPreImageMode.DirectionalInRect
+                => CreateDirectional(kbHazard.Origin, kbHazard.Param1, kbHazard.StartSec).ComputeLandingPoint(launchPoint),
+            KnockbackPreImageMode.SplitLeftRight
+                => CreateSplitLeftRight(kbHazard.Origin, kbHazard.FacingRadians, kbHazard.Param1, kbHazard.StartSec).ComputeLandingPoint(launchPoint),
+            _ => CreateRadial(kbHazard.Origin, kbHazard.Param1, kbHazard.StartSec).ComputeLandingPoint(launchPoint)
+        };
     }
 
     /// <summary>严格免疫门控：仅当真实观测到免疫 Buff 上身且覆盖结算时刻才豁免。</summary>
@@ -228,6 +257,8 @@ public readonly struct KnockbackPreImage
     {
         if (Kind == KnockbackKind.Directional)
             return launchPoint + (OriginOrPushDirection * DistanceYalms);
+        if (Kind == KnockbackKind.SplitLeftRight)
+            return launchPoint + (ResolveSplitLeftRightDirection(OriginOrPushDirection, ReferenceFacingRad, launchPoint) * DistanceYalms);
         var delta = launchPoint - OriginOrPushDirection;
         var len = delta.Length();
         if (DistanceYalms < 0f)
@@ -244,7 +275,7 @@ public readonly struct KnockbackPreImage
     public float SignedDistanceToSafePreImage(Vector2 launchPoint, in ArenaBounds arena, float extraMargin = 0f)
     {
         if (arena.IsUnbounded) return float.PositiveInfinity;
-        if (Kind == KnockbackKind.Directional)
+        if (Kind is KnockbackKind.Directional or KnockbackKind.SplitLeftRight)
             return arena.SignedDistanceInside(ComputeLandingPoint(launchPoint), applyPlayerInset: true, extraMargin: extraMargin);
         var effArena = arena.WithInset(arena.PlayerEdgeInsetYalms + extraMargin).WithPlayerEdgeInset(0f);
         return HazardPrimitive.EvaluateRadialKnockbackPreImageSdf(launchPoint, OriginOrPushDirection, DistanceYalms, in effArena);
@@ -260,6 +291,12 @@ public readonly struct KnockbackPreImage
             var safeLanding = arena.ClampInside(launchPoint + pushVec, applyPlayerInset: true, extraMargin: safetyMarginYalms);
             return arena.ClampInside(safeLanding - pushVec, applyPlayerInset: true, extraMargin: 0f);
         }
+        if (Kind == KnockbackKind.SplitLeftRight)
+        {
+            var pushVec = ResolveSplitLeftRightDirection(OriginOrPushDirection, ReferenceFacingRad, launchPoint) * DistanceYalms;
+            var safeLanding = arena.ClampInside(launchPoint + pushVec, applyPlayerInset: true, extraMargin: safetyMarginYalms);
+            return arena.ClampInside(safeLanding - pushVec, applyPlayerInset: true, extraMargin: 0f);
+        }
         if (DistanceYalms < 0f)
         {
             var landing = ComputeLandingPoint(launchPoint);
@@ -270,25 +307,34 @@ public readonly struct KnockbackPreImage
         var delta = launchPoint - OriginOrPushDirection;
         var len = delta.Length();
         var dir = len > 1e-5f ? delta / len : new Vector2(0f, 1f);
-        if (!arena.TryRaycastExit(OriginOrPushDirection, dir, 200f, out var exitDist, out _, applyPlayerInset: true, extraMargin: safetyMarginYalms))
+        var maxRayDist = HazardPrimitive.ComputeRaycastMaxDistance(in arena, OriginOrPushDirection, DistanceYalms);
+        if (!arena.TryRaycastExit(OriginOrPushDirection, dir, maxRayDist, out var exitDist, out _, applyPlayerInset: true, extraMargin: safetyMarginYalms))
             return arena.ClampInside(OriginOrPushDirection, applyPlayerInset: true, extraMargin: safetyMarginYalms);
         var maxLaunchDist = MathF.Max(0f, exitDist - DistanceYalms);
         return arena.ClampInside(len <= maxLaunchDist ? launchPoint : OriginOrPushDirection + (dir * maxLaunchDist), applyPlayerInset: true, extraMargin: 0f);
     }
 
-    /// <summary>封装为 <see cref="HazardPrimitive"/> 接入求解器。</summary>
+    /// <summary>封装为 <see cref="HazardPrimitive"/> 接入求解器（无损保留 Composite/ConvexPolygon 场地与左右分裂模式）。</summary>
     public HazardPrimitive ToHazardPrimitive(in ArenaBounds arena, uint id = 0, float dangerWeight = 2.0f)
     {
-        var mode = (Kind, arena.Kind) switch
-        {
-            (KnockbackKind.Directional, ArenaBoundsKind.Rect) => KnockbackPreImageMode.DirectionalInRect,
-            (KnockbackKind.Directional, _) => KnockbackPreImageMode.DirectionalInCircle,
-            (KnockbackKind.RadialFromOrigin, ArenaBoundsKind.Rect) => KnockbackPreImageMode.RadialInRect,
-            _ => KnockbackPreImageMode.RadialInCircle
-        };
-        return HazardPrimitive.CreateKnockbackPreImage(mode, OriginOrPushDirection, arena.Center,
+        var mode = Kind == KnockbackKind.SplitLeftRight
+            ? KnockbackPreImageMode.SplitLeftRight
+            : (Kind, arena.Kind) switch
+            {
+                (KnockbackKind.Directional, ArenaBoundsKind.Rect) => KnockbackPreImageMode.DirectionalInRect,
+                (KnockbackKind.Directional, _) => KnockbackPreImageMode.DirectionalInCircle,
+                (KnockbackKind.RadialFromOrigin, ArenaBoundsKind.Rect) => KnockbackPreImageMode.RadialInRect,
+                _ => KnockbackPreImageMode.RadialInCircle
+            };
+
+        var facing = Kind == KnockbackKind.SplitLeftRight ? ReferenceFacingRad : arena.RotationRadians;
+        var hasExactArena = arena.Kind is ArenaBoundsKind.Composite or ArenaBoundsKind.ConvexPolygon;
+        var prim = HazardPrimitive.CreateKnockbackPreImage(mode, OriginOrPushDirection, arena.Center,
             DistanceYalms, MathF.Max(0f, arena.Param1 - arena.PlayerEdgeInsetYalms),
-            MathF.Max(0f, arena.Param2 - arena.PlayerEdgeInsetYalms), arena.RotationRadians,
+            MathF.Max(0f, arena.Param2 - arena.PlayerEdgeInsetYalms), facing,
             ImpactSec, EndSec, id, dangerWeight);
+        return hasExactArena || Kind == KnockbackKind.SplitLeftRight
+            ? prim with { PreImageArena = arena }
+            : prim;
     }
 }

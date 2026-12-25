@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Text.Json.Serialization;
+using AEAssist4.CombatReplay.Evaluation;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Mechanics;
 
@@ -55,12 +56,8 @@ public sealed class CombatReplayOptions
     /// <summary>副本纯数据目录（默认自动探测 <c>data/duties</c>）。</summary>
     public string? DutiesDirectory { get; init; }
 
-    /// <summary>兼容旧参数的目录别名（等同于 <see cref="DutiesDirectory"/>）。</summary>
-    public string? PacksDirectory
-    {
-        get => DutiesDirectory;
-        init => DutiesDirectory = value;
-    }
+    /// <summary>可选用户覆写脚本文件或目录（注入离线 overlay 供 <see cref="EncounterHost"/> 编译执行）。</summary>
+    public string? CustomScriptPath { get; init; }
 
     /// <summary>可选攻略方案选择（含预设 ID 与细粒度选项覆写）。</summary>
     public DutyStrategySelection? StrategySelection { get; init; }
@@ -364,6 +361,10 @@ public sealed class CombatReplayReport
     /// <summary>按需采集的 2D 帧轨迹快照。</summary>
     [JsonPropertyName("frameTrace")]
     public IReadOnlyList<ReplayFrameSnapshot> FrameTrace { get; init; } = [];
+
+    /// <summary>统一四轴自动化评测报告（机制零失误、输出保持、极速转火、移动精简与位移收益）。</summary>
+    [JsonPropertyName("fourAxisReport")]
+    public FourAxisEvaluationReport? FourAxisReport { get; init; }
 
     /// <summary>内部记录的回放阶段/决策事件，用于生成标准 <c>combat-log-v1</c> 日志。</summary>
     [JsonIgnore]

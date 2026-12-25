@@ -3,9 +3,12 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net.Http;
 using System.Text;
 using AEAssist4.CombatRoutine.Contracts;
+using AEAssist4.Config;
+using AEAssist4.Framework.Async;
 using AEAssist4.Framework.Di;
 using AEAssist4.Framework.Log;
 using Dalamud.Plugin;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace AEAssist4.Framework.OnlineData;
 
@@ -13,7 +16,7 @@ namespace AEAssist4.Framework.OnlineData;
 [Service]
 [SuppressMessage("AEAssist4", "AEAS0010",
     Justification = "Downloads run on background tasks; only immutable snapshots reach the framework thread.")]
-public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : IDisposable
+public sealed class OnlineDataCenter : IDisposable
 {
     private const string AeAssistResourcesRoot = "https://raw.githubusercontent.com/AEAssistDev/Resources/main/";
     internal const string AoeActionsFile = "AoeActions.json";
@@ -24,14 +27,48 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
     internal const string SharedDamageVfxFile = "SharedDamageVfx.json";
     internal const string SpreadDamageVfxFile = "SpreadDamageVfx.json";
     internal const string TankBusterVfxFile = "TankBusterVfx.json";
-    private readonly OnlineJsonResource<ImmutableHashSet<uint>> _aoeActions = CreateIdList(pluginInterface, AoeActionsFile);
-    private readonly OnlineJsonResource<ImmutableHashSet<uint>> _tankDeathSentence = CreateIdList(pluginInterface, TankDeathSentenceFile);
-    private readonly OnlineJsonResource<ImmutableHashSet<uint>> _invincibleStatus = CreateIdList(pluginInterface, InvincibleStatusFile);
-    private readonly OnlineJsonResource<NoCastingStatusTable> _noCastingStatus = CreateNoCastingStatusTable(pluginInterface);
-    private readonly OnlineJsonResource<ImmutableHashSet<string>> _multiHitSharedVfx = CreateVfxList(pluginInterface, MultiHitSharedVfxFile);
-    private readonly OnlineJsonResource<ImmutableHashSet<string>> _sharedDamageVfx = CreateVfxList(pluginInterface, SharedDamageVfxFile);
-    private readonly OnlineJsonResource<ImmutableHashSet<string>> _spreadDamageVfx = CreateVfxList(pluginInterface, SpreadDamageVfxFile);
-    private readonly OnlineJsonResource<ImmutableHashSet<string>> _tankBusterVfx = CreateVfxList(pluginInterface, TankBusterVfxFile);
+    private readonly OnlineJsonResource<ImmutableHashSet<uint>> _aoeActions;
+    private readonly OnlineJsonResource<ImmutableHashSet<uint>> _tankDeathSentence;
+    private readonly OnlineJsonResource<ImmutableHashSet<uint>> _invincibleStatus;
+    private readonly OnlineJsonResource<NoCastingStatusTable> _noCastingStatus;
+    private readonly OnlineJsonResource<ImmutableHashSet<string>> _multiHitSharedVfx;
+    private readonly OnlineJsonResource<ImmutableHashSet<string>> _sharedDamageVfx;
+    private readonly OnlineJsonResource<ImmutableHashSet<string>> _spreadDamageVfx;
+    private readonly OnlineJsonResource<ImmutableHashSet<string>> _tankBusterVfx;
+
+    public OnlineDataCenter(IDalamudPluginInterface pluginInterface)
+        : this(pluginInterface, configuration: null, pathLayout: null)
+    {
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public OnlineDataCenter(
+        IDalamudPluginInterface pluginInterface,
+        Configuration? configuration,
+        RuntimePathLayout? pathLayout)
+    {
+        var dataRoot = ResolveOnlineDataDirectory(pluginInterface, configuration, pathLayout);
+        _aoeActions = CreateIdList(dataRoot, AoeActionsFile);
+        _tankDeathSentence = CreateIdList(dataRoot, TankDeathSentenceFile);
+        _invincibleStatus = CreateIdList(dataRoot, InvincibleStatusFile);
+        _noCastingStatus = CreateNoCastingStatusTable(dataRoot);
+        _multiHitSharedVfx = CreateVfxList(dataRoot, MultiHitSharedVfxFile);
+        _sharedDamageVfx = CreateVfxList(dataRoot, SharedDamageVfxFile);
+        _spreadDamageVfx = CreateVfxList(dataRoot, SpreadDamageVfxFile);
+        _tankBusterVfx = CreateVfxList(dataRoot, TankBusterVfxFile);
+    }
+
+    internal static string ResolveOnlineDataDirectory(
+        IDalamudPluginInterface pluginInterface,
+        Configuration? configuration,
+        RuntimePathLayout? pathLayout)
+    {
+        var hasOverride = RuntimePathLayout.TryNormalizeRootedDirectory(configuration?.DataRootOverride) is not null;
+        var root = hasOverride && pathLayout is not null
+            ? pathLayout.EffectiveDataRootDirectory
+            : pluginInterface.GetPluginConfigDirectory();
+        return Path.Combine(root, "OnlineData");
+    }
     private readonly HttpClient _client = new()
     {
         Timeout = TimeSpan.FromSeconds(10),
@@ -70,16 +107,18 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
     internal bool HasDamageVfx => _multiHitSharedVfx.Current is not null || _sharedDamageVfx.Current is not null
         || _spreadDamageVfx.Current is not null || _tankBusterVfx.Current is not null;
 
-    private VfxPrefixCache _multiHitSharedVfxCache;
-    private VfxPrefixCache _sharedDamageVfxCache;
-    private VfxPrefixCache _spreadDamageVfxCache;
-    private VfxPrefixCache _tankBusterVfxCache;
+    private VfxPrefixCache? _multiHitSharedVfxCache;
+    private VfxPrefixCache? _sharedDamageVfxCache;
+    private VfxPrefixCache? _spreadDamageVfxCache;
+    private VfxPrefixCache? _tankBusterVfxCache;
 
     internal DamageMarkerKind ClassifyDamageVfx(string path)
     {
-        SyncVfxCaches();
-        return ClassifyDamageVfx(path, _multiHitSharedVfxCache.Strings, _sharedDamageVfxCache.Strings,
-            _spreadDamageVfxCache.Strings, _tankBusterVfxCache.Strings);
+        var multi = SyncVfxCache(_multiHitSharedVfx.Current, ref _multiHitSharedVfxCache);
+        var shared = SyncVfxCache(_sharedDamageVfx.Current, ref _sharedDamageVfxCache);
+        var spread = SyncVfxCache(_spreadDamageVfx.Current, ref _spreadDamageVfxCache);
+        var tankBuster = SyncVfxCache(_tankBusterVfx.Current, ref _tankBusterVfxCache);
+        return ClassifyDamageVfx(path, multi?.Strings, shared?.Strings, spread?.Strings, tankBuster?.Strings);
     }
 
     internal bool MatchesAnyDamageVfx(ReadOnlySpan<byte> path) =>
@@ -87,9 +126,11 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
 
     internal DamageMarkerKind ClassifyDamageVfx(ReadOnlySpan<byte> path)
     {
-        SyncVfxCaches();
-        return ClassifyDamageVfx(path, _multiHitSharedVfxCache.AsciiPrefixes, _sharedDamageVfxCache.AsciiPrefixes,
-            _spreadDamageVfxCache.AsciiPrefixes, _tankBusterVfxCache.AsciiPrefixes);
+        var multi = SyncVfxCache(_multiHitSharedVfx.Current, ref _multiHitSharedVfxCache);
+        var shared = SyncVfxCache(_sharedDamageVfx.Current, ref _sharedDamageVfxCache);
+        var spread = SyncVfxCache(_spreadDamageVfx.Current, ref _spreadDamageVfxCache);
+        var tankBuster = SyncVfxCache(_tankBusterVfx.Current, ref _tankBusterVfxCache);
+        return ClassifyDamageVfx(path, multi?.AsciiPrefixes, shared?.AsciiPrefixes, spread?.AsciiPrefixes, tankBuster?.AsciiPrefixes);
     }
 
     internal static DamageMarkerKind ClassifyDamageVfx(ReadOnlySpan<byte> path, byte[][]? multiHitShared,
@@ -177,22 +218,15 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
         return true;
     }
 
-    private void SyncVfxCaches()
+    private static VfxPrefixCache? SyncVfxCache(ImmutableHashSet<string>? current, ref VfxPrefixCache? cacheSlot)
     {
-        SyncVfxCache(_multiHitSharedVfx.Current, ref _multiHitSharedVfxCache);
-        SyncVfxCache(_sharedDamageVfx.Current, ref _sharedDamageVfxCache);
-        SyncVfxCache(_spreadDamageVfx.Current, ref _spreadDamageVfxCache);
-        SyncVfxCache(_tankBusterVfx.Current, ref _tankBusterVfxCache);
-    }
-
-    private static void SyncVfxCache(ImmutableHashSet<string>? current, ref VfxPrefixCache cache)
-    {
-        if (ReferenceEquals(cache.Source, current))
-            return;
+        var existing = Volatile.Read(ref cacheSlot);
+        if (ReferenceEquals(existing?.Source, current))
+            return existing;
         if (current is null)
         {
-            cache = default;
-            return;
+            Volatile.Write(ref cacheSlot, null);
+            return null;
         }
 
         var strings = new string[current.Count];
@@ -204,10 +238,12 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
             ascii[index] = Encoding.ASCII.GetBytes(item.ToLowerInvariant());
             index++;
         }
-        cache = new VfxPrefixCache(current, strings, ascii);
+        var next = new VfxPrefixCache(current, strings, ascii);
+        Volatile.Write(ref cacheSlot, next);
+        return next;
     }
 
-    private readonly record struct VfxPrefixCache(ImmutableHashSet<string>? Source, string[]? Strings, byte[][]? AsciiPrefixes);
+    private sealed record VfxPrefixCache(ImmutableHashSet<string> Source, string[] Strings, byte[][] AsciiPrefixes);
 
     private static bool MatchesPrefix(string path, IReadOnlySet<string>? prefixes)
     {
@@ -217,6 +253,18 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
             if (path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 return true;
         return false;
+    }
+
+    internal async ContextFreeTask RestoreFromCacheAsync(CancellationToken cancellationToken)
+    {
+        await _aoeActions.RestoreAsync(cancellationToken);
+        await _tankDeathSentence.RestoreAsync(cancellationToken);
+        await _invincibleStatus.RestoreAsync(cancellationToken);
+        await _noCastingStatus.RestoreAsync(cancellationToken);
+        await _multiHitSharedVfx.RestoreAsync(cancellationToken);
+        await _sharedDamageVfx.RestoreAsync(cancellationToken);
+        await _spreadDamageVfx.RestoreAsync(cancellationToken);
+        await _tankBusterVfx.RestoreAsync(cancellationToken);
     }
 
     internal void Start()
@@ -308,6 +356,8 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
             }
         });
         TrackManualWorker(refreshTask);
+        if (Volatile.Read(ref _disposed) != 0)
+            Interlocked.Exchange(ref _manualWorker, null);
     }
 
     private void TrackManualWorker(Task task)
@@ -339,21 +389,21 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
         }
     }
 
-    private static OnlineJsonResource<ImmutableHashSet<uint>> CreateIdList(IDalamudPluginInterface pluginInterface, string fileName) =>
-        new(new Uri(AeAssistResourcesRoot + fileName), Path.Combine(pluginInterface.GetPluginConfigDirectory(), "OnlineData", fileName),
+    private static OnlineJsonResource<ImmutableHashSet<uint>> CreateIdList(string onlineDataDirectory, string fileName) =>
+        new(new Uri(AeAssistResourcesRoot + fileName), Path.Combine(onlineDataDirectory, fileName),
             static ids => ids.Count > 0 && !ids.Contains(0));
 
-    private static OnlineJsonResource<NoCastingStatusTable> CreateNoCastingStatusTable(IDalamudPluginInterface pluginInterface) =>
+    private static OnlineJsonResource<NoCastingStatusTable> CreateNoCastingStatusTable(string onlineDataDirectory) =>
         new(new Uri(AeAssistResourcesRoot + NoCastingStatusFile),
-            Path.Combine(pluginInterface.GetPluginConfigDirectory(), "OnlineData", NoCastingStatusFile),
+            Path.Combine(onlineDataDirectory, NoCastingStatusFile),
             IsValidNoCastingStatusTable,
             cacheFormatVersion: 3);
 
     internal static bool IsValidNoCastingStatusTable(NoCastingStatusTable table)
         => table.Count + table.HoldMovementStatusIds.Count is > 0 and <= 4096;
 
-    private static OnlineJsonResource<ImmutableHashSet<string>> CreateVfxList(IDalamudPluginInterface pluginInterface, string fileName) =>
-        new(new Uri(AeAssistResourcesRoot + fileName), Path.Combine(pluginInterface.GetPluginConfigDirectory(), "OnlineData", fileName),
+    private static OnlineJsonResource<ImmutableHashSet<string>> CreateVfxList(string onlineDataDirectory, string fileName) =>
+        new(new Uri(AeAssistResourcesRoot + fileName), Path.Combine(onlineDataDirectory, fileName),
             IsValidVfxList);
 
     internal static bool IsValidVfxList(ImmutableHashSet<string> paths) => paths.Count is > 0 and <= 1024
@@ -383,12 +433,12 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
         var workerStopped = true;
         try
         {
-            // 卸载路径：在线资源的 HTTP 请求最长可能挂几十秒，这里最多等 2 秒就放手，
-            // 让取消中的请求在后台自行收尾——不能在框架线程上无限期等。
-            if (pending is not null && !pending.Wait(TimeSpan.FromSeconds(2)))
+            // 卸载路径：在线资源的 HTTP 请求最长可能挂几十秒，这里最多等 500ms 就放手，
+            // 让取消中的请求在后台自行收尾——不能在框架线程上长时间阻塞。
+            if (pending is not null && !pending.Wait(TimeSpan.FromMilliseconds(500)))
             {
                 workerStopped = false;
-                CoreLogger.Warning("Online data worker did not stop within 2 s; deferring transport and cache disposal until worker completion");
+                CoreLogger.Warning("Online data worker did not stop within 500 ms; deferring transport and cache disposal until worker completion");
                 _ = pending.ContinueWith(
                     completed =>
                     {
@@ -423,7 +473,7 @@ public sealed class OnlineDataCenter(IDalamudPluginInterface pluginInterface) : 
                 _sharedDamageVfx.DisposeAsync().AsTask(),
                 _spreadDamageVfx.DisposeAsync().AsTask(),
                 _tankBusterVfx.DisposeAsync().AsTask());
-            disposeCaches.Wait(TimeSpan.FromSeconds(2));
+            disposeCaches.Wait(TimeSpan.FromMilliseconds(500));
         }
         catch (Exception exception)
         {
