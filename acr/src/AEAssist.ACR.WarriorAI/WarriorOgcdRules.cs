@@ -152,7 +152,8 @@ internal static class WarriorOgcdRules
             return ResolverResult.NoDecision;
 
         var mini = WarriorMicroRollout.FromOgcdContext(in ctx);
-        if (WarriorMicroRollout.ShouldWeaveOnslaughtCapGuardEarly(in mini, ctx.HoldBurstForDyingTrash)
+        if (ActionReadyQuery.CanSpendTankDashCharge(ctx.Context, FrameQuery.Action(ctx.Frame, Onslaught.Key)?.CurrentCharges)
+            && WarriorMicroRollout.ShouldWeaveOnslaughtCapGuardEarly(in mini, ctx.HoldBurstForDyingTrash)
             && ReadyOnTarget(ctx.Frame, Onslaught, ctx.Target, ctx.WithinCombatReach))
         {
             return IntentBuild.Ogcd(Onslaught.Key, target: ctx.Hostile);
@@ -256,6 +257,9 @@ internal static class WarriorOgcdRules
         var holdOnslaughtMoving = ctx.Frame.Player.IsMoving == true
             && SettingQuery.ReadBoolOrDefault(ctx.Context, WarriorSettings.HoldOnslaughtWhileMoving, true);
         var onslaught = FrameQuery.Action(ctx.Frame, Onslaught.Key);
+        if (!ActionReadyQuery.CanSpendTankDashCharge(ctx.Context, onslaught?.CurrentCharges))
+            return ResolverResult.NoDecision;
+
         var mini = WarriorMicroRollout.FromOgcdContext(in ctx);
         var dumpBeforeEnd = WarriorMicroRollout.ShouldDumpBeforeFightEnd(in mini);
         if (ctx.WithinCombatReach && ctx.HasTempest && !holdOnslaughtMoving && ReadyOnTarget(ctx.Frame, Onslaught, ctx.Target, ctx.WithinCombatReach)

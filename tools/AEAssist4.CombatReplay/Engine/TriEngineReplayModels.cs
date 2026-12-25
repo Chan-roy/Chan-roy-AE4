@@ -61,6 +61,21 @@ public sealed record TriEngineReplayOptions
     /// <summary>副本纯数据目录（默认自动探测 <c>data/duties</c>）。</summary>
     public string? DutiesDirectory { get; init; }
 
+    /// <summary>可选本地 FFXIV sqpack 目录（供离线填充真实 Lumina 敌方动作几何）。</summary>
+    public string? LuminaSqpackPath { get; init; }
+
+    /// <summary>可选机制位移执行策略覆写（为空时使用宿主默认 Conservative）。</summary>
+    public MobilityExecutionPolicy? MobilityPolicy { get; init; }
+
+    /// <summary>是否启用 DutyFlow 非首领战斗贴近（默认 false，保持机制避险隔离评估）。</summary>
+    public bool EnableDutyFlowApproach { get; init; }
+
+    /// <summary>是否在战斗中目标超出攻击距离时自动回贴（默认 true，对应 <c>MechanicsSettings.AutoApproachTargetInCombat</c>）。</summary>
+    public bool AutoApproachTargetInCombat { get; init; } = true;
+
+    /// <summary>是否启用基于时间轴与攻略 JSON 的阶段编排预站位（默认 true，对应 <c>MechanicsSettings.EnableTimelineChoreography</c>）。</summary>
+    public bool EnableTimelineChoreography { get; init; } = true;
+
     /// <summary>可选用户覆写脚本目录（仅服务端受控传入）。</summary>
     public string? CustomScriptPath { get; init; }
 
@@ -105,8 +120,8 @@ public sealed record TriEngineReplayOptions
     /// <summary>10Hz + 150ms 网络量化模型。</summary>
     public NetworkSimulationProfile NetworkProfile { get; init; } = NetworkSimulationProfile.Standard150Ms;
 
-    /// <summary>是否开启异步求解器。</summary>
-    public bool AsyncSolverEnabled { get; init; } = true;
+    /// <summary>是否开启异步求解器（离线虚拟时钟回放默认同步求解，保证并行评测 100% 确定性；可用 <c>--async-solver</c> 显式开启）。</summary>
+    public bool AsyncSolverEnabled { get; init; } = false;
 
     /// <summary>裁判模式（默认遇致死继续记账）。</summary>
     public AdjudicationMode AdjudicationMode { get; init; } = AdjudicationMode.ContinueAndPenalize;
@@ -254,6 +269,14 @@ public sealed record FourDimScorecard
     /// <summary>维度③：回放宿主压制移动请求的帧数（非高保真滑步窗外压制或策略拒移）。</summary>
     [JsonPropertyName("harnessSuppressedMoveFrames")]
     public long HarnessSuppressedMoveFrames { get; init; }
+
+    /// <summary>维度①（独立遥测）：独立 Lumina 读条几何基准检测到的空间受击总数（不改变 <see cref="UnplannedHits"/> 口径）。</summary>
+    [JsonPropertyName("independentGroundTruthHits")]
+    public int IndependentGroundTruthHits { get; init; }
+
+    /// <summary>维度①（独立遥测）：被独立 Lumina 几何捕获但未出现在 <c>previousHazards</c> 中的漏建模受击数。</summary>
+    [JsonPropertyName("unmodeledGroundTruthHits")]
+    public int UnmodeledGroundTruthHits { get; init; }
 
     /// <summary>生存门禁是否通过（零非预期受击且零致死违例）。</summary>
     [JsonPropertyName("passedSurvivalGate")]

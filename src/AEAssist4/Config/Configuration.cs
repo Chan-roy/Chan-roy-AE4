@@ -20,6 +20,9 @@ public class Configuration : IPluginConfiguration
     // 更新日志的已读版本上限，独立于配置结构版本。回退或调试构建不降低它。
     public string? LastSeenReleaseVersion { get; set; }
 
+    // 首次浮层开关精简与自定义引导是否已完成（全局仅一次，独立于插件版本与配置结构版本，升级永不重置）。
+    public bool OverlayControlsOnboardingCompleted { get; set; }
+
     // 界面语言覆盖：空串 = 跟随游戏客户端语言（Dalamud `PluginInterface.UiLanguage`）；
     // 非空为显式选择（`zh-CN` / `en`）。只影响插件自己的文案，与游戏语言无关。
     public string UiLanguage { get; set; } = string.Empty;
@@ -62,8 +65,11 @@ public class Configuration : IPluginConfiguration
     /// <summary>毛玻璃的模糊强度（0 = 不模糊）。</summary>
     public float GlassBlur { get; set; } = AEAssist4.ImGuiEx.Effects.UiGlass.DefaultBlur;
 
-    /// <summary>宿主级默认外观样式：新建浮层布局与「恢复默认样式」从这里取值。</summary>
+    /// <summary>所有 ACR 浮层共用的全局外观设置，实时生效并由宿主统一持久化。</summary>
     public OverlayStyleDefaults OverlayStyle { get; set; } = new();
+
+    // null 表示尚未从首个激活的 ACR 迁移，不能在配置初始化时填入默认位置。
+    public SharedOverlaySettings? SharedOverlay { get; set; }
 
     // null 表示尚未从首个激活的 ACR 迁移，不能在配置初始化时填入默认位置。
     public StatusCapsuleSettings? StatusCapsule { get; set; }
@@ -116,6 +122,7 @@ public class Configuration : IPluginConfiguration
         UiLanguage ??= string.Empty;
         DataRootOverride = DataRootOverride?.Trim() ?? string.Empty;
         StatusCapsule = StatusCapsule?.Normalize();
+        SharedOverlay = SharedOverlay?.Normalize();
         OverlayStyle ??= new();
         OverlayStyle.Normalize();
         CombatRoutine ??= new();

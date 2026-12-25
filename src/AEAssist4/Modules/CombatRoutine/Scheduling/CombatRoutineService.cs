@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Numerics;
+using AEAssist4.Actions;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.CombatRoutine.Ui;
 using AEAssist4.Config;
@@ -30,8 +31,6 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
     private const int SnapshotSchemaVersion = 7;
     private const long BossModCancelCastCooldownMs = 200;
     private const long MovementCastHoldTakeoffMs = 800;
-    private const uint RaisePendingStatusId = 148;
-    private const uint RaisePendingSpecialStatusId = 1140;
     private static readonly FrozenSet<uint> RaiseActionIds = CollectRaiseActionIds();
     private readonly CombatActivityFeed _activity = new();
     private readonly Action<CommittedActionNotice> _onActionCommitted;
@@ -59,6 +58,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
     private readonly ICombatFrameConsumer[] _frameConsumers;
     private readonly MeleePositionalSnapshotChannel? _positionalChannel;
     private readonly ICasterMoveCommitmentChannel? _moveCommitment;
+    private readonly IMobilityLeaseChannel? _mobilityLeaseChannel;
     private readonly AEAssist4.Movement.IMicroMovementSource? _microMovement;
     private readonly AEAssist4.Movement.MovementArbiter? _movementArbiter;
     private readonly MechanicsActuationCoordinator? _mechanicsActuation;
@@ -181,9 +181,11 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
         AEAssist4.Movement.MovementArbiter? movementArbiter = null,
         MechanicsActuationCoordinator? mechanicsActuation = null,
         IEnumerable<IPreTargetFrameConsumer>? preTargetFrameConsumers = null,
-        MeleePositionalSnapshotChannel? positionalChannel = null)
+        MeleePositionalSnapshotChannel? positionalChannel = null,
+        IMobilityLeaseChannel? mobilityLeaseChannel = null)
     {
         _moveCommitment = moveCommitment;
+        _mobilityLeaseChannel = mobilityLeaseChannel;
         _microMovement = microMovement;
         _movementArbiter = movementArbiter;
         _mechanicsActuation = mechanicsActuation;
@@ -358,6 +360,34 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
         }
     }
 
+    public bool IsDungeonSaveBurstEnabled
+    {
+        get => _configuration.CombatRoutine.DungeonSaveBurst;
+        set
+        {
+            if (IsDungeonSaveBurstEnabled == value)
+                return;
+            _configuration.CombatRoutine.DungeonSaveBurst = value;
+            _configuration.Save(_pluginInterface);
+            CoreLogger.Info($"ACR state: dungeonSaveBurst={value}");
+            EmitToggleLog("dungeonSaveBurst", value);
+        }
+    }
+
+    public bool IsAutoPelotonEnabled
+    {
+        get => _configuration.CombatRoutine.AutoPeloton;
+        set
+        {
+            if (IsAutoPelotonEnabled == value)
+                return;
+            _configuration.CombatRoutine.AutoPeloton = value;
+            _configuration.Save(_pluginInterface);
+            CoreLogger.Info($"ACR state: autoPeloton={value}");
+            EmitToggleLog("autoPeloton", value);
+        }
+    }
+
     public bool IsProactiveAttackEnabled
     {
         get => _configuration.CombatRoutine.ProactiveAttackEnabled;
@@ -384,6 +414,160 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
             _configuration.Save(_pluginInterface);
             CoreLogger.Info($"ACR state: dutyMode={normalized}");
         }
+    }
+
+    public bool TryReadHostToggleState(HostCombatToggle toggle, out HostToggleState state)
+    {
+        var nowMs = _execution.LastFrame.Header.SampledAtMs;
+        switch (toggle)
+        {
+            case HostCombatToggle.Burst:
+            {
+                var setting = IsBurstEnabled;
+                var restrictions = HostToggleRestriction.None;
+                if (_timelineCoordinator?.HoldsBurst == true)
+                    restrictions |= HostToggleRestriction.Timeline;
+                if (_burstSuppressedUntilMs != long.MinValue && nowMs < _burstSuppressedUntilMs)
+                    restrictions |= HostToggleRestriction.CommandSuppression;
+                state = new(setting, setting && restrictions == HostToggleRestriction.None, restrictions);
+                return true;
+            }
+            case HostCombatToggle.Aoe:
+            {
+                var setting = IsAoeEnabled;
+                var restrictions = _timelineCoordinator?.HoldsAoe == true
+                    ? HostToggleRestriction.Timeline
+                    : HostToggleRestriction.None;
+                state = new(setting, setting && restrictions == HostToggleRestriction.None, restrictions);
+                return true;
+            }
+            case HostCombatToggle.AutoInterrupt:
+            {
+                var setting = IsAutoInterruptEnabled;
+                var restrictions = _timelineCoordinator?.HoldsInterrupt == true
+                    ? HostToggleRestriction.Timeline
+                    : HostToggleRestriction.None;
+                state = new(setting, setting && restrictions == HostToggleRestriction.None, restrictions);
+                return true;
+            }
+            case HostCombatToggle.AutoMitigation:
+            {
+                var setting = IsAutoMitigationEnabled;
+                state = new(setting, setting, HostToggleRestriction.None);
+                return true;
+            }
+            case HostCombatToggle.AutoPotion:
+            {
+                var setting = IsAutoPotionEnabled;
+                TryReadHostToggleState(HostCombatToggle.Burst, out var burstState);
+                var restrictions = burstState.Effective
+                    ? HostToggleRestriction.None
+                    : HostToggleRestriction.DependencyDisabled;
+                state = new(setting, setting && restrictions == HostToggleRestriction.None, restrictions);
+                return true;
+            }
+            case HostCombatToggle.DungeonSaveBurst:
+            {
+                var setting = IsDungeonSaveBurstEnabled;
+                state = new(setting, setting, HostToggleRestriction.None);
+                return true;
+            }
+            case HostCombatToggle.AutoPeloton:
+            {
+                var setting = IsAutoPelotonEnabled;
+                state = new(setting, setting, HostToggleRestriction.None);
+                return true;
+            }
+            default:
+                state = default;
+                return false;
+        }
+    }
+
+    public HostSettingWriteResult SetHostToggleFromPanel(HostCombatToggle toggle, bool enabled, string? rotationKey = null)
+    {
+        var settings = _configuration.CombatRoutine;
+        string logName;
+        switch (toggle)
+        {
+            case HostCombatToggle.Burst:
+                // 面板写入只改玩家偏好，绝不清除时间轴暂缓或命令限时爆发抑制。
+                if (settings.BurstEnabled == enabled)
+                    return new(HostSettingWriteOutcome.Accepted);
+                settings.BurstEnabled = enabled;
+                logName = "burst";
+                break;
+            case HostCombatToggle.Aoe:
+                if (settings.AoeEnabled == enabled)
+                    return new(HostSettingWriteOutcome.Accepted);
+                settings.AoeEnabled = enabled;
+                logName = "aoe";
+                break;
+            case HostCombatToggle.AutoInterrupt:
+                if (settings.AutoInterrupt == enabled)
+                    return new(HostSettingWriteOutcome.Accepted);
+                settings.AutoInterrupt = enabled;
+                logName = "autoInterrupt";
+                break;
+            case HostCombatToggle.AutoMitigation:
+                if (settings.AutoMitigation == enabled)
+                    return new(HostSettingWriteOutcome.Accepted);
+                settings.AutoMitigation = enabled;
+                logName = "autoMitigation";
+                break;
+            case HostCombatToggle.AutoPotion:
+                if (settings.AutoPotion == enabled)
+                    return new(HostSettingWriteOutcome.Accepted);
+                settings.AutoPotion = enabled;
+                logName = "autoPotion";
+                break;
+            case HostCombatToggle.DungeonSaveBurst:
+                if (settings.DungeonSaveBurst == enabled)
+                    return new(HostSettingWriteOutcome.Accepted);
+                settings.DungeonSaveBurst = enabled;
+                logName = "dungeonSaveBurst";
+                break;
+            case HostCombatToggle.AutoPeloton:
+                if (settings.AutoPeloton == enabled)
+                    return new(HostSettingWriteOutcome.Accepted);
+                settings.AutoPeloton = enabled;
+                logName = "autoPeloton";
+                break;
+            default:
+                return new(HostSettingWriteOutcome.Unsupported);
+        }
+
+        _configuration.Save(_pluginInterface);
+        CoreLogger.Info($"ACR state: {logName}={enabled} source=acr-panel rotation={rotationKey ?? string.Empty}");
+        EmitToggleLog(logName, enabled, "acr-panel", rotationKey);
+        return new(HostSettingWriteOutcome.Accepted);
+    }
+
+    public HostDutyModeState ReadHostDutyModeState()
+    {
+        var mode = DutyMode;
+        var effectiveHighEnd = mode switch
+        {
+            CombatDutyMode.HighEnd => true,
+            CombatDutyMode.Casual => false,
+            _ => _duty is not null
+                ? _duty.IsHighEndDuty()
+                : _execution.LastFrame.Encounter.IsHighEndDuty == true
+        };
+        return new(mode, effectiveHighEnd);
+    }
+
+    public HostSettingWriteResult SetDutyModeFromPanel(CombatDutyMode mode, string? rotationKey = null)
+    {
+        if (!Enum.IsDefined(mode))
+            return new(HostSettingWriteOutcome.InvalidValue);
+        if (DutyMode == mode)
+            return new(HostSettingWriteOutcome.Accepted);
+        _configuration.CombatRoutine.DutyMode = mode;
+        _configuration.Save(_pluginInterface);
+        CoreLogger.Info($"ACR state: dutyMode={mode} source=acr-panel rotation={rotationKey ?? string.Empty}");
+        EmitDutyModeLog(mode, "acr-panel", rotationKey);
+        return new(HostSettingWriteOutcome.Accepted);
     }
 
     public PartyPosition PartyPosition
@@ -505,6 +689,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
             _externalNoCastingUntilMs = long.MinValue;
             _externalCombatSuppressed = false;
             _movementCastHoldUntilMs = long.MinValue;
+            _mobilityLeaseChannel?.ClearAcrLease();
             ClearDesiredPositional();
             ClearActivityState();
             FaceAwayController.Stop();
@@ -564,6 +749,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
                 _externalNoCastingUntilMs = long.MinValue;
                 _externalCombatSuppressed = false;
                 _movementCastHoldUntilMs = long.MinValue;
+                _mobilityLeaseChannel?.ClearAcrLease();
                 ClearDesiredPositional();
                 ClearActivityState();
                 FaceAwayController.Stop();
@@ -783,6 +969,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
             _processFrameCount++;
             // 调度器显式禁用或停止且不在战斗/倒计时内，且没有任何依赖全量实体/状态/动作的旁路启用时，
             // 跳过非玩家实体、状态与动作状态采样；进入战斗或倒计时瞬时由来源侧实时解禁。
+            var fullSampling = AnyFrameConsumerRequiresFullSampling();
             var idleStopped = (!IsEnabled || IsStopped)
                 && !_auras.IsInCombat()
                 && _execution.LastFrame.Encounter.CountdownRemainingMs is null
@@ -790,8 +977,9 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
                 && !(_configuration.CombatRoutine.ShowMeleePositionalIndicator && _configuration.CombatRoutine.MeleePositionalStyle.HasRangeRing)
                 && !_probe.IsEnabled
                 && !_configuration.DebugRpc.Enabled
-                && !AnyFrameConsumerRequiresFullSampling();
+                && !fullSampling;
             _nativeSource?.SetIdleSampling(idleStopped);
+            _nativeSource?.SetTrustActiveSampling(fullSampling);
             _frameConsumersNotified = false;
             if (!_frames.TryPublish((timeline, dispatcher), _runFrameHandler))
             {
@@ -828,6 +1016,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
         finally
         {
             _nativeSource?.SetIdleSampling(false);
+            _nativeSource?.SetTrustActiveSampling(false);
             _updating = false;
         }
     }
@@ -896,6 +1085,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
             _burstSuppressedUntilMs = long.MinValue;
             _movementCastHoldUntilMs = long.MinValue;
             _moveCommitment?.Clear();
+            _mobilityLeaseChannel?.ClearAcrLease();
             _execution.SetStopFlushState(false);
             if (scopeChanged || leftCombat)
                 _externalCombatSuppressed = false;
@@ -922,6 +1112,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
 
         var initialBurstDisabled = BurstDisabledAt(publishedFrame.Header.SampledAtMs);
         var aoeDisabled = AoeDisabledAt();
+        var reservedDash = JobMobilityProfile.ResolveReservedDashActionId(publishedFrame.Player.JobId, _rotation?.Rotation);
         var overriddenEncounter = ApplyDutyModeOverride(publishedFrame.Encounter, _configuration.CombatRoutine.EffectiveDutyMode);
         var effectivePartyPosition = ResolveEffectivePartyPosition(publishedFrame.Player.JobId, publishedFrame.Player.Role);
         var overriddenPlayer = publishedFrame.Player.PartyPosition == effectivePartyPosition
@@ -929,10 +1120,18 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
             : publishedFrame.Player with { PartyPosition = effectivePartyPosition };
         var frame = publishedFrame.BurstDisabled == initialBurstDisabled
             && publishedFrame.AoeDisabled == aoeDisabled
+            && publishedFrame.ReservedDashActionId == reservedDash
             && overriddenEncounter == publishedFrame.Encounter
             && overriddenPlayer == publishedFrame.Player
             ? publishedFrame
-            : publishedFrame with { BurstDisabled = initialBurstDisabled, AoeDisabled = aoeDisabled, Encounter = overriddenEncounter, Player = overriddenPlayer };
+            : publishedFrame with
+            {
+                BurstDisabled = initialBurstDisabled,
+                AoeDisabled = aoeDisabled,
+                ReservedDashActionId = reservedDash,
+                Encounter = overriddenEncounter,
+                Player = overriddenPlayer
+            };
         ObserveCombatLogStartAndScope(in frame);
         EmitFrameEventsAndLoss(in frame);
         ObserveCountdownLog(in frame);
@@ -1374,14 +1573,19 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
             : MeleePositionalAdvisor.None;
         PublishMeleePositionalSnapshot(in frame, desiredPositional, positionalActive ? _execution.LastGcdActionId : 0u);
         _ipcProvider?.PublishDesiredPositional(desiredPositional);
+        var loopActive = executionEnabled && !effectivePaused && !IsStopped && _rotation is not null;
         var allowBmrPositionalBridge = _configuration.CombatRoutine.BossModIntegrationEnabled
             && _configuration.CombatRoutine.BossModPresetPositionalBridge
             && !(_configuration.Mechanics.Enabled && _configuration.Mechanics.ControlMovement)
             && !_configuration.DutyFlow.Enabled;
         _bossModReborn.SyncPresetPositional(
             desiredPositional,
-            executionEnabled && !effectivePaused && !IsStopped && _rotation is not null,
+            loopActive,
             allowBmrPositionalBridge,
+            frame.Header.SampledAtMs);
+        _bossModReborn.SyncOriginalBmrCompatibility(
+            loopActive,
+            _configuration.CombatRoutine.BossModIntegrationEnabled,
             frame.Header.SampledAtMs);
         // 动作建议仍随循环暂停或停止而清空，辅助范围和判定点只依赖当前场景与各自的显示开关。
         if (_configuration.CombatRoutine.ShowMeleePositionalIndicator && !isDead && !betweenAreas && !occupied && !playerUntargetable)
@@ -1924,8 +2128,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
     }
 
     private static bool HasRaiseStatus(in CombatFrame frame, ulong targetId) =>
-        (FrameQuery.Status(frame, targetId, RaisePendingStatusId) is { } s1 && (s1.RemainingMs is null or > 0))
-        || (FrameQuery.Status(frame, targetId, RaisePendingSpecialStatusId) is { } s2 && (s2.RemainingMs is null or > 0));
+        FrameworkRaiseDecision.HasPendingRaiseStatus(in frame, targetId);
 
     private static FrozenSet<uint> CollectRaiseActionIds()
     {
@@ -2145,6 +2348,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
         _movementCastHoldUntilMs = long.MinValue;
         _rotation = null;
         _lastTimelineInterpreter = null;
+        _mobilityLeaseChannel?.ClearAcrLease();
         _execution.UnloadPublication();
         PositionalHint = null;
         PositionalGuides = null;
@@ -2182,6 +2386,7 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
         // rotation 切换是 publication 边界：先去掉旧包状态，才能允许其 session 关闭和 ALC 回收。
         _execution.UnloadPublication();
         _moveCommitment?.Clear();
+        _mobilityLeaseChannel?.ClearAcrLease();
         _execution.SetStopFlushState(false);
         ResetCastTracking();
         _targetOutlineController?.Clear();
@@ -2192,7 +2397,10 @@ public sealed partial class CombatRoutineService : ICombatRoutineService, IComba
         _execution.MarkEntered(false);
         _rotation = rotation;
         if (rotation?.Rotation is PackageRotationProxy proxy)
+        {
             proxy.AttachActions(_actions, _observeLineOfSightBlocked, _execution.RangeChecks);
+            proxy.AttachMobilityLeaseSink(_mobilityLeaseChannel as IMobilityLeaseSink);
+        }
         // 换 rotation 就是换会话：服务侧的门控一起清掉，否则"每个 key 只报一次"这类会跨会话串。
         ResetGates();
         // 没有这条日志就分不清"没选中 ACR"与"选中了但一个动作都不出"——后者是调度器直接返回。

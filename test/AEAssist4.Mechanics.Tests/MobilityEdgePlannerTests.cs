@@ -525,4 +525,197 @@ public sealed class MobilityEdgePlannerTests
         Assert.False(resBlinkBlocked.PlannedMobility.HasAction,
             "Blink landing covered by overlapping futureHazard must be rejected.");
     }
+
+    [Fact]
+    public void FixedForwardDash_RejectsShortWalkAndOvershoot_AllowsGenuineLongReEngage()
+    {
+        var arena = ArenaBounds.CreateRect(Vector2.Zero, 22f, 22f);
+        var domain = WalkableDomain.FromArena(arena);
+        var cfg = SolverConfig.Default;
+        var combat = CombatValueField.CreateMelee(Vector2.Zero, targetHitboxRadiusYalms: 3.0f);
+
+        var dash = MobilityOptionBuffer.Empty;
+        dash.TryAdd(new MobilityEdgeOption
+        {
+            ActionId = 24401u,
+            TargetMode = MobilityEdgeTargetMode.SelfForward,
+            KinematicsKind = MobilityEdgeKinematics.SlideDash,
+            FixedDistanceYalms = 15.0f,
+            AnimationLockSec = 0.6f,
+            UsageCostPenaltyYalms = 1.5f,
+            UsageFlags = MobilityEdgeUsageFlags.Evade | MobilityEdgeUsageFlags.ReEngage
+        });
+
+        var solver = new HybridAvoidanceSolver();
+        var ws = new SolverWorkspace();
+
+        // 1. 仅超出近战环 3.0y（Boss 在 0，攻击环半径 6.0y，玩家在 9.0y）：拒绝 15y 固定前冲（防止过冲到对面边缘）。
+        var nearPlayer = SolverPlayerState.Standing(new Vector2(9.0f, 0f), 6.0f);
+        var resShort = solver.Solve(ws, in domain, ReadOnlySpan<HazardPrimitive>.Empty, HardConstraintBuffer.Empty, in combat, in nearPlayer, nowSec: 0f, in cfg, ReadOnlySpan<HazardPrimitive>.Empty, in dash);
+        Assert.False(resShort.PlannedMobility.HasAction);
+
+        // 2. 非生存危局短步行（3.0y 矩形危险，步行只需 ~3.5y）：拒绝 15y 固定前冲。
+        solver.ResetHysteresis();
+        var shortHazard = HazardPrimitive.CreateRect(new Vector2(0f, 0f), 0f, 10f, 6f, 10f, startSec: 3.0f, endSec: 4.5f, id: 720u);
+        var shortWalkPlayer = SolverPlayerState.Standing(Vector2.Zero, 6.0f);
+        var resShortEvade = solver.Solve(ws, in domain, [shortHazard], HardConstraintBuffer.Empty, CombatValueField.None, in shortWalkPlayer, nowSec: 0f, in cfg, ReadOnlySpan<HazardPrimitive>.Empty, in dash);
+        Assert.False(resShortEvade.PlannedMobility.HasAction);
+
+        // 3. 真正远距返场（玩家在 16.0y，距近战环 10.0y，15y 前冲落点在 1.0y 牢固位于攻击环内）：允许使用。
+        solver.ResetHysteresis();
+        var farPlayer = SolverPlayerState.Standing(new Vector2(16.0f, 0f), 6.0f);
+        var resFar = solver.Solve(ws, in domain, ReadOnlySpan<HazardPrimitive>.Empty, HardConstraintBuffer.Empty, in combat, in farPlayer, nowSec: 0f, in cfg, ReadOnlySpan<HazardPrimitive>.Empty, in dash);
+        Assert.True(resFar.PlannedMobility.HasAction);
+        Assert.Equal(PlannedMobilityEdgeKind.ReEngage, resFar.PlannedMobility.EdgeKind);
+        Assert.Equal(24401u, resFar.PlannedMobility.ActionId);
+        Assert.True(Vector2.Distance(resFar.PlannedMobility.LandingPosXZ, Vector2.Zero) <= combat.EffectiveMaxAttackRangeYalms - 0.5f);
+    }
+
+    [Fact]
+    public void BlinkAcrossHazard_DoesNotOverwriteWalkNextWaypointIntoHazard()
+    {
+        var arena = ArenaBounds.CreateCircle(Vector2.Zero, 20f);
+        var domain = WalkableDomain.FromArena(arena);
+        var cfg = SolverConfig.Default;
+
+        // 中心钢铁危险 (0,0) r=6y 在 1.2..2.2s 生效；玩家安全站于北缘外 (0, 6.8f)，Boss 在南侧 (0, -7.5f) hitbox=2.0f。
+        // 缩地（Blink）可越过中心危险直接落到 Boss 身边南侧，但绝不能用该对岸落点覆盖步行 NextWaypoint，防止去重/插技等待期间直线穿圈吃伤！
+        var centerAoE = HazardPrimitive.CreateCircle(Vector2.Zero, radiusYalms: 6.0f, startSec: 1.2f, endSec: 2.2f, id: 730u);
+        var combat = CombatValueField.CreateMelee(new Vector2(0f, -7.5f), targetHitboxRadiusYalms: 2.0f);
+        var player = SolverPlayerState.Standing(new Vector2(0f, 6.8f), 6.0f);
+
+        var blink = MobilityOptionBuffer.Empty;
+        blink.TryAdd(new MobilityEdgeOption
+        {
+            ActionId = 2262u,
+            TargetMode = MobilityEdgeTargetMode.GroundTarget,
+            KinematicsKind = MobilityEdgeKinematics.Blink,
+            MaxRangeYalms = 20.0f,
+            AnimationLockSec = 0.6f,
+            UsageCostPenaltyYalms = 1.0f,
+            UsageFlags = MobilityEdgeUsageFlags.ReEngage | MobilityEdgeUsageFlags.Evade
+        });
+
+        var solver = new HybridAvoidanceSolver();
+        var ws = new SolverWorkspace();
+        var res = solver.Solve(ws, in domain, [centerAoE], HardConstraintBuffer.Empty, in combat, in player, nowSec: 0f, in cfg, ReadOnlySpan<HazardPrimitive>.Empty, in blink);
+
+        Assert.True(res.PlannedMobility.HasAction, "Blink should plan a ReEngage jump over the center circle.");
+        Assert.Equal(2262u, res.PlannedMobility.ActionId);
+        Assert.Equal(PlannedMobilityEdgeKind.ReEngage, res.PlannedMobility.EdgeKind);
+        Assert.True(res.PlannedMobility.LandingPosXZ.Y < -4.0f,
+            $"Blink landing should be on the far south side of the circle (Y < -4), got {res.PlannedMobility.LandingPosXZ}.");
+        Assert.True(!res.NeedsMove || Vector2.Distance(res.NextWaypoint, Vector2.Zero) >= 6.0f,
+            $"Walk fallback must NOT step into the telegraphed circle when Blink path crosses it; NeedsMove={res.NeedsMove}, NextWaypoint={res.NextWaypoint}.");
+    }
+
+    [Fact]
+    public void AnchorReturn_7419_DoesNotJumpIntoDeferredHazardBeyondL0MinDwell()
+    {
+        var domain = WalkableDomain.FromArena(ArenaBounds.CreateCircle(Vector2.Zero, 30f));
+        var cfg = SolverConfig.CasterTurret;
+        var leyLinesCenter = Vector2.Zero;
+        // 玩家已在黑魔纹外安全区；4.5s 后结算的圆圈覆盖黑魔纹（超出旧 1.5s L0MinDwellSec，但在 6.0s L0HorizonSafeSec 内）。
+        var deferredOnLl = HazardPrimitive.CreateCircle(leyLinesCenter, radiusYalms: 5.0f, startSec: 4.5f, endSec: 5.5f, id: 741901u);
+        var zones = SpatialValueZoneSet.Empty;
+        var anchorZone = SpatialValueZone.CreateCircle(
+            1u, leyLinesCenter, 2.85f, 50.0f,
+            ZonePriorityLayer.SelfAnchor,
+            ZoneFlags.IsPrimarySelfAnchor | ZoneFlags.SampleBoundaryRing | ZoneFlags.IntersectActiveHazards,
+            boundarySampleCount: 12);
+        zones.TryAdd(in anchorZone);
+        var player = new SolverPlayerState
+        {
+            Position = new Vector2(8f, 0f),
+            MoveSpeedYalmsPerSec = 6.0f,
+            ValueZones = zones,
+            EffectiveGcdSec = 2.5f
+        };
+        var combat = new CombatValueField
+        {
+            IsActive = true,
+            HasCombatTarget = true,
+            TargetPositionXZ = new Vector2(0f, -10f),
+            TargetHitboxRadiusYalms = 2.0f,
+            RangedMaxRangeYalms = 25.0f,
+            ValueZones = zones
+        };
+
+        var options = MobilityOptionBuffer.Empty;
+        options.TryAdd(new MobilityEdgeOption
+        {
+            ActionId = 7419u,
+            FixedTargetPosXZ = leyLinesCenter,
+            TargetMode = MobilityEdgeTargetMode.AnchorReturn,
+            KinematicsKind = MobilityEdgeKinematics.SlideDash,
+            MaxRangeYalms = 25.0f,
+            AnimationLockSec = 0.6f,
+            UsageCostPenaltyYalms = 1.5f,
+            IsSurvivalOnly = false,
+            UsageFlags = MobilityEdgeUsageFlags.AnchorReturn | MobilityEdgeUsageFlags.Evade
+        });
+
+        var solver = new HybridAvoidanceSolver();
+        var ws = new SolverWorkspace();
+        var res = solver.Solve(ws, in domain, [deferredOnLl], HardConstraintBuffer.Empty, in combat, in player, nowSec: 0f, in cfg, ReadOnlySpan<HazardPrimitive>.Empty, in options);
+
+        Assert.False(res.PlannedMobility.HasAction && res.PlannedMobility.ActionId == 7419u,
+            "BetweenTheLines (7419) must NOT jump back into a Ley Lines covered by a 4.5s deferred hazard.");
+    }
+
+    [Fact]
+    public void AnchorReturn_7419_RejectedWhenViolatingMandatoryHardConstraint()
+    {
+        var domain = WalkableDomain.FromArena(ArenaBounds.CreateCircle(Vector2.Zero, 30f));
+        var cfg = SolverConfig.CasterTurret;
+        var leyLinesCenter = Vector2.Zero;
+        // 玩家已在黑魔纹外必踩塔 (10, 0) 内站稳；任何 7419 回跳都将破坏 Critical 硬约束。
+        var towerGoal = GoalSpec.CreateSoakDisk(new Vector2(10f, 0f), effectiveRadiusYalms: 3.0f);
+        var hard = HardConstraintBuffer.Empty;
+        hard.TryAddGoal(in towerGoal, HardConstraintPriority.Critical, id: 1u);
+
+        var zones = SpatialValueZoneSet.Empty;
+        var anchorZone = SpatialValueZone.CreateCircle(
+            1u, leyLinesCenter, 2.85f, 50.0f,
+            ZonePriorityLayer.SelfAnchor,
+            ZoneFlags.IsPrimarySelfAnchor | ZoneFlags.SampleBoundaryRing | ZoneFlags.IntersectActiveHazards,
+            boundarySampleCount: 12);
+        zones.TryAdd(in anchorZone);
+        var player = new SolverPlayerState
+        {
+            Position = new Vector2(10f, 0f),
+            MoveSpeedYalmsPerSec = 6.0f,
+            ValueZones = zones,
+            EffectiveGcdSec = 2.5f
+        };
+        var combat = new CombatValueField
+        {
+            IsActive = true,
+            HasCombatTarget = true,
+            TargetPositionXZ = new Vector2(0f, -10f),
+            TargetHitboxRadiusYalms = 2.0f,
+            RangedMaxRangeYalms = 25.0f,
+            ValueZones = zones
+        };
+        var options = MobilityOptionBuffer.Empty;
+        options.TryAdd(new MobilityEdgeOption
+        {
+            ActionId = 7419u,
+            FixedTargetPosXZ = leyLinesCenter,
+            TargetMode = MobilityEdgeTargetMode.AnchorReturn,
+            KinematicsKind = MobilityEdgeKinematics.SlideDash,
+            MaxRangeYalms = 25.0f,
+            AnimationLockSec = 0.6f,
+            UsageCostPenaltyYalms = 1.5f,
+            IsSurvivalOnly = false,
+            UsageFlags = MobilityEdgeUsageFlags.AnchorReturn | MobilityEdgeUsageFlags.Evade
+        });
+
+        var solver = new HybridAvoidanceSolver();
+        var ws = new SolverWorkspace();
+        var res = solver.Solve(ws, in domain, ReadOnlySpan<HazardPrimitive>.Empty, in hard, in combat, in player, nowSec: 0f, in cfg, ReadOnlySpan<HazardPrimitive>.Empty, in options);
+
+        Assert.False(res.PlannedMobility.HasAction && res.PlannedMobility.ActionId == 7419u,
+            "BetweenTheLines (7419) must NOT yank the player out of a mandatory tower.");
+    }
 }

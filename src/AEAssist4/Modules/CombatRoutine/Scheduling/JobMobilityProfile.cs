@@ -1,4 +1,5 @@
 using AEAssist4.CombatRoutine.Contracts;
+using AEAssist4.Jobs;
 
 namespace AEAssist4.CombatRoutine;
 
@@ -9,22 +10,22 @@ namespace AEAssist4.CombatRoutine;
 public static class JobMobilityProfile
 {
     /// <summary>黑魔纹实体 DataId。</summary>
-    public const uint LeyLinesAnchorDataId = 0x179u;
+    public const uint LeyLinesAnchorDataId = JobStationCatalog.LeyLinesAnchorDataId;
 
     /// <summary>镰刀地狱之门实体 DataId。</summary>
-    public const uint HellsGateAnchorDataId = 0x4C3u;
+    public const uint HellsGateAnchorDataId = JobStationCatalog.HellsGateAnchorDataId;
 
     /// <summary>黑魔纹状态 ID。</summary>
-    public const uint LeyLinesStatusId = 737u;
+    public const uint LeyLinesStatusId = JobStationCatalog.LeyLinesStatusId;
 
     /// <summary>镰刀门槛（回归预备）状态 ID。</summary>
-    public const uint ThresholdStatusId = 2595u;
+    public const uint ThresholdStatusId = JobStationCatalog.ThresholdStatusId;
 
     /// <summary>忍者月影雷兽预备状态 ID。</summary>
-    public const uint RaijuReadyStatusId = 2690u;
+    public const uint RaijuReadyStatusId = JobStationCatalog.RaijuReadyStatusId;
 
     /// <summary>召唤火神宠爱状态 ID。</summary>
-    public const uint IfritsFavorStatusId = 2724u;
+    public const uint IfritsFavorStatusId = JobStationCatalog.IfritsFavorStatusId;
 
     private static readonly JobId[] StandardPvEJobList =
     [
@@ -766,6 +767,22 @@ public static class JobMobilityProfile
         _ => ReadOnlySpan<JobMobilityAbilitySpec>.Empty,
     };
 
+    internal static uint ResolveReservedDashActionId(JobId? job, IRotationCallbackHost? rotation)
+    {
+        if (job is not (JobId.Paladin or JobId.Warrior or JobId.DarkKnight or JobId.Gunbreaker)
+            || rotation?.SettingsValues is not { } settings
+            || !settings.TryGetValue(MobilitySettingKeys.ReserveDash, out var toggle)
+            || toggle is not { Kind: SettingValueKind.Bool, Bool: true })
+            return 0;
+
+        // 切职时旧包可能尚未卸载，只读取当前职业的设置。四坦的首项均为本职目标突进。
+        var jobs = rotation.SupportedJobs;
+        for (var i = 0; i < jobs.Count; i++)
+            if (jobs[i] == job)
+                return ForJob(job.Value)[0].ActionId;
+        return 0;
+    }
+
     /// <summary>O(1) 零堆分配按 ActionId 查询位移能力静态画像。</summary>
     public static bool TryGetAbility(uint actionId, out JobMobilityAbilitySpec spec)
     {
@@ -987,7 +1004,7 @@ public static class JobMobilityProfile
         var env = new JobMobilityEnvironmentState(
             HasValidEnemyTarget: hasValidEnemyTarget,
             HasSafeAllyTarget: hasSafeAlly,
-            HasLeyLinesAnchor: hasLeyLinesAnchor,
+            HasSelfStationAnchor: hasLeyLinesAnchor,
             HasHellsGateAnchor: hasHellsGateAnchor,
             IsNoMovementActive: false,
             HasLifeOfTheDragon: hasLifeOfTheDragon,
@@ -1080,6 +1097,11 @@ public static class JobMobilityProfile
         isUnlockedAndReady = false;
         return false;
     }
+
+    // 无原生动作服务的离线调度只信任帧内确认的多余充能；未知充能不能靠技能已就绪来推断。
+    internal static bool HasSpareDashCharge(in CombatFrame frame) =>
+        TryResolveFrameActionState(frame.ReservedDashActionId, 0, frame.ActionStates.Span, false,
+            out var charges, out _, out var ready, out _) && ready && charges > 1;
 
     private static bool TryResolveFrameActionState(
         uint actionId,
@@ -1209,7 +1231,7 @@ public static class JobMobilityProfile
                 break;
 
             case MobilityTargetMode.AnchorReturn:
-                if (spec.OwnedAnchorDataId == LeyLinesAnchorDataId && !env.HasLeyLinesAnchor)
+                if (spec.OwnedAnchorDataId == LeyLinesAnchorDataId && !env.HasSelfStationAnchor)
                     return false;
                 if (spec.OwnedAnchorDataId == HellsGateAnchorDataId && !env.HasHellsGateAnchor)
                     return false;

@@ -117,6 +117,36 @@ public sealed class WarriorCombatRunTests
         Assert.Equal(expected, attempts.Count(a => a.ActualId == 7386));
     }
 
+    [Theory]
+    [InlineData(87, 1)]
+    [InlineData(88, 2)]
+    [InlineData(100, 2)]
+    public void ReserveDashKeepsOneOnslaughtDuringBurstAtEachChargeCap(byte level, int expected)
+    {
+        var world = World(level);
+        var player = world.Player.ObjectId;
+        world.SetStatuses([new(player, WarriorJobFacts.TempestStatus, player, 40_000, 1), new(player, 141, 23, 15_000, 1)]);
+        world.PutOnRecast(52, 0);
+        world.PutOnRecast(WarriorActions.InnerReleaseId, 0);
+
+        var attempts = Run(world, 10_000, ("reserve-dash", true));
+
+        Assert.Equal(expected, attempts.Count(a => a.ActualId == WarriorActions.Onslaught.CanonicalId));
+    }
+
+    [Fact]
+    public void ReserveDashPreventsCapGuardRuleFromSpendingSingleChargeAtLevel87()
+    {
+        var world = World(87);
+        var player = world.Player.ObjectId;
+        world.SetStatuses([new(player, WarriorJobFacts.TempestStatus, player, 40_000, 1), new(player, 141, 23, 15_000, 1)]);
+        world.PutOnRecast(WarriorActions.Onslaught.CanonicalId, 30_000);
+
+        var attempts = Run(world, 5_000, ("reserve-dash", true));
+
+        Assert.DoesNotContain(attempts, a => a.ActualId == WarriorActions.Onslaught.CanonicalId);
+    }
+
     [Fact]
     public void SoloHighEndDummyUsesInfuriateAndOnslaughtProactivelyDuringTwoMinuteWindow()
     {

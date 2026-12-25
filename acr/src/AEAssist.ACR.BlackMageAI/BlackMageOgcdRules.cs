@@ -70,7 +70,13 @@ internal static class BlackMageOgcdRules
         return ResolverResult.NoDecision;
     }
 
-    // 0.1. 魔纹步回跳：离纹但纹心与路径安全时秒回黑魔纹。
+    // 魔纹步与魔纹搬迁的安全停留时长阈值（毫秒；与宿主 10s 前瞻窗口配合）。
+    private const int MinBtlSafeDwellMs = 4_000;
+    private const int MinRetraceSafeDwellMs = 6_000;
+    private const int RetraceDwellAdvantageMs = 3_000;
+    private const long RetraceFastConfirmMs = 500L;
+
+    // 0.1. 魔纹步回跳：离纹但纹心与路径安全、且未来停留收益高于搬迁/等待时才回黑魔纹。
     private static ResolverResult BetweenTheLinesRule(in BlackMageContext ctx)
     {
         if (ctx.Level < BetweenTheLinesLevel
@@ -82,15 +88,54 @@ internal static class BlackMageOgcdRules
             return ResolverResult.NoDecision;
         }
 
-        var mob = ctx.Frame.WorldHints.CasterMobility;
-        if (!mob.IsAvailable || !mob.IsLeyLinesCenterSafe || !mob.IsBetweenTheLinesPathSafe)
+        var lease = ctx.TrackerSnapshot.TurretLease;
+        if (!ctx.AutoMobilityEnabled && !lease.BtlRequested)
             return ResolverResult.NoDecision;
+        if (!lease.BtlRequested && (ctx.Moving || ctx.Frame.WorldHints.ForbiddenDirectionsActive))
+            return ResolverResult.NoDecision;
+
+        var retraceReady = ctx.AutoRetraceEnabled && ctx.Level >= RetraceLevel && ctx.Ready(Retrace);
+        if (lease.RetraceRequested
+            || (lease.RetraceMode == BlmRetraceMode.PreferMove && retraceReady && !lease.BtlRequested))
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        var mob = ctx.Frame.WorldHints.CasterMobility;
+        if (!mob.IsAvailable || !mob.IsStationAnchorCenterSafe || !mob.IsStationReturnPathSafe)
+            return ResolverResult.NoDecision;
+
+        var selfUnsafe = FrameQuery.IsPositionUnsafe(ctx.Frame);
+        if (!lease.BtlRequested
+            && mob.Regime != CasterMovementRegime.TurretHold
+            && !(mob.Regime == CasterMovementRegime.EmergencyBreak && selfUnsafe))
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        // 宿主提供了停留时长预测时：旧纹即将被机制覆盖或当前安全区明显更稳则放弃回跳（让位给 Retrace 或等待）。
+        if (!lease.BtlRequested && mob.ExpectedSafeDwellAtTargetMs != 0)
+        {
+            var requiredBtlDwell = Math.Min(MinBtlSafeDwellMs, (int)Math.Max(1_000L, ctx.LeyLinesRemainingMs));
+            if (mob.ExpectedSafeDwellAtTargetMs < requiredBtlDwell)
+                return ResolverResult.NoDecision;
+
+            var retraceMinRemMs = (long)Math.Round(BlackMageTuning.Active.RetraceMinRemainingMs);
+            if (retraceReady
+                && lease.RetraceMode == BlmRetraceMode.Auto
+                && ctx.LeyLinesRemainingMs >= retraceMinRemMs
+                && mob.ExpectedSafeDwellAtCurrentMs >= MinRetraceSafeDwellMs
+                && mob.ExpectedSafeDwellAtCurrentMs >= mob.ExpectedSafeDwellAtTargetMs + RetraceDwellAdvantageMs)
+            {
+                return ResolverResult.NoDecision;
+            }
+        }
 
         var minRemMs = (long)Math.Round(BlackMageTuning.Active.BetweenTheLinesMinRemainingMs);
-        if (!ctx.TrackerSnapshot.TurretLease.BtlRequested && ctx.LeyLinesRemainingMs < minRemMs)
+        if (!lease.BtlRequested && ctx.LeyLinesRemainingMs < minRemMs)
             return ResolverResult.NoDecision;
 
-        var urgent = mob.Regime == CasterMovementRegime.EmergencyBreak
+        var urgent = (mob.Regime == CasterMovementRegime.EmergencyBreak && selfUnsafe)
             || ctx.LeyLinesRemainingMs <= 6_000L;
         if (!urgent && !ctx.Frame.ExecutionWindow.CanSubmitOgcd)
             return ResolverResult.NoDecision;
@@ -101,7 +146,8 @@ internal static class BlackMageOgcdRules
     // 0.2. 以太步：规划瞬发/紧急逃生且推荐安全队友净收益达标时飞跃队友（凝视/禁用/不安全绝不触发）。
     private static ResolverResult AetherialManipulationRule(in BlackMageContext ctx)
     {
-        if (ctx.Level < AetherialManipulationLevel
+        if (!ctx.AutoMobilityEnabled
+            || ctx.Level < AetherialManipulationLevel
             || ctx.Frame.WorldHints.ForbiddenDirectionsActive
             || PendingEffectQuery.IsActionOnDebounce(ctx.Frame, AetherialManipulation.Key, 1_500)
             || !ctx.Ready(AetherialManipulation))
@@ -138,7 +184,7 @@ internal static class BlackMageOgcdRules
             with { AllowIdleOgcd = true });
     }
 
-    // 5.8. 魔纹搬迁（Retrace）：确认永久离纹且当前已落稳安全区、剩余时间足够时把魔纹搬到脚下。
+    // 5.8. 魔纹搬迁（Retrace）：确认旧纹不可用/短命且当前已落稳在未来安全停留充足的区域时，把魔纹搬到脚下。
     private static ResolverResult RetraceRule(in BlackMageContext ctx)
     {
         if (ctx.Level < RetraceLevel
@@ -151,15 +197,55 @@ internal static class BlackMageOgcdRules
         }
 
         var lease = ctx.TrackerSnapshot.TurretLease;
+        if (!ctx.AutoRetraceEnabled && !lease.RetraceRequested)
+            return ResolverResult.NoDecision;
         if (lease.RetraceMode is BlmRetraceMode.Hold or BlmRetraceMode.Disabled)
             return ResolverResult.NoDecision;
 
         var mob = ctx.Frame.WorldHints.CasterMobility;
-        if (!mob.IsAvailable
-            || ((mob.CanStayInLeyLines || mob.IsLeyLinesCenterSafe) && !lease.RetraceRequested)
-            || mob.Regime is not (CasterMovementRegime.TurretHold or CasterMovementRegime.SlidecastRatchet))
+        if (!mob.IsAvailable)
+            return ResolverResult.NoDecision;
+
+        // 非时间轴强制搬迁时，禁止在移动中、不安全站位或未站稳（SlidecastRatchet 等）期间浪费 40s 冷却搬纹。
+        if (!lease.RetraceRequested
+            && (ctx.Moving || FrameQuery.IsPositionUnsafe(ctx.Frame) || mob.Regime != CasterMovementRegime.TurretHold))
         {
             return ResolverResult.NoDecision;
+        }
+
+        var oldLlUnusable = !mob.CanStayInStationAnchor && (!mob.IsStationAnchorCenterSafe || !mob.IsStationReturnPathSafe);
+        var oldLlShortDwell = mob.ExpectedSafeDwellAtTargetMs != 0 && mob.ExpectedSafeDwellAtTargetMs < MinBtlSafeDwellMs;
+        var currentSignificantlySafer = mob.ExpectedSafeDwellAtCurrentMs >= MinRetraceSafeDwellMs
+            && mob.ExpectedSafeDwellAtTargetMs != 0
+            && mob.ExpectedSafeDwellAtCurrentMs >= mob.ExpectedSafeDwellAtTargetMs + RetraceDwellAdvantageMs;
+        if (!lease.RetraceRequested
+            && lease.RetraceMode != BlmRetraceMode.PreferMove
+            && !oldLlUnusable
+            && !oldLlShortDwell
+            && !currentSignificantlySafer)
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        // 校验当前位置未来一段时间确实安全可驻留，避免刚挪完就又要躲下一个机制。
+        if (!lease.RetraceRequested)
+        {
+            if (mob.ExpectedSafeDwellAtCurrentMs != 0)
+            {
+                var requiredCurrentDwell = Math.Min(MinRetraceSafeDwellMs, (int)Math.Max(3_000L, ctx.LeyLinesRemainingMs));
+                if (mob.ExpectedSafeDwellAtCurrentMs < requiredCurrentDwell)
+                    return ResolverResult.NoDecision;
+            }
+            if (mob.UpcomingMoveDeadlineMs is > 0 and < MinRetraceSafeDwellMs)
+                return ResolverResult.NoDecision;
+            if (lease.RetraceMode != BlmRetraceMode.PreferMove
+                && mob.HasStochasticPrior
+                && mob.StochasticStationDwellProb > 0f
+                && mob.StochasticStationDwellProb < 0.35f
+                && ctx.LeyLinesRemainingMs > 8_000L)
+            {
+                return ResolverResult.NoDecision;
+            }
         }
 
         ref readonly var tune = ref BlackMageTuning.Active;
@@ -169,8 +255,10 @@ internal static class BlackMageOgcdRules
         if (ctx.LeyLinesRemainingMs < effectiveMinRem)
             return ResolverResult.NoDecision;
 
-        var confirmMs = (long)Math.Round(tune.RetraceDisplacedConfirmMs);
-        var displacedMs = Math.Max((long)mob.LeyLinesDisplacedDurationMs, lease.LeyLinesDisplacedDurationMs);
+        var confirmMs = oldLlUnusable && mob.ExpectedSafeDwellAtCurrentMs >= MinRetraceSafeDwellMs
+            ? Math.Min(RetraceFastConfirmMs, (long)Math.Round(tune.RetraceDisplacedConfirmMs))
+            : (long)Math.Round(tune.RetraceDisplacedConfirmMs);
+        var displacedMs = Math.Max((long)mob.StationDisplacedDurationMs, lease.LeyLinesDisplacedDurationMs);
         if (!lease.RetraceRequested
             && lease.RetraceMode != BlmRetraceMode.PreferMove
             && displacedMs < confirmMs)
@@ -178,8 +266,7 @@ internal static class BlackMageOgcdRules
             return ResolverResult.NoDecision;
         }
 
-        var urgent = mob.Regime == CasterMovementRegime.EmergencyBreak
-            || ctx.LeyLinesRemainingMs <= 6_000L;
+        var urgent = ctx.LeyLinesRemainingMs <= 6_000L;
         if (!urgent && !ctx.Frame.ExecutionWindow.CanSubmitOgcd)
             return ResolverResult.NoDecision;
 
@@ -538,6 +625,8 @@ internal static class BlackMageOgcdRules
         }
 
         var lease = ctx.TrackerSnapshot.TurretLease;
+        if (!ctx.AutoLeyLinesEnabled && !lease.LeyLinesRequested)
+            return ResolverResult.NoDecision;
         if (lease.LeyLinesHeld && !(lease.LeyLinesRequested && lease.LeyLinesForceOverHold))
             return ResolverResult.NoDecision;
 
@@ -550,12 +639,12 @@ internal static class BlackMageOgcdRules
         var llAction = FrameQuery.Action(ctx.Frame, LeyLines.Key);
         var willCap = WillCap(ctx.Frame, LeyLines, capGuardMs);
         var endDump = ctx.FightRemainingMs <= endFightDumpMs;
-        var retraceReady = ctx.Level >= RetraceLevel && ctx.Ready(Retrace);
+        var retraceReady = ctx.AutoRetraceEnabled && ctx.Level >= RetraceLevel && ctx.Ready(Retrace);
         var bypassStochasticGate = willCap || endDump || ((llAction?.CurrentCharges ?? 0) >= 2 && retraceReady);
         var mob = ctx.Frame.WorldHints.CasterMobility;
         if (!bypassStochasticGate && mob.IsAvailable)
         {
-            if (mob.HasStochasticPrior && mob.StochasticLeyLinesDwellProb < (float)tune.LeyLinesMinDwellProb)
+            if (mob.HasStochasticPrior && mob.StochasticStationDwellProb < (float)tune.LeyLinesMinDwellProb)
                 return ResolverResult.NoDecision;
 
             var strongBurstTail = ctx.InHighBuff && ctx.RaidBuffLeftMs is > 0 and <= 12_000;
@@ -1034,6 +1123,7 @@ internal static class BlackMageOgcdRules
             && !ctx.IsUntimedDungeonBossFinish
             && !ctx.LeyLinesActive
             && !(llLease.LeyLinesHeld && !(llLease.LeyLinesRequested && llLease.LeyLinesForceOverHold))
+            && (ctx.AutoLeyLinesEnabled || llLease.LeyLinesRequested)
             && !PendingEffectQuery.IsActionOnDebounce(ctx.Frame, LeyLines.Key, 1_500)
             && !ctx.Moving
             && !FrameQuery.IsPositionUnsafe(ctx.Frame)

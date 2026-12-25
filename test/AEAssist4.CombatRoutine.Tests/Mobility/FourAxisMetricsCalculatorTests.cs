@@ -1,5 +1,7 @@
 using System.Numerics;
 using AEAssist4.CombatReplay;
+using AEAssist4.CombatReplay.Adjudication;
+using AEAssist4.CombatReplay.Benchmarks;
 using AEAssist4.CombatReplay.Engine;
 using AEAssist4.CombatReplay.Evaluation;
 using AEAssist4.CombatRoutine.Contracts;
@@ -446,5 +448,311 @@ public sealed class FourAxisMetricsCalculatorTests
             Assert.Equal(0L, report.FourAxisReport!.Output.OutOfMeleeRangeMs);
             Assert.Equal(0.0, report.FourAxisReport.Output.OutOfMeleeRangeRatio, 6);
         }
+    }
+
+    [Theory]
+    [InlineData(1073, 733u)] // 7.x UCOB
+    [InlineData(1074, 777u)] // 7.x UWU
+    [InlineData(1075, 887u)] // 7.x TEA
+    [InlineData(1076, 968u)] // 7.x DSR/DSW2
+    [InlineData(1077, 1122u)] // 7.x TOP
+    [InlineData(1079, 1238u)] // 7.x FRU
+    public void ReplayInputLoaderMapsDawntrailUltimateEncounterIdsToTerritories(int encounterId, uint expectedTerritoryId)
+    {
+        var bundle = new FflogsCachedFightBundle
+        {
+            ReportCode = "TESTCODE12345678",
+            FightId = 1,
+            EncounterId = encounterId,
+            StartTime = 0L,
+            EndTime = 1_000L,
+            Actors = [],
+            Events = [],
+        };
+
+        var timeline = ReplayInputLoader.BuildFromFflogs(bundle);
+        Assert.Equal(expectedTerritoryId, timeline.TerritoryId);
+    }
+
+    [Fact]
+    public void ActionDisplacementCatalog_GroundTargetMovesTowardExactLocationClampedToRange()
+    {
+        Assert.True(ActionDisplacementCatalog.TryGet(2262u, out var shukuchi));
+        Assert.Equal(DisplacementKind.GroundTarget, shukuchi.Kind);
+
+        var near = ActionDisplacementCatalog.ApplyGroundTargetDisplacement(
+            in shukuchi,
+            playerXZ: new Vector2(100f, 100f),
+            groundTargetXZ: new Vector2(106f, 108f),
+            playerFacingRad: 0f);
+        Assert.Equal(106f, near.X, 3);
+        Assert.Equal(108f, near.Y, 3);
+
+        var clamped = ActionDisplacementCatalog.ApplyGroundTargetDisplacement(
+            in shukuchi,
+            playerXZ: new Vector2(100f, 100f),
+            groundTargetXZ: new Vector2(130f, 100f),
+            playerFacingRad: 0f);
+        Assert.Equal(120f, clamped.X, 3);
+        Assert.Equal(100f, clamped.Y, 3);
+    }
+
+    [Fact]
+    public void SimulatedCombatWorld_UseActionDetailLogCapturesGroundTargetLocation()
+    {
+        var world = new AEAssist4.Simulation.SimulatedCombatWorld();
+        world.SetPlayer(AEAssist4.Simulation.SimulatedPlayer.Default with { PositionYalms = Vector3.Zero });
+        world.Declare(AEAssist4.Jobs.SimulatedActionSpec.Ogcd(2262u, recastMs: 60_000, rangeYalms: 20));
+
+        var targetLoc = new Vector3(12f, 0f, -5f);
+        var res = world.TryUseAction(
+            2262u,
+            AEAssist4.Framework.MemApi.NativeActionKind.Action,
+            AEAssist4.Framework.MemApi.ResolvedActionTarget.ForLocation(targetLoc));
+
+        Assert.True(res.Succeeded);
+        Assert.Single(world.UseActionDetailLog);
+        var rec = world.UseActionDetailLog[0];
+        Assert.Equal(2262u, rec.ActionId);
+        Assert.True(rec.HasTargetLocation);
+        Assert.Equal(targetLoc, rec.TargetLocation);
+    }
+
+    [Fact]
+    public void ReplayInputLoader_InfersFriendlyNpcHelper_WithoutExcludingRealAdds()
+    {
+        var bundle = new FflogsCachedFightBundle
+        {
+            ReportCode = "TESTFRIENDLY0001",
+            FightId = 1,
+            EncounterId = 1076,
+            StartTime = 0L,
+            EndTime = 10_000L,
+            Actors =
+            [
+                new FflogsEncounterActor(1, 0, "Hero", "Player", "Samurai"),
+                new FflogsEncounterActor(2, 2000002, "Thordan", "Boss", "Boss"),
+                new FflogsEncounterActor(3, 13117, "ProtectedAlly", "NPC", "NPC"),
+                new FflogsEncounterActor(4, 12591, "RealAdd", "NPC", "NPC"),
+            ],
+            Events =
+            [
+                new FflogsEncounterEvent { Timestamp = 1_000L, Type = "damage", SourceId = 1, TargetId = 2, AbilityGameId = 7477u, Amount = 10_000 },
+                new FflogsEncounterEvent { Timestamp = 2_000L, Type = "damage", SourceId = 2, TargetId = 3, AbilityGameId = 25580u, Amount = 5_000 },
+                new FflogsEncounterEvent { Timestamp = 3_000L, Type = "damage", SourceId = 1, TargetId = 4, AbilityGameId = 7477u, Amount = 8_000 },
+            ],
+        };
+
+        var timeline = ReplayInputLoader.BuildFromFflogs(bundle);
+        var ally = Assert.Single(timeline.Actors, a => a.ActorId == 3);
+        var add = Assert.Single(timeline.Actors, a => a.ActorId == 4);
+        Assert.True(ally.IsFriendlyNpc);
+        Assert.False(add.IsFriendlyNpc);
+    }
+
+    [Fact]
+    public void ReplayInputLoader_BackfillsCastStartedCoordinatesFromMatchingActionEffect()
+    {
+        var bundle = new FflogsCachedFightBundle
+        {
+            ReportCode = "TESTBACKFILL0001",
+            FightId = 1,
+            EncounterId = 1074,
+            StartTime = 0L,
+            EndTime = 10_000L,
+            Actors =
+            [
+                new FflogsEncounterActor(1, 0, "Hero", "Player", "Samurai"),
+                new FflogsEncounterActor(2, 8728, "EruptionHelper", "NPC", "NPC"),
+            ],
+            Events =
+            [
+                new FflogsEncounterEvent { Timestamp = 1_000L, Type = "begincast", SourceId = 2, AbilityGameId = 11098u, Duration = 3_000L },
+                new FflogsEncounterEvent
+                {
+                    Timestamp = 4_000L,
+                    Type = "cast",
+                    SourceId = 2,
+                    AbilityGameId = 11098u,
+                    SourceResources = new FflogsResourceSnapshot(100, 100, X: 9850f, Y: 9120f, Facing: 157f),
+                },
+            ],
+        };
+
+        var timeline = ReplayInputLoader.BuildFromFflogs(bundle);
+        var begin = Assert.Single(timeline.Events, e => e.Kind == ReplayTimelineEventKind.CastStarted && e.ActionId == 11098u);
+        var effect = Assert.Single(timeline.Events, e => e.Kind == ReplayTimelineEventKind.ActionEffect && e.ActionId == 11098u);
+        Assert.True(begin.X.HasValue);
+        Assert.True(begin.Z.HasValue);
+        Assert.True(begin.FacingRad.HasValue);
+        Assert.Equal(effect.X!.Value, begin.X!.Value, 3);
+        Assert.Equal(effect.Z!.Value, begin.Z!.Value, 3);
+        Assert.Equal(effect.FacingRad!.Value, begin.FacingRad!.Value, 3);
+    }
+
+    [Fact]
+    public void ReplayInputLoader_BackfillsOverlappingCastsOneToOneWithoutStealing()
+    {
+        var bundle = new FflogsCachedFightBundle
+        {
+            ReportCode = "TESTOVERLAP00001",
+            FightId = 1,
+            EncounterId = 1074,
+            StartTime = 0L,
+            EndTime = 12_000L,
+            Actors =
+            [
+                new FflogsEncounterActor(1, 0, "Hero", "Player", "BlackMage"),
+                new FflogsEncounterActor(2, 8728, "EruptionHelper", "NPC", "NPC"),
+                new FflogsEncounterActor(3, 0, "Ally", "Player", "Warrior"),
+            ],
+            Events =
+            [
+                new FflogsEncounterEvent { Timestamp = 1_000L, Type = "begincast", SourceId = 2, AbilityGameId = 11098u, Duration = 2_700L },
+                new FflogsEncounterEvent { Timestamp = 3_000L, Type = "begincast", SourceId = 2, AbilityGameId = 11098u, Duration = 2_700L },
+                // 多目标命中事件（同源同技能同毫秒 2 条）验证重叠读条不会偷走上一个读条的坐标。
+                new FflogsEncounterEvent
+                {
+                    Timestamp = 4_000L,
+                    Type = "cast",
+                    SourceId = 2,
+                    TargetId = 1,
+                    AbilityGameId = 11098u,
+                    SourceResources = new FflogsResourceSnapshot(100, 100, X: 1000f, Y: 1000f, Facing: 0f),
+                },
+                new FflogsEncounterEvent
+                {
+                    Timestamp = 4_000L,
+                    Type = "cast",
+                    SourceId = 2,
+                    TargetId = 3,
+                    AbilityGameId = 11098u,
+                    SourceResources = new FflogsResourceSnapshot(100, 100, X: 1000f, Y: 1000f, Facing: 0f),
+                },
+                new FflogsEncounterEvent { Timestamp = 5_000L, Type = "begincast", SourceId = 2, AbilityGameId = 11098u, Duration = 2_700L },
+                new FflogsEncounterEvent
+                {
+                    Timestamp = 6_000L,
+                    Type = "cast",
+                    SourceId = 2,
+                    TargetId = 1,
+                    AbilityGameId = 11098u,
+                    SourceResources = new FflogsResourceSnapshot(100, 100, X: 2000f, Y: 2000f, Facing: 0f),
+                },
+                new FflogsEncounterEvent
+                {
+                    Timestamp = 6_000L,
+                    Type = "cast",
+                    SourceId = 2,
+                    TargetId = 3,
+                    AbilityGameId = 11098u,
+                    SourceResources = new FflogsResourceSnapshot(100, 100, X: 2000f, Y: 2000f, Facing: 0f),
+                },
+                new FflogsEncounterEvent
+                {
+                    Timestamp = 8_000L,
+                    Type = "cast",
+                    SourceId = 2,
+                    TargetId = 1,
+                    AbilityGameId = 11098u,
+                    SourceResources = new FflogsResourceSnapshot(100, 100, X: 3000f, Y: 3000f, Facing: 0f),
+                },
+                new FflogsEncounterEvent
+                {
+                    Timestamp = 8_000L,
+                    Type = "cast",
+                    SourceId = 2,
+                    TargetId = 3,
+                    AbilityGameId = 11098u,
+                    SourceResources = new FflogsResourceSnapshot(100, 100, X: 3000f, Y: 3000f, Facing: 0f),
+                },
+            ],
+        };
+
+        var timeline = ReplayInputLoader.BuildFromFflogs(bundle);
+        var begins = timeline.Events
+            .Where(e => e.Kind == ReplayTimelineEventKind.CastStarted && e.ActionId == 11098u)
+            .OrderBy(e => e.AtMs)
+            .ToArray();
+
+        Assert.Equal(3, begins.Length);
+        Assert.Equal(10f, begins[0].X!.Value, 3);
+        Assert.Equal(10f, begins[0].Z!.Value, 3);
+        Assert.Equal(20f, begins[1].X!.Value, 3);
+        Assert.Equal(20f, begins[1].Z!.Value, 3);
+        Assert.Equal(30f, begins[2].X!.Value, 3);
+        Assert.Equal(30f, begins[2].Z!.Value, 3);
+    }
+
+    [Fact]
+    public void MechanicAdjudicator_RecordsIndependentGroundTruthAndUnmodeledHitsWithoutChangingUnplannedHits()
+    {
+        var adjudicator = new MechanicAdjudicator();
+        adjudicator.RecordIndependentGroundTruthHit(
+            atMs: 5_000L,
+            actionId: 9001u,
+            actionName: "ModeledCone",
+            modeledInHazards: true,
+            serverPlayerXZ: new Vector2(1f, 2f),
+            ghostXZ: Vector2.Zero,
+            signedDistanceYalms: -0.75f,
+            shapeLabel: "Cone");
+        adjudicator.RecordIndependentGroundTruthHit(
+            atMs: 7_000L,
+            actionId: 9002u,
+            actionName: "UnmodeledCircle",
+            modeledInHazards: false,
+            serverPlayerXZ: new Vector2(3f, 4f),
+            ghostXZ: Vector2.Zero,
+            signedDistanceYalms: -1.25f,
+            shapeLabel: "Circle");
+
+        var substitution = new AEAssist4.CombatReplay.Data.SubstitutionDecision
+        {
+            Fidelity = AEAssist4.CombatReplay.Data.SubstitutionFidelity.ExactJob,
+            SubstituteJobId = JobId.Samurai,
+            Ghost = new AEAssist4.CombatReplay.Data.HumanGhostReference { JobId = JobId.Samurai },
+        };
+
+        var (scorecard, _) = adjudicator.Finalize(
+            substitution,
+            activeDurationSec: 10.0,
+            bossTargetableSec: 10.0,
+            totalActionsUsed: 4,
+            totalGcdCount: 4,
+            totalBasePotency: 1000,
+            totalWeightedPotency: 1000,
+            castInterrupts: 0,
+            positionalHitRate: 1.0,
+            outOfRangeFailures: 0,
+            outOfRangeLossMs: 0L,
+            displacementActionsApplied: 0,
+            totalMoveDistanceYalms: 0.0,
+            sprintActivations: 0,
+            actionsInRaidBuffRatio: 0.0);
+
+        Assert.Equal(0, scorecard.UnplannedHits);
+        Assert.Equal(0, scorecard.FatalViolations);
+        Assert.True(scorecard.PassedSurvivalGate);
+        Assert.Equal(2, scorecard.IndependentGroundTruthHits);
+        Assert.Equal(1, scorecard.UnmodeledGroundTruthHits);
+    }
+
+    [Fact]
+    public void FourAxisBenchmarkSuite_Scenario6PassesBothApproachAndChoreographyTracks()
+    {
+        var report = FourAxisBenchmarkRunner.RunAll(new FourAxisBenchmarkRunOptions { ScenarioFilter = "S6" });
+        Assert.Equal(2, report.TotalScenarios);
+        Assert.True(report.Passed, FourAxisBenchmarkFormatter.FormatScoreboard(report));
+    }
+
+    [Fact]
+    public void TriEngineReplayRunner_AutoDiscoversBaselineEncounterTimeline()
+    {
+        // 绝未来 (FRU) 区域 ID 为 1238，应在 acr/config/timelines/_baseline/encounters 下被自动探测。
+        var path = TriEngineReplayRunner.ResolveAutoEncounterTimelinePath(1238u);
+        Assert.NotNull(path);
+        Assert.EndsWith(".encounter.json", path, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(path));
     }
 }

@@ -330,17 +330,18 @@ internal sealed class MainWindowAndHostModulesSuite : IUiTestSuite
             session.StepFrame(12);
             session.CaptureWindow(MainWin, "03_target_selector_duty_rules.png");
 
-            // 若底部卡片超出首屏，滚动右窗格确认泰坦歼灭战规则也已渲染。
+            // 若底部卡片超出首屏，滚动右窗格确认泰坦歼灭战与恩欧歼殛战规则也已渲染。
             var mainWin = session.RequireWindow(MainWin);
             session.Input.MoveMouse(mainWin.Pos + new System.Numerics.Vector2(mainWin.Size.X * 0.6f, mainWin.Size.Y * 0.5f));
             session.StepFrame(2);
-            for (var i = 0; i < 6; i++)
+            for (var i = 0; i < 8; i++)
             {
                 session.Input.MouseWheel(-3f);
                 session.StepFrame(4);
             }
             session.Locate(MainWin, UiWidgetRole.Text, label: App.Loc("target_selector.duty_rules.titan_hard.name")).ExpectVisible();
-            for (var i = 0; i < 6; i++)
+            session.Locate(MainWin, UiWidgetRole.Text, label: App.Loc("target_selector.duty_rules.enuo_extreme.name")).ExpectVisible();
+            for (var i = 0; i < 8; i++)
             {
                 session.Input.MouseWheel(3f);
                 session.StepFrame(4);
@@ -499,6 +500,30 @@ internal sealed class MainWindowAndHostModulesSuite : IUiTestSuite
             bmrEnabledCheckbox.Click();
             Require(cr.BossModIntegrationEnabled == initialBmrEnabled, "BossModIntegrationEnabled did not flip back after second click");
 
+            var initialPresetPositional = cr.BossModPresetPositionalBridge;
+            var presetPositionalCheckbox = session.Locate(MainWin, UiWidgetRole.Checkbox, label: App.Loc("integrations.bmr_preset_positional"));
+            var presetPositionalTip = session.Locate(MainWin, UiWidgetRole.Text, label: App.Loc("integrations.bmr_preset_positional_ai_tip"));
+            if (initialPresetPositional)
+                presetPositionalTip.ExpectVisible();
+            else
+                presetPositionalTip.ExpectNotVisible();
+
+            presetPositionalCheckbox.Click();
+            Require(cr.BossModPresetPositionalBridge == !initialPresetPositional, "BossModPresetPositionalBridge did not flip after click");
+            session.StepFrame(4);
+            if (cr.BossModPresetPositionalBridge)
+                presetPositionalTip.ExpectVisible();
+            else
+                presetPositionalTip.ExpectNotVisible();
+
+            presetPositionalCheckbox.Click();
+            Require(cr.BossModPresetPositionalBridge == initialPresetPositional, "BossModPresetPositionalBridge did not flip back after second click");
+            session.StepFrame(4);
+            if (initialPresetPositional)
+                presetPositionalTip.ExpectVisible();
+            else
+                presetPositionalTip.ExpectNotVisible();
+
             session.Locate(MainWin, UiWidgetRole.SliderFloat, label: App.Loc("actions.bmr_raidwide_lead")).SetSlider("5.0");
             Require(cr.EffectiveBossModRaidwideLeadMs == 5_000L, $"Expected BmrRaidwideLeadMs=5000, got {cr.EffectiveBossModRaidwideLeadMs}");
             session.Locate(MainWin, UiWidgetRole.SliderFloat, label: App.Loc("actions.bmr_tankbuster_lead")).SetSlider("6.0");
@@ -560,11 +585,12 @@ internal sealed class MainWindowAndHostModulesSuite : IUiTestSuite
             // Tab 0：常规与效果
             session.Locate(MainWin, UiWidgetRole.Tab, idContains: "##interface-tabs-0").Click();
             session.StepFrame(16);
-            session.Locate(MainWin, UiWidgetRole.Combo, label: App.Loc("config.language_section")).ExpectVisible();
+            session.Locate(MainWin, UiWidgetRole.Combo, idContains: "##sr-cb-iface-language").ExpectVisible();
 
-            session.Locate(MainWin, UiWidgetRole.SliderInt, label: App.Loc("config.dock_icon_size")).SetSlider("64"); // 悬浮图标大小
+            session.Locate(MainWin, UiWidgetRole.SliderInt, idContains: "##sr-si-iface-dock-size").SetSlider("64"); // 悬浮图标大小
+            session.StepFrame(2);
             Require(session.Configuration.DockIconSize == 64, "Dock icon size did not change");
-            session.Locate(MainWin, UiWidgetRole.Button, label: App.Loc("config.dock_icon_reset")).Click(); // 重置大小
+            session.Locate(MainWin, UiWidgetRole.Button, idContains: "##sr-rst-iface-dock-size").Click(); // 重置大小
             Require(session.Configuration.DockIconSize == 48, "Dock icon size did not reset to 48");
 
             var cr = session.Configuration.CombatRoutine;
@@ -683,17 +709,42 @@ internal sealed class MainWindowAndHostModulesSuite : IUiTestSuite
             Require(session.Configuration.StatusCapsule?.X is null && session.Configuration.StatusCapsule?.Y is null,
                 "Reset capsule position should clear saved X/Y");
 
+            session.Locate(MainWin, UiWidgetRole.SliderFloat, idContains: "##interface-capsule-scale").SetSlider("120");
+            session.StepFrame(3);
+            Require(MathF.Abs((session.Configuration.StatusCapsule?.Scale ?? 0f) - 1.2f) < 0.02f,
+                $"StatusCapsule.Scale should be ~1.2, got {session.Configuration.StatusCapsule?.Scale}");
+
+            session.Locate(MainWin, UiWidgetRole.SliderFloat, idContains: "##interface-capsule-bg-alpha").SetSlider("40");
+            session.StepFrame(3);
+            Require(MathF.Abs((session.Configuration.StatusCapsule?.BackgroundAlpha ?? -1f) - 0.4f) < 0.02f,
+                $"StatusCapsule.BackgroundAlpha should be ~0.4, got {session.Configuration.StatusCapsule?.BackgroundAlpha}");
+
+            session.Locate(MainWin, UiWidgetRole.Button, idContains: "##interface-capsule-reset-style").Click();
+            session.StepFrame(3);
+            Require(MathF.Abs((session.Configuration.StatusCapsule?.Scale ?? 0f) - StatusCapsuleSettings.DefaultScale) < 0.01f
+                    && MathF.Abs((session.Configuration.StatusCapsule?.BackgroundAlpha ?? -1f) - StatusCapsuleSettings.DefaultBackgroundAlpha) < 0.01f,
+                "Reset capsule appearance should restore default Scale and BackgroundAlpha");
+
             var overlayDefaults = session.Configuration.OverlayStyle;
+            var activeUi = session.Rotations.Snapshot.CurrentRotation?.Ui;
             session.Locate(MainWin, UiWidgetRole.SliderFloat, label: App.Loc("combat.hub_icon_size")).SetSlider("52");
             Require(overlayDefaults.IconSize == 52f, $"Expected OverlayStyle.IconSize=52, got {overlayDefaults.IconSize}");
+            if (activeUi is not null)
+                Require(activeUi.OverlayLayout.IconSize == 52f, $"Expected active session IconSize=52, got {activeUi.OverlayLayout.IconSize}");
             var clickthroughCheckbox = session.Locate(MainWin, UiWidgetRole.Checkbox, label: App.Loc("combat.overlay_clickthrough"));
             var initialClickthrough = overlayDefaults.Clickthrough;
             clickthroughCheckbox.Click();
             Require(overlayDefaults.Clickthrough == !initialClickthrough, "OverlayStyle.Clickthrough did not flip");
-            session.Locate(MainWin, UiWidgetRole.Button, idContains: "##cfg-style-force-all").ExpectVisible();
+            if (activeUi is not null)
+                Require(activeUi.OverlayLayout.Clickthrough == !initialClickthrough, "Active session Clickthrough did not sync immediately");
+            session.Locate(MainWin, UiWidgetRole.Button, idContains: "##cfg-overlay-reset-pos").ExpectVisible();
+            session.Locate(MainWin, UiWidgetRole.Button, idContains: "##cfg-overlay-reset-pos").Click();
             session.Locate(MainWin, UiWidgetRole.Button, idContains: "##cfg-style-reset").Click();
             Require(overlayDefaults.IconSize == OverlayLayoutLimits.DefaultIconSize && !overlayDefaults.Clickthrough,
                 "OverlayStyle reset did not restore built-in defaults");
+            if (activeUi is not null)
+                Require(activeUi.OverlayLayout.IconSize == OverlayLayoutLimits.DefaultIconSize && !activeUi.OverlayLayout.Clickthrough,
+                    "OverlayStyle reset did not sync built-in defaults to active session");
 
             session.Input.MoveMouse(new System.Numerics.Vector2(1400f, 880f));
             session.StepFrame(12);
@@ -745,6 +796,11 @@ internal sealed class MainWindowAndHostModulesSuite : IUiTestSuite
             selfHeight.Click();
             selfHeight.ExpectChecked(false);
             Require(!SavedStyle().RangeRingAtPlayerHeight, "Drawing range rings at player height should persist false");
+            var hideRanged = PositionalField(UiWidgetRole.Checkbox, "range_ring_hide_ranged"); // 远程职业不显示范围圈
+            hideRanged.ExpectChecked(true);
+            hideRanged.Click();
+            hideRanged.ExpectChecked(false);
+            Require(!SavedStyle().HideRangeRingsForRanged, "Hiding range rings for ranged jobs should persist false");
             ScrollRightPaneDown(8);
             EditPen("player_point", s => s.PlayerPoint); // 玩家判定点
             PositionalField(UiWidgetRole.Checkbox, "player_point").Click();
@@ -755,8 +811,8 @@ internal sealed class MainWindowAndHostModulesSuite : IUiTestSuite
             autoColor.Click();
             autoColor.ExpectChecked(false);
             Require(SavedStyle() is { PlayerPoint.Enabled: true, PlayerPointCombatOnly: true,
-                    PlayerPointAutoColor: false, RangeRingAtPlayerHeight: false },
-                "Player marker, combat-only, auto-color and player-height settings should persist");
+                    PlayerPointAutoColor: false, RangeRingAtPlayerHeight: false, HideRangeRingsForRanged: false },
+                "Player marker, combat-only, auto-color, player-height and hide-ranged settings should persist");
             session.Input.MoveMouse(new System.Numerics.Vector2(1400f, 880f));
             session.StepFrame(8);
             session.CaptureWindow(MainWin, "06d_interface_positional_style.png");
@@ -773,7 +829,7 @@ internal sealed class MainWindowAndHostModulesSuite : IUiTestSuite
             Require(cr.ShowMeleePositionalIndicator && restored is
                 { Mode: MeleePositionalMode.Sector, SizeScale: 1f, AlignedOpacity: 0.24f, AdjustOpacity: 0.24f,
                     LineThickness: 2f, GibbonRangeExtraDistance: 2f, PlayerPointAutoColor: true,
-                    RangeRingAtPlayerHeight: true }
+                    RangeRingAtPlayerHeight: true, HideRangeRingsForRanged: true }
                 && !restored.PlayerPoint.Enabled && !restored.PlayerPointCombatOnly && !restored.HasRangeRing
                 && !restored.HasGibbonRange,
                 "Reset should restore default appearance and keep the indicator enabled");

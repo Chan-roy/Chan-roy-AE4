@@ -14,11 +14,9 @@ public sealed class HybridAvoidanceSolver
     private const float DefaultStopFlushMarginSec = 0.060f;
     private const float MinStopFlushMarginSec = 0.035f;
     private const float MaxStopFlushMarginSec = 0.100f;
-    private const float EffectiveLeyLinesRadiusYalms = 2.85f;
-    private const float LeyLinesRingRadiusYalms = 2.80f;
-    private const float LeyLinesStayToleranceYalms = 0.02f;
-    private const float LeyLinesCliffPenalty = 50.0f;
-    private const float LeyLinesEdgeSoftWeightScale = 0.15f;
+    private const float DefaultStationRadiusYalms = 2.85f;
+    private const float DefaultStationStayToleranceYalms = 0.02f;
+    private const float DefaultStationCliffPenalty = 50.0f;
     private const float SlidecastBudgetPenalty = 15.0f;
     private const float BeyondRatchetPenalty = 6.0f;
     private const float PreferStaySoftSlackBonusSec = 0.25f;
@@ -32,15 +30,52 @@ public sealed class HybridAvoidanceSolver
     private const int MaxAftermathCandidates = 24;
     private const int TopKLookaheadBudget = 20;
     private const int MaxBranchCandidates = 32;
-    private const int LeyLinesRingPointCount = 12;
     private const float EmergencyHysteresisMarginYalms = 1.25f;
     private const float EmergencyLargeJumpDistanceYalms = 6.0f;
     private const float EmergencyLargeJumpMarginYalms = 2.50f;
     private const float EmergencyMinCommitSec = 0.45f;
     private const float EmergencyHysteresisWindowSec = 1.25f;
-    private const float SafeTargetHysteresisBonusYalms = 0.35f;
+    private const float SafeTargetHysteresisBonusYalms = 0.90f;
     private const float SafeTargetHysteresisMatchRadiusYalms = 0.75f;
+    private const float SafeTargetHysteresisFadeRadiusYalms = 3.0f;
+    private const float SafeTargetHysteresisDirBonusYalms = 0.45f;
+    private const float SafeTargetHysteresisReversalPenaltyYalms = 0.95f;
     private const float SafeTargetHysteresisWindowSec = 1.5f;
+
+    private static float ComputeSafeTargetHysteresisBonus(
+        Vector2 candidate,
+        Vector2 selfPos,
+        Vector2 lastSafeTarget,
+        bool useSafeHysteresis)
+    {
+        if (!useSafeHysteresis)
+            return 0f;
+
+        var d = Vector2.Distance(candidate, lastSafeTarget);
+        float bonus;
+        if (d <= SafeTargetHysteresisMatchRadiusYalms)
+            bonus = SafeTargetHysteresisBonusYalms;
+        else if (d < SafeTargetHysteresisFadeRadiusYalms)
+            bonus = SafeTargetHysteresisBonusYalms * (1f - ((d - SafeTargetHysteresisMatchRadiusYalms) / (SafeTargetHysteresisFadeRadiusYalms - SafeTargetHysteresisMatchRadiusYalms)));
+        else
+            bonus = 0f;
+
+        var prevVec = lastSafeTarget - selfPos;
+        var candVec = candidate - selfPos;
+        var prevLenSq = prevVec.LengthSquared();
+        var candLenSq = candVec.LengthSquared();
+        if (prevLenSq > 0.25f && candLenSq > 0.25f)
+        {
+            var invNorm = 1f / MathF.Sqrt(prevLenSq * candLenSq);
+            var cos = Vector2.Dot(prevVec, candVec) * invNorm;
+            if (cos >= 0.35f)
+                bonus += SafeTargetHysteresisDirBonusYalms * cos;
+            else if (cos < -0.50f)
+                bonus -= SafeTargetHysteresisReversalPenaltyYalms;
+        }
+
+        return bonus;
+    }
 
     private bool _hasLastEmergencyTarget;
     private Vector2 _lastEmergencyTarget;
@@ -100,7 +135,7 @@ public sealed class HybridAvoidanceSolver
         public float MoveProb { get; init; }
         public float MoveDistanceP95Yalms { get; init; }
         public float MoveDemandCvarGcds { get; init; }
-        public float LeyLinesDwellProb { get; init; }
+        public float StationDwellProb { get; init; }
         public float ExpectedInstantDemandMeanGcds { get; init; }
     }
 
@@ -333,14 +368,14 @@ public sealed class HybridAvoidanceSolver
                     computeClock, startUs, branchRegions, activeBranchMask, resolvedBranchId, hasResolvedBranch,
                     effectiveGoalDeadlineSec, in latencyBudget);
 
-                var selfInLeyLines = player.HasActiveLeyLines
-                    && Vector2.Distance(player.Position, player.ActiveLeyLinesCenterXZ) <= EffectiveLeyLinesRadiusYalms + LeyLinesStayToleranceYalms;
+                var selfInStationAnchor = player.ValueZones.TryGetPrimarySelfAnchor(out var primaryAnchor)
+                    && primaryAnchor.Contains(player.Position, DefaultStationStayToleranceYalms);
                 EvaluateRelaxationTriggers(
-                    in res, in player, in goal, in hardConstraints, in combatValue, useLayeredObjective, nowSec, selfInLeyLines,
-                    out var abandonedHard, out var abandonedLeyLines, out var abandonedAttackRange,
+                    in res, in player, in goal, in hardConstraints, in combatValue, useLayeredObjective, nowSec, selfInStationAnchor,
+                    out var abandonedHard, out var abandonedStation, out var abandonedAttackRange,
                     out var abandonedCast, out var abandonedAnchor, out var tightDeadline);
                 var needsRelax = res.Tier == SolveTier.Unavoidable
-                    || abandonedHard || abandonedLeyLines || abandonedAttackRange || abandonedCast || abandonedAnchor || tightDeadline;
+                    || abandonedHard || abandonedStation || abandonedAttackRange || abandonedCast || abandonedAnchor || tightDeadline;
 
                 if (needsRelax)
                     SaveWorkspacePlanSnapshot(workspace);
@@ -360,11 +395,11 @@ public sealed class HybridAvoidanceSolver
                         computeClock, startUs, branchRegions, activeBranchMask, resolvedBranchId, hasResolvedBranch,
                         effectiveGoalDeadlineSec, in latencyBudget);
                     EvaluateRelaxationTriggers(
-                        in midRes, in player, in goal, in hardConstraints, in combatValue, useLayeredObjective, nowSec, selfInLeyLines,
-                        out var midAbandonedHard, out var midAbandonedLl, out var midAbandonedRange,
+                        in midRes, in player, in goal, in hardConstraints, in combatValue, useLayeredObjective, nowSec, selfInStationAnchor,
+                        out var midAbandonedHard, out var midAbandonedStation, out var midAbandonedRange,
                         out var midAbandonedCast, out var midAbandonedAnchor, out var midTight);
                     if (midRes.Tier != SolveTier.Unavoidable
-                        && !midAbandonedHard && !midAbandonedLl && !midAbandonedRange
+                        && !midAbandonedHard && !midAbandonedStation && !midAbandonedRange
                         && !midAbandonedCast && !midAbandonedAnchor && !midTight)
                     {
                         res = midRes;
@@ -385,14 +420,14 @@ public sealed class HybridAvoidanceSolver
                         computeClock, startUs, branchRegions, activeBranchMask, resolvedBranchId, hasResolvedBranch,
                         effectiveGoalDeadlineSec, in latencyBudget);
                     EvaluateRelaxationTriggers(
-                        in hardRes, in player, in goal, in hardConstraints, in combatValue, useLayeredObjective, nowSec, selfInLeyLines,
-                        out var hardAbandonedHard, out var hardAbandonedLl, out var hardAbandonedRange,
+                        in hardRes, in player, in goal, in hardConstraints, in combatValue, useLayeredObjective, nowSec, selfInStationAnchor,
+                        out var hardAbandonedHard, out var hardAbandonedStation, out var hardAbandonedRange,
                         out var hardAbandonedCast, out var hardAbandonedAnchor, out _);
                     var hardRescuesDeadline = tightDeadline && hardRes.Tier != SolveTier.Unavoidable && !hardRes.MustInterruptCast && hardRes.SlackToDeadlineSec >= 0f;
-                    var minLeyLinesRescueSlack = MathF.Min(0.25f, MathF.Max(0.15f, config.ArrivalDeadbandYalms * 0.75f));
-                    var hardRescuesLeyLinesSafely = abandonedLeyLines
-                        && !hardAbandonedLl
-                        && hardRes.TargetMinHazardSdf >= minLeyLinesRescueSlack;
+                    var minStationRescueSlack = MathF.Min(0.25f, MathF.Max(0.15f, config.ArrivalDeadbandYalms * 0.75f));
+                    var hardRescuesStationSafely = abandonedStation
+                        && !hardAbandonedStation
+                        && hardRes.TargetMinHazardSdf >= minStationRescueSlack;
                     var hardRescuesDps = (abandonedAttackRange && !hardAbandonedRange)
                         || (abandonedCast && !hardAbandonedCast)
                         || (abandonedAnchor && !hardAbandonedAnchor);
@@ -400,7 +435,7 @@ public sealed class HybridAvoidanceSolver
                     if (res.Tier == SolveTier.Unavoidable
                         || (hardRes.Tier != SolveTier.Unavoidable
                             && ((abandonedHard && !hardAbandonedHard)
-                                || hardRescuesLeyLinesSafely
+                                || hardRescuesStationSafely
                                 || hardRescuesDps
                                 || hardRescuesDeadline)))
                     {
@@ -442,7 +477,7 @@ public sealed class HybridAvoidanceSolver
                 in player,
                 in hardMobilityCfg,
                 nowSec,
-                anyInLeyLines: false,
+                anyInStationAnchor: false,
                 anyWithinSlidecast: false,
                 singleStepCap: 0f,
                 maxRatchetCap: float.PositiveInfinity,
@@ -477,26 +512,50 @@ public sealed class HybridAvoidanceSolver
                     var rescuedFromUnavoidable = finalResult.Tier == SolveTier.Unavoidable;
                     var distToLanding = Vector2.Distance(player.Position, plannedMob.LandingPosXZ);
                     var arrRel = MathF.Max(0.05f, distToLanding / MathF.Max(speed, 1f));
-                    workspace.SetSingleWaypoint(plannedMob.LandingPosXZ, arrRel, arrRel, TrajectoryMoveMode.Run);
-                    finalResult = finalResult with
+                    var walkLineClear = IsWalkLineClearForMobilityFallback(
+                        workspace,
+                        in domain,
+                        player.Position,
+                        plannedMob.LandingPosXZ,
+                        nowSec,
+                        nowSec + arrRel,
+                        in hardMobilityCfg);
+
+                    if (walkLineClear)
                     {
-                        Tier = rescuedFromUnavoidable ? SolveTier.L0Analytic : finalResult.Tier,
-                        UrgencyTier = rescuedFromUnavoidable ? GuideUrgencyTier.Critical : finalResult.UrgencyTier,
-                        PlanNeedsMove = true,
-                        NeedsMove = true,
-                        MovePermittedNow = true,
-                        WantSprint = false,
-                        TargetPoint = plannedMob.LandingPosXZ,
-                        NextWaypoint = plannedMob.LandingPosXZ,
-                        WaypointCount = 1,
-                        TargetMinHazardSdf = mobMinSdf,
-                        Stage1CostToGoYalms = mobCtg,
-                        CombatValueCost = combatValue.IsActive ? mobCvCost : finalResult.CombatValueCost,
-                        SatisfiedHardConstraintCount = useLayeredObjective
-                            ? hardConstraints.CountSatisfiedAt(plannedMob.LandingPosXZ, player.HasActiveLeyLines, nowSec)
-                            : finalResult.SatisfiedHardConstraintCount,
-                        PlannedMobility = plannedMob
-                    };
+                        workspace.SetSingleWaypoint(plannedMob.LandingPosXZ, arrRel, arrRel, TrajectoryMoveMode.Run);
+                        finalResult = finalResult with
+                        {
+                            Tier = rescuedFromUnavoidable ? SolveTier.L0Analytic : finalResult.Tier,
+                            UrgencyTier = rescuedFromUnavoidable ? GuideUrgencyTier.Critical : finalResult.UrgencyTier,
+                            PlanNeedsMove = true,
+                            NeedsMove = true,
+                            MovePermittedNow = true,
+                            WantSprint = false,
+                            TargetPoint = plannedMob.LandingPosXZ,
+                            NextWaypoint = plannedMob.LandingPosXZ,
+                            WaypointCount = 1,
+                            TargetMinHazardSdf = mobMinSdf,
+                            Stage1CostToGoYalms = mobCtg,
+                            CombatValueCost = combatValue.IsActive ? mobCvCost : finalResult.CombatValueCost,
+                            SatisfiedHardConstraintCount = useLayeredObjective
+                                ? hardConstraints.CountSatisfiedAt(plannedMob.LandingPosXZ, player.HasActiveStationAnchor, nowSec)
+                                : finalResult.SatisfiedHardConstraintCount,
+                            PlannedMobility = plannedMob
+                        };
+                    }
+                    else
+                    {
+                        // 瞬移（Blink）路径穿越当前或即将生效的致命危险时，保留原安全步行/站桩回退结果，
+                        // 绝不用对岸落点覆盖 NextWaypoint，避免去重/插技等待期间直线走进危险圈。
+                        finalResult = finalResult with
+                        {
+                            Tier = rescuedFromUnavoidable ? SolveTier.L0Analytic : finalResult.Tier,
+                            UrgencyTier = rescuedFromUnavoidable ? GuideUrgencyTier.Critical : finalResult.UrgencyTier,
+                            WantSprint = false,
+                            PlannedMobility = plannedMob
+                        };
+                    }
                 }
                 else
                 {
@@ -547,25 +606,22 @@ public sealed class HybridAvoidanceSolver
         in CombatValueField combatValue,
         bool useLayeredObjective,
         float nowSec,
-        bool selfInLeyLines,
+        bool selfInStationAnchor,
         out bool abandonedHard,
-        out bool abandonedLeyLines,
+        out bool abandonedStationAnchor,
         out bool abandonedAttackRange,
         out bool abandonedCast,
         out bool abandonedAnchor,
         out bool tightDeadline)
     {
         abandonedHard = useLayeredObjective
-            ? !hardConstraints.IsAllSatisfiedAt(res.TargetPoint, player.HasActiveLeyLines, nowSec)
-            : (legacyGoal.Kind == GoalKind.SoakDisk && !legacyGoal.IsSatisfiedAt(res.TargetPoint, player.HasActiveLeyLines));
-        abandonedLeyLines = selfInLeyLines && !res.StayedInLeyLines;
+            ? !hardConstraints.IsAllSatisfiedAt(res.TargetPoint, player.HasActiveStationAnchor, nowSec)
+            : (legacyGoal.Kind == GoalKind.SoakDisk && !legacyGoal.IsSatisfiedAt(res.TargetPoint, player.HasActiveStationAnchor));
+        abandonedStationAnchor = selfInStationAnchor && !res.StayedInStationAnchor;
         abandonedAttackRange = combatValue.IsActive
             && combatValue.HasCombatTarget
             && !combatValue.IsWithinAttackRange(res.TargetPoint);
-        abandonedAnchor = combatValue.IsActive
-            && combatValue.HasBeneficialAnchor
-            && combatValue.IsWithinBeneficialAnchor(player.Position)
-            && !combatValue.IsWithinBeneficialAnchor(res.TargetPoint);
+        abandonedAnchor = combatValue.DidLeavePrimarySelfAnchor(player.Position, res.TargetPoint, nowSec);
         abandonedCast = (player.IsCasting || (combatValue.IsActive && combatValue.IsCasting))
             && (res.MustInterruptCast
                 || (combatValue.IsActive && combatValue.IsCasting && combatValue.SlidecastReachYalms > 0.05f
@@ -581,7 +637,7 @@ public sealed class HybridAvoidanceSolver
             return false;
         if (combatValue.HasDirectionalParry && combatValue.IsInsideDirectionalParry(selfPos))
             return false;
-        if (combatValue.HasBeneficialAnchor && !combatValue.IsWithinBeneficialAnchor(selfPos))
+        if (combatValue.ValueZones.ComputeTotalLeavePenalty(selfPos, combatValue.TrueNorthAvailableWeight, 0f) > 0.01f)
             return false;
         if (combatValue.ComputeEffectivePositionalWeight() > 1.2f && !combatValue.IsWithinPositionalSector(selfPos))
             return false;
@@ -603,8 +659,8 @@ public sealed class HybridAvoidanceSolver
         if (!domain.Arena.IsUnbounded && !domain.Arena.ContainsPlayer(player.Position))
             return false;
         var hardOk = useLayeredObjective
-            ? hardConstraints.IsAllSatisfiedAt(player.Position, player.HasActiveLeyLines, nowSec)
-            : goal.IsSatisfiedAt(player.Position, player.HasActiveLeyLines);
+            ? hardConstraints.IsAllSatisfiedAt(player.Position, player.HasActiveStationAnchor, nowSec)
+            : goal.IsSatisfiedAt(player.Position, player.HasActiveStationAnchor);
         if (!hardOk || !IsCombatValueSatisfiedAtSelf(in combatValue, player.Position))
             return false;
 
@@ -680,8 +736,8 @@ public sealed class HybridAvoidanceSolver
 
         var evaluated = 0;
         var goalSatisfiedAtSelf = useLayeredObjective
-            ? hardConstraints.IsAllSatisfiedAt(player.Position, player.HasActiveLeyLines, nowSec)
-            : goal.IsSatisfiedAt(player.Position, player.HasActiveLeyLines);
+            ? hardConstraints.IsAllSatisfiedAt(player.Position, player.HasActiveStationAnchor, nowSec)
+            : goal.IsSatisfiedAt(player.Position, player.HasActiveStationAnchor);
         var combatValueSatisfiedAtSelf = IsCombatValueSatisfiedAtSelf(in combatValue, player.Position);
 
         // L0 Stay：原地通过 Horizon-Safe 闸门且同时满足所有硬约束与输出价值要求。
@@ -766,13 +822,19 @@ public sealed class HybridAvoidanceSolver
         Span<float> feasibleDists = stackalloc float[MaxL0Candidates];
         Span<float> feasibleBaseCosts = stackalloc float[MaxL0Candidates];
         var feasibleCount = 0;
-        var anyInLeyLines = false;
+        var hasPrimaryAnchor = player.ValueZones.TryGetPrimarySelfAnchor(out var primaryAnchor);
+        var anyInStationAnchor = false;
         var anyWithinSlidecast = false;
-        var llRadiusWithTol = EffectiveLeyLinesRadiusYalms + LeyLinesStayToleranceYalms;
         var slideWin = ResolveSlideWindow(in config);
         ComputeRatchetStepCaps(in player, in config, speed, slideWin, effectiveGcdSec, out var singleStepCap, out var subsequentStepCap);
         var maxRatchetSteps = Math.Max(1, (int)config.MaxRatchetSteps);
         var maxRatchetCap = singleStepCap + ((maxRatchetSteps - 1) * subsequentStepCap);
+
+        var hasUrgentUnsatisfiedHardGoal = !goalSatisfiedAtSelf
+            && (useLayeredObjective
+                ? float.IsFinite(hardConstraints.EarliestDeadlineSec) && hardConstraints.EarliestDeadlineSec < nowSec + config.L0HorizonSafeSec
+                : goal.Kind == GoalKind.SoakDisk && float.IsFinite(goalDeadlineSec) && goalDeadlineSec < nowSec + config.L0HorizonSafeSec);
+        var enforceStayHorizon = stayMinSdf >= 0f && !hasUrgentUnsatisfiedHardGoal;
 
         for (var i = 0; i < candCount; i++)
         {
@@ -780,10 +842,13 @@ public sealed class HybridAvoidanceSolver
             var c = domain.ClampWalkable(candidates[i], nowSec);
             var dist = Vector2.Distance(player.Position, c);
             var arriveSec = nowSec + (dist / speed);
-            // L0 候选至少须跨过迫使离场的 earliestThreatSec，避免 StartSec > L0MinDwellSec 时原地/魔纹中心点误判安全。
-            var evalHorizon = float.IsFinite(earliestThreatSec) && earliestThreatSec > arriveSec
-                ? MathF.Max(config.L0MinDwellSec, (earliestThreatSec - arriveSec) + 0.1f)
+            // L0 候选至少须跨过迫使离场的 earliestThreatSec，且原地已安全时（含旧 GoalSpec.MeleeTargetRing 反射路径）不得迁入 L0HorizonSafeSec 内会变危险的位置。
+            var staySafetyFloorSec = enforceStayHorizon
+                ? MathF.Max(config.L0MinDwellSec, (nowSec + config.L0HorizonSafeSec) - arriveSec)
                 : config.L0MinDwellSec;
+            var evalHorizon = float.IsFinite(earliestThreatSec) && earliestThreatSec > arriveSec
+                ? MathF.Max(staySafetyFloorSec, (earliestThreatSec - arriveSec) + 0.1f)
+                : staySafetyFloorSec;
             var minSdf = EvaluateHorizonMinSdf(workspace, c, arriveSec, evalHorizon, config, out _);
             if (float.IsNaN(minSdf) || minSdf < 0f) continue;
 
@@ -796,8 +861,8 @@ public sealed class HybridAvoidanceSolver
             feasibleDists[feasibleCount] = dist;
             feasibleCount++;
 
-            if (player.HasActiveLeyLines && Vector2.Distance(c, player.ActiveLeyLinesCenterXZ) <= llRadiusWithTol)
-                anyInLeyLines = true;
+            if (hasPrimaryAnchor && primaryAnchor.Contains(c, DefaultStationStayToleranceYalms))
+                anyInStationAnchor = true;
             if (dist <= singleStepCap)
                 anyWithinSlidecast = true;
         }
@@ -805,13 +870,11 @@ public sealed class HybridAvoidanceSolver
         // 第一轮：计算所有 L0 可行点的 Stage 0 基础代价。
         for (var i = 0; i < feasibleCount; i++)
         {
-            var hystBonus = useSafeHysteresis && Vector2.Distance(feasiblePts[i], _lastSafeTarget) <= SafeTargetHysteresisMatchRadiusYalms
-                ? SafeTargetHysteresisBonusYalms
-                : 0f;
+            var hystBonus = ComputeSafeTargetHysteresisBonus(feasiblePts[i], player.Position, _lastSafeTarget, useSafeHysteresis);
             feasibleBaseCosts[i] = MultiWaveLookahead.EvaluateUnifiedCost(
                 feasiblePts[i], player.Position, feasibleDists[i], waitDurationSec: 0f,
                 feasibleSdfs[i], stage1CostToGo: 0f, in goal, in hardConstraints, in combatValue, useLayeredObjective,
-                in domain, in player, in config, nowSec, anyInLeyLines, anyWithinSlidecast, singleStepCap, maxRatchetCap,
+                in domain, in player, in config, nowSec, anyInStationAnchor, anyWithinSlidecast, singleStepCap, maxRatchetCap,
                 hysteresisBonus: hystBonus, out _);
         }
 
@@ -839,13 +902,11 @@ public sealed class HybridAvoidanceSolver
                 var dist = feasibleDists[idx];
                 var arriveSec = nowSec + (dist / speed);
                 var ctg = MultiWaveLookahead.ComputeTwoStepCostToGo(workspace, in domain, c, arriveSec, stage0RefEndSec, in combatValue, in config);
-                var hystBonus = useSafeHysteresis && Vector2.Distance(c, _lastSafeTarget) <= SafeTargetHysteresisMatchRadiusYalms
-                    ? SafeTargetHysteresisBonusYalms
-                    : 0f;
+                var hystBonus = ComputeSafeTargetHysteresisBonus(c, player.Position, _lastSafeTarget, useSafeHysteresis);
                 var cost = MultiWaveLookahead.EvaluateUnifiedCost(
                     c, player.Position, dist, waitDurationSec: 0f, minSdf, ctg,
                     in goal, in hardConstraints, in combatValue, useLayeredObjective,
-                    in domain, in player, in config, nowSec, anyInLeyLines, anyWithinSlidecast, singleStepCap, maxRatchetCap,
+                    in domain, in player, in config, nowSec, anyInStationAnchor, anyWithinSlidecast, singleStepCap, maxRatchetCap,
                     hysteresisBonus: hystBonus, out var cvCost);
                 if (cost < bestCost)
                 {
@@ -863,13 +924,11 @@ public sealed class HybridAvoidanceSolver
         {
             for (var i = 0; i < feasibleCount; i++)
             {
-                var hystBonus = useSafeHysteresis && Vector2.Distance(feasiblePts[i], _lastSafeTarget) <= SafeTargetHysteresisMatchRadiusYalms
-                    ? SafeTargetHysteresisBonusYalms
-                    : 0f;
+                var hystBonus = ComputeSafeTargetHysteresisBonus(feasiblePts[i], player.Position, _lastSafeTarget, useSafeHysteresis);
                 var cost = MultiWaveLookahead.EvaluateUnifiedCost(
                     feasiblePts[i], player.Position, feasibleDists[i], waitDurationSec: 0f, feasibleSdfs[i], stage1CostToGo: 0f,
                     in goal, in hardConstraints, in combatValue, useLayeredObjective,
-                    in domain, in player, in config, nowSec, anyInLeyLines, anyWithinSlidecast, singleStepCap, maxRatchetCap,
+                    in domain, in player, in config, nowSec, anyInStationAnchor, anyWithinSlidecast, singleStepCap, maxRatchetCap,
                     hysteresisBonus: hystBonus, out var cvCost);
                 if (cost < bestCost)
                 {
@@ -891,7 +950,7 @@ public sealed class HybridAvoidanceSolver
             EvaluateAftermathCandidates(
                 workspace, in domain, in player, in goal, in hardConstraints, in combatValue, useLayeredObjective,
                 nowSec, speed, earliestThreatSec, stage0RefEndSec, in config,
-                anyInLeyLines, anyWithinSlidecast, singleStepCap, maxRatchetCap, useSafeHysteresis, _lastSafeTarget,
+                anyInStationAnchor, anyWithinSlidecast, singleStepCap, maxRatchetCap, useSafeHysteresis, _lastSafeTarget,
                 ref evaluated, ref bestValid, ref bestCost, ref bestPt, ref bestSdf, ref bestPathLen,
                 ref bestCtg, ref bestCombatCost, ref bestFromAftermath, ref bestWaitPt, ref bestWaitDur);
         }
@@ -899,12 +958,12 @@ public sealed class HybridAvoidanceSolver
         // 取消 L0 找到任意解即盲目短路：存在多波/错峰威胁、硬约束未满或战斗输出价值明显受损时，放行 L1 SIPP 与 L0/Aftermath 同口径竞价。
         var bestViolatesHard = bestValid
             && (useLayeredObjective
-                ? !hardConstraints.IsAllSatisfiedAt(bestPt, player.HasActiveLeyLines, nowSec)
-                : (goal.Kind != GoalKind.None && !goal.IsSatisfiedAt(bestPt, player.HasActiveLeyLines)));
+                ? !hardConstraints.IsAllSatisfiedAt(bestPt, player.HasActiveStationAnchor, nowSec)
+                : (goal.Kind != GoalKind.None && !goal.IsSatisfiedAt(bestPt, player.HasActiveStationAnchor)));
         var bestDamagesCombatValue = bestValid && combatValue.IsActive
             && (!combatValue.IsWithinAttackRange(bestPt)
                 || combatValue.IsInsideDirectionalParry(bestPt)
-                || (combatValue.HasBeneficialAnchor && combatValue.IsWithinBeneficialAnchor(player.Position) && !combatValue.IsWithinBeneficialAnchor(bestPt))
+                || combatValue.DidLeavePrimarySelfAnchor(player.Position, bestPt, nowSec)
                 || (combatValue.IsCasting && combatValue.SlidecastReachYalms > 0.05f && bestPathLen > combatValue.SlidecastReachYalms + 0.05f)
                 || (combatValue.ComputeEffectivePositionalWeight() > 1.2f && !combatValue.IsWithinPositionalSector(bestPt))
                 || bestPathLen > 4.5f);
@@ -928,7 +987,7 @@ public sealed class HybridAvoidanceSolver
             {
                 if (!CoarseSippPlanner.Search(
                     workspace, in domain, player.Position, in goal, in hardConstraints, in combatValue,
-                    useLayeredObjective, player.HasActiveLeyLines, speed, nowSec, config,
+                    useLayeredObjective, player.HasActiveStationAnchor, speed, nowSec, config,
                     out var goalNode, out var expanded, earliestThreatSec,
                     hasPrevTarget: useSafeHysteresis, prevTarget: _lastSafeTarget))
                 {
@@ -940,7 +999,7 @@ public sealed class HybridAvoidanceSolver
 
                 var wpCount = AnalyticRefiner.RefineCorridor(
                     workspace, in domain, player.Position, in goal, in hardConstraints, in combatValue,
-                    useLayeredObjective, player.HasActiveLeyLines, speed, nowSec, config,
+                    useLayeredObjective, player.HasActiveStationAnchor, speed, nowSec, config,
                     out var failedNarrow, out var failFrom, out var failTo, earliestThreatSec);
 
                 if (!failedNarrow && wpCount > 0)
@@ -955,9 +1014,12 @@ public sealed class HybridAvoidanceSolver
                         prevWp = workspace.Waypoints[wi];
                     }
                     var arriveSec = nowSec + MathF.Max(workspace.CorridorArrivalTimes[workspace.CorridorLength - 1], pathLen / speed);
-                    var evalHorizon = float.IsFinite(earliestThreatSec) && earliestThreatSec > arriveSec
-                        ? MathF.Max(config.TerminalDwellSec, (earliestThreatSec - arriveSec) + 0.1f)
+                    var l2FloorSec = enforceStayHorizon
+                        ? MathF.Max(MathF.Max(0.1f, config.TerminalDwellSec), (nowSec + config.L0HorizonSafeSec) - arriveSec)
                         : MathF.Max(0.1f, config.TerminalDwellSec);
+                    var evalHorizon = float.IsFinite(earliestThreatSec) && earliestThreatSec > arriveSec
+                        ? MathF.Max(l2FloorSec, (earliestThreatSec - arriveSec) + 0.1f)
+                        : l2FloorSec;
                     var finalSdf = EvaluateHorizonMinSdf(workspace, finalPt, arriveSec, evalHorizon, config, out _);
                     if (finalSdf >= 0f)
                     {
@@ -979,9 +1041,7 @@ public sealed class HybridAvoidanceSolver
                         var l2Ctg = workspace.ActiveFutureHazardCount > 0
                             ? MultiWaveLookahead.ComputeTwoStepCostToGo(workspace, in domain, finalPt, arriveSec, stage0RefEndSec, in combatValue, in config)
                             : 0f;
-                        var l2HystBonus = useSafeHysteresis && Vector2.Distance(finalPt, _lastSafeTarget) <= SafeTargetHysteresisMatchRadiusYalms
-                            ? SafeTargetHysteresisBonusYalms
-                            : 0f;
+                        var l2HystBonus = ComputeSafeTargetHysteresisBonus(finalPt, player.Position, _lastSafeTarget, useSafeHysteresis);
                         var l2LatePenalty = float.IsFinite(earliestThreatSec)
                             && earliestThreatSec > nowSec + 0.05f
                             && arriveSec > earliestThreatSec + 0.05f
@@ -990,7 +1050,7 @@ public sealed class HybridAvoidanceSolver
                         var l2Cost = MultiWaveLookahead.EvaluateUnifiedCost(
                             finalPt, player.Position, pathLen, waitDur, finalSdf, l2Ctg,
                             in goal, in hardConstraints, in combatValue, useLayeredObjective,
-                            in domain, in player, in config, nowSec, anyInLeyLines, anyWithinSlidecast, singleStepCap, maxRatchetCap,
+                            in domain, in player, in config, nowSec, anyInStationAnchor, anyWithinSlidecast, singleStepCap, maxRatchetCap,
                             hysteresisBonus: l2HystBonus, out var l2CombatCost) + l2LatePenalty;
 
                         if (!bestValid || l2Cost < bestCost - 0.05f)
@@ -1067,7 +1127,9 @@ public sealed class HybridAvoidanceSolver
             {
                 workspace.WaypointCount = 0;
             }
-            var l0Tier = alreadyMissedSnapshot && planNeedsMove ? SolveTier.Unavoidable : SolveTier.L0Analytic;
+            var l0Tier = alreadyMissedSnapshot && planNeedsMove
+                ? SolveTier.Unavoidable
+                : (!planNeedsMove && stayMinSdf >= 0f && stayWithinArena && goalSatisfiedAtSelf ? SolveTier.L0Stay : SolveTier.L0Analytic);
             return BuildResult(
                 workspace, in domain, in player, in config, in latencyBudget, nowSec, speed,
                 planNeedsMove: planNeedsMove, target: bestPt, nextWp: planNeedsMove ? bestPt : player.Position, wpCount: planNeedsMove ? 1 : 0,
@@ -1341,7 +1403,7 @@ public sealed class HybridAvoidanceSolver
         float earliestThreatSec,
         float stage0RefEndSec,
         in SolverConfig cfg,
-        bool anyInLeyLines,
+        bool anyInStationAnchor,
         bool anyWithinSlidecast,
         float singleStepCap,
         float maxRatchetCap,
@@ -1403,7 +1465,7 @@ public sealed class HybridAvoidanceSolver
             if (candCount < afterCands.Length)
                 afterCands[candCount++] = expHz.AtTime(expHz.EndSec).Origin;
             if (useLayeredObjective && candCount < afterCands.Length)
-                candCount += hardConstraints.EmitIntersectionCandidates(waitPt, player.HasActiveLeyLines, departSec, afterCands[candCount..]);
+                candCount += hardConstraints.EmitIntersectionCandidates(waitPt, player.HasActiveStationAnchor, departSec, afterCands[candCount..]);
             if (combatValue.IsActive && candCount < afterCands.Length)
                 candCount += combatValue.EmitValueCandidates(waitPt, afterCands[candCount..]);
 
@@ -1441,13 +1503,11 @@ public sealed class HybridAvoidanceSolver
                 var ctg = ws.ActiveFutureHazardCount > 0
                     ? MultiWaveLookahead.ComputeTwoStepCostToGo(ws, in domain, c, arriveSec, stage0RefEndSec, in combatValue, in cfg)
                     : 0f;
-                var hystBonus = useSafeHysteresis && Vector2.Distance(c, lastSafeTarget) <= SafeTargetHysteresisMatchRadiusYalms
-                    ? SafeTargetHysteresisBonusYalms
-                    : 0f;
+                var hystBonus = ComputeSafeTargetHysteresisBonus(c, waitPt, lastSafeTarget, useSafeHysteresis);
                 var cost = MultiWaveLookahead.EvaluateUnifiedCost(
                     c, waitPt, moveDist, waitDur, minSdf, ctg,
                     in legacyGoal, in hardConstraints, in combatValue, useLayeredObjective,
-                    in domain, in player, in cfg, departSec, anyInLeyLines, anyWithinSlidecast, singleStepCap, maxRatchetCap,
+                    in domain, in player, in cfg, departSec, anyInStationAnchor, anyWithinSlidecast, singleStepCap, maxRatchetCap,
                     hysteresisBonus: hystBonus, out var cvCost);
 
                 if (cost < bestCost)
@@ -1489,11 +1549,11 @@ public sealed class HybridAvoidanceSolver
             dest[count++] = selfPos;
 
         if (useLayeredObjective)
-            count += hardConstraints.EmitIntersectionCandidates(selfPos, player.HasActiveLeyLines, nowSec, dest[count..]);
+            count += hardConstraints.EmitIntersectionCandidates(selfPos, player.HasActiveStationAnchor, nowSec, dest[count..]);
         else
             count += goal.EmitGoalCandidates(selfPos, dest[count..]);
 
-        var leyLinesSafeMargin = cfg.SafetyMarginYalms + MathF.Max(0.15f, cfg.ArrivalDeadbandYalms * 0.75f);
+        var stationSafeMargin = cfg.SafetyMarginYalms + MathF.Max(0.15f, cfg.ArrivalDeadbandYalms * 0.75f);
         var escapeMargin = ComputeEscapeMargin(in cfg);
         var tightCombatMargin = cfg.SafetyMarginYalms + 0.08f;
 
@@ -1511,36 +1571,52 @@ public sealed class HybridAvoidanceSolver
                 for (var i = 0; i < ws.ActiveHazardCount && count < dest.Length; i++)
                 {
                     var hz = ws.Hazards[i].AtTime(nowSec);
-                    count += EmitHazardLeyLinesIntersections(in hz, combatValue.TargetPositionXZ, meleeRingR, tightCombatMargin, dest[count..]);
+                    count += EmitHazardCircleIntersections(in hz, combatValue.TargetPositionXZ, meleeRingR, tightCombatMargin, dest[count..]);
                 }
             }
         }
 
-        if (player.HasActiveLeyLines)
+        // 通用数据驱动空间价值区边界采样（零职业特化：按 ZoneFlags 驱动圆环与危险交点采样）。
+        for (var zi = 0; zi < player.ValueZones.Count && count < dest.Length; zi++)
         {
-            var llCenter = player.ActiveLeyLinesCenterXZ;
-            var toSelf = selfPos - llCenter;
+            var zone = player.ValueZones[zi];
+            if (!zone.IsActiveAt(nowSec) || zone.Shape != ZoneShapeKind.Circle)
+                continue;
+            var wantRing = (zone.Flags & ZoneFlags.SampleBoundaryRing) != 0 && zone.BoundarySampleCount > 0;
+            var wantIntersect = (zone.Flags & ZoneFlags.IntersectActiveHazards) != 0;
+            if (!wantRing && !wantIntersect)
+                continue;
+
+            var zCenter = zone.CenterXZ;
+            var zRadius = zone.Param1;
+            var toSelf = selfPos - zCenter;
             var toSelfLen = toSelf.Length();
             if (count < dest.Length)
-                dest[count++] = toSelfLen > EffectiveLeyLinesRadiusYalms
-                    ? llCenter + (toSelf * (EffectiveLeyLinesRadiusYalms / toSelfLen))
+                dest[count++] = toSelfLen > zRadius
+                    ? zCenter + (toSelf * (zRadius / toSelfLen))
                     : selfPos;
             if (count < dest.Length)
-                dest[count++] = llCenter;
+                dest[count++] = zCenter;
 
-            // 主动危险边界与魔纹圆边界 ||p - c_LL|| = 2.85y 的解析交点。
-            for (var i = 0; i < ws.ActiveHazardCount && count < dest.Length; i++)
+            if (wantIntersect)
             {
-                var hz = ws.Hazards[i].AtTime(nowSec);
-                count += EmitHazardLeyLinesIntersections(in hz, llCenter, EffectiveLeyLinesRadiusYalms, leyLinesSafeMargin, dest[count..]);
+                for (var i = 0; i < ws.ActiveHazardCount && count < dest.Length; i++)
+                {
+                    var hz = ws.Hazards[i].AtTime(nowSec);
+                    count += EmitHazardCircleIntersections(in hz, zCenter, zRadius, stationSafeMargin, dest[count..]);
+                }
             }
 
-            // 2.80y 均匀 12 点圆周环，捕捉纹内窄安全月牙。
-            for (var k = 0; k < LeyLinesRingPointCount && count < dest.Length; k++)
+            if (wantRing)
             {
-                var angle = k * (2f * MathF.PI / LeyLinesRingPointCount);
-                var (s, c) = MathF.SinCos(angle);
-                dest[count++] = llCenter + new Vector2(s * LeyLinesRingRadiusYalms, c * LeyLinesRingRadiusYalms);
+                var ringSamples = zone.BoundarySampleCount;
+                var ringR = MathF.Max(0.1f, zRadius - 0.05f);
+                for (var k = 0; k < ringSamples && count < dest.Length; k++)
+                {
+                    var angle = k * (2f * MathF.PI / ringSamples);
+                    var (s, c) = MathF.SinCos(angle);
+                    dest[count++] = zCenter + new Vector2(s * ringR, c * ringR);
+                }
             }
         }
 
@@ -1568,7 +1644,7 @@ public sealed class HybridAvoidanceSolver
             var limit = Math.Min(count, preHazardCount + 10);
             for (var i = preHazardCount; i < limit && count < dest.Length; i++)
             {
-                var proj = hardConstraints.ProjectOntoAll(dest[i], player.HasActiveLeyLines, nowSec);
+                var proj = hardConstraints.ProjectOntoAll(dest[i], player.HasActiveStationAnchor, nowSec);
                 if (Vector2.DistanceSquared(proj, dest[i]) > 0.04f)
                     dest[count++] = proj;
             }
@@ -1682,7 +1758,7 @@ public sealed class HybridAvoidanceSolver
         return count;
     }
 
-    private static int EmitHazardLeyLinesIntersections(
+    private static int EmitHazardCircleIntersections(
         in HazardPrimitive hz,
         Vector2 llCenter,
         float llRadius,
@@ -1919,12 +1995,12 @@ public sealed class HybridAvoidanceSolver
         if (candCount < candidates.Length)
             candidates[candCount++] = centroid;
 
-        if (player.HasActiveLeyLines && candCount < candidates.Length)
+        if (player.ValueZones.TryGetPrimarySelfAnchor(out var primaryAnchorMm) && candCount < candidates.Length)
         {
-            var delta = centroid - player.ActiveLeyLinesCenterXZ;
+            var delta = centroid - primaryAnchorMm.CenterXZ;
             var dLen = delta.Length();
-            candidates[candCount++] = dLen > EffectiveLeyLinesRadiusYalms
-                ? player.ActiveLeyLinesCenterXZ + (delta * (EffectiveLeyLinesRadiusYalms / dLen))
+            candidates[candCount++] = dLen > primaryAnchorMm.Param1
+                ? primaryAnchorMm.CenterXZ + (delta * (primaryAnchorMm.Param1 / dLen))
                 : centroid;
         }
 
@@ -1944,8 +2020,8 @@ public sealed class HybridAvoidanceSolver
         var speed = player.MoveSpeedYalmsPerSec > 0.1f ? player.MoveSpeedYalmsPerSec : cfg.DefaultPlayerSpeedYalmsPerSec;
         var slideWin = ResolveSlideWindow(in cfg);
         var singleSlideAllowance = speed * slideWin;
-        var selfInLl = player.HasActiveLeyLines
-            && Vector2.Distance(player.Position, player.ActiveLeyLinesCenterXZ) <= EffectiveLeyLinesRadiusYalms + LeyLinesStayToleranceYalms;
+        var hasMmAnchor = player.ValueZones.TryGetPrimarySelfAnchor(out var mmAnchor);
+        var selfInStation = hasMmAnchor && mmAnchor.Contains(player.Position, DefaultStationStayToleranceYalms);
         var bestScore = float.PositiveInfinity;
         var found = false;
 
@@ -1953,7 +2029,7 @@ public sealed class HybridAvoidanceSolver
         {
             evaluatedCount++;
             var c = domain.ClampWalkable(candidates[ci], nowSec);
-            if (!domain.ContainsWalkable(c, nowSec) || !goal.IsSatisfiedAt(c, player.HasActiveLeyLines))
+            if (!domain.ContainsWalkable(c, nowSec) || !goal.IsSatisfiedAt(c, player.HasActiveStationAnchor))
                 continue;
 
             var sdf = EvaluateHorizonMinSdf(ws, c, nowSec, cfg.L0HorizonSafeSec, cfg, out _);
@@ -1997,10 +2073,9 @@ public sealed class HybridAvoidanceSolver
                 + (MinimaxMovePenaltyWeight * Vector2.Distance(c, player.Position))
                 + (MinimaxTieBreakRawDistWeight * ((MinimaxWorstCaseAlpha * maxRawDist) + ((1f - MinimaxWorstCaseAlpha) * weightedRawDist)));
 
-            if (cfg.TurretModeEnabled && selfInLl
-                && Vector2.Distance(c, player.ActiveLeyLinesCenterXZ) > EffectiveLeyLinesRadiusYalms + LeyLinesStayToleranceYalms)
+            if (cfg.TurretModeEnabled && selfInStation && !mmAnchor.Contains(c, DefaultStationStayToleranceYalms))
             {
-                score += LeyLinesCliffPenalty;
+                score += mmAnchor.LeaveCliffPenalty > 0f ? mmAnchor.LeaveCliffPenalty : DefaultStationCliffPenalty;
             }
 
             if (score < bestScore)
@@ -2067,13 +2142,13 @@ public sealed class HybridAvoidanceSolver
             if (d > cfg.ArrivalDeadbandYalms)
                 moveProbMass += p;
 
-            if (player.HasActiveLeyLines)
+            if (player.ValueZones.TryGetPrimarySelfAnchor(out var stochAnchor))
             {
-                var proj = r.ProjectToSafeRegion(player.ActiveLeyLinesCenterXZ);
-                if (Vector2.Distance(proj, player.ActiveLeyLinesCenterXZ) <= EffectiveLeyLinesRadiusYalms + LeyLinesStayToleranceYalms)
+                var proj = r.ProjectToSafeRegion(stochAnchor.CenterXZ);
+                if (stochAnchor.Contains(proj, DefaultStationStayToleranceYalms))
                     dwellProbMass += p;
             }
-            else if (d <= EffectiveLeyLinesRadiusYalms)
+            else if (d <= DefaultStationRadiusYalms)
             {
                 dwellProbMass += p;
             }
@@ -2153,7 +2228,7 @@ public sealed class HybridAvoidanceSolver
             MoveProb = Math.Clamp(moveProbMass / probSum, 0f, 1f),
             MoveDistanceP95Yalms = p95Dist,
             MoveDemandCvarGcds = cvarGcds,
-            LeyLinesDwellProb = Math.Clamp(dwellProbMass / probSum, 0f, 1f),
+            StationDwellProb = Math.Clamp(dwellProbMass / probSum, 0f, 1f),
             ExpectedInstantDemandMeanGcds = meanGcdSum / probSum
         };
     }
@@ -2224,6 +2299,11 @@ public sealed class HybridAvoidanceSolver
             for (var k = 0; k < count; k++)
             {
                 var c = domain.ClampWalkable(proj[k], evalSec);
+                if (!domain.ContainsWalkable(c, evalSec))
+                {
+                    if (!TryFindNearbyWalkable(in domain, c, evalSec, out c))
+                        continue;
+                }
                 var sdf = AnalyticRefiner.EvaluateMinSdf(ws, c, evalSec, cfg);
                 if (float.IsNaN(sdf))
                     continue;
@@ -2255,7 +2335,30 @@ public sealed class HybridAvoidanceSolver
             }
         }
         _ = minMoveDist;
+        if (!domain.ContainsWalkable(best, evalSec) && TryFindNearbyWalkable(in domain, best, evalSec, out var safeBest))
+            best = safeBest;
         return best;
+    }
+
+    private static bool TryFindNearbyWalkable(in WalkableDomain domain, Vector2 origin, float nowSec, out Vector2 walkable)
+    {
+        Span<float> radii = [0.75f, 1.5f, 3.0f, 5.0f, 7.5f];
+        for (var rIdx = 0; rIdx < radii.Length; rIdx++)
+        {
+            var r = radii[rIdx];
+            for (var d = 0; d < 8; d++)
+            {
+                var angle = d * (MathF.PI * 0.25f);
+                var cand = origin + new Vector2(MathF.Cos(angle) * r, MathF.Sin(angle) * r);
+                if (domain.ContainsWalkable(cand, nowSec))
+                {
+                    walkable = cand;
+                    return true;
+                }
+            }
+        }
+        walkable = origin;
+        return false;
     }
 
     private static SolverResult BuildResult(
@@ -2340,8 +2443,8 @@ public sealed class HybridAvoidanceSolver
         var slideWin = ResolveSlideWindow(in config);
         var castWaitSec = player.IsCasting ? MathF.Max(0f, player.RemainingCastSec - slideWin) : 0f;
         var sCur = slackSec - castWaitSec;
-        var stayedInLeyLines = player.HasActiveLeyLines
-            && Vector2.Distance(target, player.ActiveLeyLinesCenterXZ) <= EffectiveLeyLinesRadiusYalms + LeyLinesStayToleranceYalms;
+        var stayedInStationAnchor = player.ValueZones.TryGetPrimarySelfAnchor(out var finalAnchor)
+            && finalAnchor.Contains(target, DefaultStationStayToleranceYalms);
 
         bool needsMove;
         bool movePermittedNow;
@@ -2352,19 +2455,29 @@ public sealed class HybridAvoidanceSolver
 
         if (!config.TurretModeEnabled)
         {
-            needsMove = planNeedsMove;
-            movePermittedNow = planNeedsMove;
-            timeUntilMove = !planNeedsMove || !float.IsFinite(effectiveDeadlineSec)
-                ? float.PositiveInfinity
-                : (tier == SolveTier.Unavoidable ? 0f : MathF.Max(0f, effectiveDeadlineSec - nowSec - budgetSec));
-            // 仅当剩余读条超出宽裕时间时打断（修复 L2 无条件断条 RC-1）。
+            // 仅当剩余读条超出宽裕时间时打断（修复 L2 无条件断条 RC-1），且在宽裕时间充足的非应急场景下暂缓近战/坦克/远敏读条移动。
             mustInterrupt = tier != SolveTier.Unavoidable
                 && player.IsCasting
                 && !player.SlidecastWindowActive
                 && planNeedsMove
                 && float.IsFinite(slackSec)
                 && castWaitSec > slackSec;
-            regime = !planNeedsMove
+            var holdingNonEmergencyCast = combatValue.IsActive
+                && combatValue.IsCasting
+                && player.IsCasting
+                && !player.SlidecastWindowActive
+                && planNeedsMove
+                && tier != SolveTier.Unavoidable
+                && !mustInterrupt
+                && slackSec >= castWaitSec;
+            needsMove = planNeedsMove && !holdingNonEmergencyCast;
+            movePermittedNow = needsMove;
+            timeUntilMove = holdingNonEmergencyCast
+                ? (float.IsFinite(slackSec) ? MathF.Max(0f, slackSec + slideWin) : float.PositiveInfinity)
+                : (!planNeedsMove || !float.IsFinite(effectiveDeadlineSec)
+                    ? float.PositiveInfinity
+                    : (tier == SolveTier.Unavoidable ? 0f : MathF.Max(0f, effectiveDeadlineSec - nowSec - budgetSec)));
+            regime = holdingNonEmergencyCast || !planNeedsMove
                 ? CasterMovementRegime.TurretHold
                 : (tier == SolveTier.Unavoidable || mustInterrupt)
                     ? CasterMovementRegime.EmergencyBreak
@@ -2493,12 +2606,12 @@ public sealed class HybridAvoidanceSolver
             UrgencyTier = urgencyTier,
             Urgency01 = urgency01,
             RequiredMoveDistanceYalms = planNeedsMove ? pathLen : chordDist,
-            StayedInLeyLines = stayedInLeyLines,
+            StayedInStationAnchor = stayedInStationAnchor,
             HasStochasticPrior = stochastic.HasPrior,
             StochasticMoveProb = stochastic.MoveProb,
             StochasticMoveDistanceP95Yalms = stochastic.MoveDistanceP95Yalms,
             StochasticMoveDemandCvarGcds = stochastic.MoveDemandCvarGcds,
-            StochasticLeyLinesDwellProb = stochastic.LeyLinesDwellProb,
+            StochasticStationDwellProb = stochastic.StationDwellProb,
             ExpectedInstantDemandMeanGcds = stochastic.ExpectedInstantDemandMeanGcds,
             TargetPoint = target,
             NextWaypoint = needsMove ? nextWp : player.Position,
@@ -2519,8 +2632,8 @@ public sealed class HybridAvoidanceSolver
             UsedAftermathCandidate = usedAftermath,
             Stage1CostToGoYalms = stage1CostToGo,
             SatisfiedHardConstraintCount = useLayeredObjective
-                ? hardConstraints.CountSatisfiedAt(target, player.HasActiveLeyLines, nowSec)
-                : (hardConstraints.IsEmpty ? 0 : (hardConstraints.IsAllSatisfiedAt(target, player.HasActiveLeyLines, nowSec) ? 1 : 0)),
+                ? hardConstraints.CountSatisfiedAt(target, player.HasActiveStationAnchor, nowSec)
+                : (hardConstraints.IsEmpty ? 0 : (hardConstraints.IsAllSatisfiedAt(target, player.HasActiveStationAnchor, nowSec) ? 1 : 0)),
             TotalHardConstraintCount = hardConstraints.Count,
             CombatValueCost = combatValue.IsActive ? combatValueCost : 0f
         };
@@ -2707,5 +2820,52 @@ public sealed class HybridAvoidanceSolver
 
         steps = 0;
         return false;
+    }
+
+    private static bool IsWalkLineClearForMobilityFallback(
+        SolverWorkspace ws,
+        in WalkableDomain domain,
+        Vector2 startPos,
+        Vector2 landingPos,
+        float startTimeSec,
+        float endTimeSec,
+        in SolverConfig cfg)
+    {
+        if (!AnalyticRefiner.IsSegmentClear(ws, in domain, startPos, landingPos, startTimeSec, endTimeSec, in cfg))
+            return false;
+
+        var dist = Vector2.Distance(startPos, landingPos);
+        if (!float.IsFinite(dist))
+            return false;
+
+        const float ClearThreshold = -0.01f;
+        var steps = Math.Clamp((int)MathF.Ceiling(dist / 0.35f), 2, 128);
+        var hazardCount = ws.ActiveHazardCount;
+        for (var i = 0; i < hazardCount; i++)
+        {
+            ref readonly var h = ref ws.Hazards[i];
+            if (h.EndSec <= startTimeSec
+                || h.StartSec > endTimeSec + 1.5f
+                || h.StartSec - cfg.SnapshotCushionSec <= startTimeSec)
+            {
+                continue;
+            }
+
+            // 若玩家起点本身已在即将生效的危险内，不阻止其向安全落点撤离。
+            if (h.SignedDistanceAt(startPos, h.StartSec) - cfg.SafetyMarginYalms < ClearThreshold)
+                continue;
+
+            for (var s = 0; s <= steps; s++)
+            {
+                var t = s / (float)steps;
+                var p = Vector2.Lerp(startPos, landingPos, t);
+                var evalSec = startTimeSec + ((endTimeSec - startTimeSec) * t);
+                var checkSec = MathF.Max(evalSec, h.StartSec);
+                if (h.SignedDistanceAt(p, checkSec) - cfg.SafetyMarginYalms < ClearThreshold)
+                    return false;
+            }
+        }
+
+        return true;
     }
 }
