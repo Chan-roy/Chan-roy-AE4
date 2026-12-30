@@ -79,12 +79,13 @@ internal static class WarriorOgcdRules
             ? enmity
             : ResolverResult.NoDecision;
 
+    // 原初怒号为自身 5 米圆形范围技，必须按真实圆形命中范围判定，避免开启长臂猿后在 5 米外空放。
     private static ResolverResult OgcdPrimalWrath(in WarriorOgcdContext ctx)
     {
         if ((GetEffectiveSuppressedOgcdMask(in ctx) & (1UL << 0)) != 0)
             return ResolverResult.NoDecision;
 
-        if (ctx.HasSplashTarget && HasStatus(ctx.Frame, WrathReadyStatus) && Ready(ctx.Frame, Wrath)
+        if (ctx.HasCircleTarget && HasStatus(ctx.Frame, WrathReadyStatus) && Ready(ctx.Frame, Wrath)
             && (!ctx.ExpectedSoon || Remaining(ctx.Frame, WrathReadyStatus) <= ctx.GcdMs || Ready(ctx.Frame, Burst)
                 || ctx.DowntimeSoon && Remaining(ctx.Frame, WrathReadyStatus) <= 18_000))
         {
@@ -234,7 +235,7 @@ internal static class WarriorOgcdRules
         if (ReadyOnTarget(ctx.Frame, Upheaval, ctx.Target, ctx.WithinMeleeRange))
             return IntentBuild.Ogcd(Upheaval.Key, target: ctx.Hostile);
 
-        if (!ctx.Melee && ctx.Hits > 0 && Ready(ctx.Frame, Orogeny))
+        if (!ctx.Melee && ctx.Hits >= 2 && Ready(ctx.Frame, Orogeny))
             return SelfOgcd(Orogeny);
 
         return ResolverResult.NoDecision;

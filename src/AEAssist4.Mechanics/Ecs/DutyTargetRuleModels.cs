@@ -60,6 +60,8 @@ public sealed class DataIdTargetRule
     public bool IsMechanicTarget { get; init; }
     /// <summary>若目标持有该状态 ID 则排除（0 表示不检查）。</summary>
     public uint ExcludeIfTargetHasStatusId { get; init; }
+    /// <summary>Mechanic adds allowed to replace this target while its exclusion status is active.</summary>
+    public uint[] ReplacementAddDataIds { get; init; } = [];
     /// <summary>玩家必须持有该状态 ID 才能攻击（0 表示不检查）。</summary>
     public uint RequirePlayerStatusId { get; init; }
     /// <summary>若目标锁在 1 HP 则排除。</summary>
@@ -96,10 +98,11 @@ public sealed class StatusToDataIdCellRule
     public uint BypassAllPlayerStatusId { get; init; }
     /// <summary>关联牢狱旁优先刑具 DataId（0 表示无）。</summary>
     public uint ProximityAddDataId { get; init; }
-    /// <summary>刑具与配对处刑人的最大归属距离（雅尔姆）。</summary>
+    /// <summary>刑具与配对处刑人的最大归属距离（yalms）。</summary>
     public float ProximityRangeYalms { get; init; } = 12f;
     /// <summary>归属刑具的优先级加成。</summary>
     public int ProximityAddPriority { get; init; } = 1;
+    public bool AllowProximityAddWhileTargetLocked { get; init; }
     /// <summary>是否对配对处刑人/刑具/破狱态逐实体放行通用 StatusDamageGate。</summary>
     public bool BypassStatusDamageGateForMatched { get; init; } = true;
 }

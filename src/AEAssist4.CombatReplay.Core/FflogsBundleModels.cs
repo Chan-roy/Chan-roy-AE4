@@ -111,6 +111,14 @@ public sealed record FflogsEncounterEvent
     [JsonPropertyName("weatherID")]
     public byte? WeatherId { get; init; }
 
+    /// <summary>头顶标点 ID（FFLogs headmarker 事件携带，十进制整数）。</summary>
+    [JsonPropertyName("markerID")]
+    public uint? MarkerId { get; init; }
+
+    /// <summary>连线 ID（FFLogs tether 事件携带，十进制整数）。</summary>
+    [JsonPropertyName("tetherID")]
+    public uint? TetherId { get; init; }
+
     /// <summary>是否为周期跳伤。</summary>
     [JsonPropertyName("tick")]
     public bool? Tick { get; init; }
@@ -138,6 +146,10 @@ public sealed record FflogsEncounterEvent
     /// <summary>可选读条持续时长（毫秒）。</summary>
     [JsonPropertyName("duration")]
     public long? Duration { get; init; }
+
+    /// <summary>可选状态层数（部分 applybuff/applydebuff/stack 事件携带）。</summary>
+    [JsonPropertyName("stack")]
+    public uint? Stack { get; init; }
 
     /// <summary>来源当前血量。</summary>
     [JsonPropertyName("sourceHitPoints")]

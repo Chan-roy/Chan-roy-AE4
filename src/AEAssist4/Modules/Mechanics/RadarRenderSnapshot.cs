@@ -137,8 +137,11 @@ public sealed class RadarRenderSnapshot
     /// <summary>有效动态物理阻断格数量。</summary>
     public int DynamicBlockedCellCount { get; set; }
 
-    /// <summary>动态物理阻断格边长（雅尔姆）。</summary>
+    /// <summary>动态物理阻断格边长（yalms）。</summary>
     public float DynamicFloorCellSizeYalms { get; set; } = DynamicFloorGrid.CellSizeYalms;
+
+    /// <summary>与 <see cref="DynamicBlockedCells"/> 对应的缓存拓扑版本号（-1 表示未缓存或已失效）。</summary>
+    public int CachedDynamicFloorTopologyVersion { get; set; } = -1;
 
     /// <summary>当前可执行阶段是否包含活跃非平面过渡动作（供 3D 场景与 2D 雷达在原地特殊技能/交互时仍保持渲染）。</summary>
     public bool HasActiveTransitionAction { get; set; }
@@ -164,6 +167,9 @@ public sealed class RadarRenderSnapshot
     /// <summary>Active arena bounds (Unbounded in corridors).</summary>
     public ArenaBounds Arena { get; set; } = ArenaBounds.CreateUnbounded();
 
+    /// <summary>Runtime-learned logical deathwall boundary (Unbounded when none learned).</summary>
+    public ArenaBounds LearnedDeathwall { get; set; } = ArenaBounds.CreateUnbounded();
+
     /// <summary>Whether the solver wants to move this frame.</summary>
     public bool NeedsMove { get; set; }
 
@@ -185,7 +191,7 @@ public sealed class RadarRenderSnapshot
     /// <summary>最早威胁或强制目标的绝对死线时刻（秒；无威胁为正无穷）。</summary>
     public float EarliestThreatSec { get; set; } = float.PositiveInfinity;
 
-    /// <summary>规划折线总路径长度（雅尔姆）。</summary>
+    /// <summary>规划折线总路径长度（yalms）。</summary>
     public float PathLengthYalms { get; set; }
 
     /// <summary>预计按当前移速完成路径的耗时（秒）。</summary>
@@ -212,7 +218,7 @@ public sealed class RadarRenderSnapshot
     /// <summary>防击退免疫状态剩余秒数（无时长上限时为正无穷）。</summary>
     public float AntiKnockbackImmunityRemainingSec { get; set; }
 
-    /// <summary>玩家当前估算移速（雅尔姆/秒）。</summary>
+    /// <summary>玩家当前估算移速（yalms/s）。</summary>
     public float MoveSpeedYalmsPerSec { get; set; } = 6.0f;
 
     /// <summary>Latest solver tier.</summary>
@@ -242,20 +248,28 @@ public sealed class RadarRenderSnapshot
     /// <summary>Whether the encounter engine/script is active.</summary>
     public bool HasEncounterEngine { get; set; }
 
+    /// <summary>玩家当前是否处于战斗中（供脱战自动隐藏雷达使用）。</summary>
+    public bool InCombat { get; set; }
+
     /// <summary>当前帧阶段编排状态（用于 2D 雷达显示 PRE/COMMIT 站位标记）。</summary>
     public ChoreographyStage ChoreographyStage { get; set; }
 
     /// <summary>当前帧阶段编排目标坐标 XZ。</summary>
     public Vector2 ChoreographyAnchorXZ { get; set; }
 
-    /// <summary>当前帧阶段编排到达容差（雅尔姆）。</summary>
+    /// <summary>当前帧阶段编排到达容差（yalms）。</summary>
     public float ChoreographyToleranceYalms { get; set; }
 
     /// <summary>Active duty key (empty if none).</summary>
     public string ActiveDutyKey { get; set; } = string.Empty;
 
     /// <summary>Resets transient counts before filling.</summary>
-    public void Clear()
+    public void Clear() => ClearCore(preserveDynamicFloorCache: false);
+
+    /// <summary>清空本帧瞬态字段但保留动态地面阻断格缓存（供双缓冲按拓扑版本增量复用）。</summary>
+    public void ClearForReuse() => ClearCore(preserveDynamicFloorCache: true);
+
+    private void ClearCore(bool preserveDynamicFloorCache)
     {
         HazardCount = 0;
         EntityCount = 0;
@@ -265,8 +279,12 @@ public sealed class RadarRenderSnapshot
         SippCorridorCount = 0;
         TrajectorySegmentCount = 0;
         IslandCount = 0;
-        DynamicBlockedCellCount = 0;
-        DynamicFloorCellSizeYalms = DynamicFloorGrid.CellSizeYalms;
+        if (!preserveDynamicFloorCache)
+        {
+            DynamicBlockedCellCount = 0;
+            DynamicFloorCellSizeYalms = DynamicFloorGrid.CellSizeYalms;
+            CachedDynamicFloorTopologyVersion = -1;
+        }
         HasActiveTransitionAction = false;
         ActiveTransitionSegment = default;
         NeedsMove = false;
@@ -294,11 +312,13 @@ public sealed class RadarRenderSnapshot
         NextWaypointXZ = Vector2.Zero;
         IsControlMovementActive = false;
         HasEncounterEngine = false;
+        InCombat = false;
         ChoreographyStage = ChoreographyStage.None;
         ChoreographyAnchorXZ = Vector2.Zero;
         ChoreographyToleranceYalms = 0f;
         ActiveDutyKey = string.Empty;
         Arena = ArenaBounds.CreateUnbounded();
+        LearnedDeathwall = ArenaBounds.CreateUnbounded();
     }
 }
 

@@ -17,7 +17,7 @@ internal static class MeleePositionalAdvisor
     internal const byte Flank = 2;
     internal const byte Front = 3;
 
-    /// <summary>将具体近战战技 ID 映射为 BMR 线缆协议身位字节。</summary>
+    /// <summary>将具体近战战技 ID 映射为身位协议字节。</summary>
     public static byte GetActionPositional(uint actionId) => JobActionPositional.Of(actionId);
 
     /// <summary>评估当前帧应对外广播的近战身位需求（0=无, 1=背, 2=侧）。</summary>
@@ -35,7 +35,8 @@ internal static class MeleePositionalAdvisor
             return None;
 
         if (FrameQuery.TryFindEntity(in frame, targetId, out var targetEntity)
-            && (targetEntity.IsHostile == false || targetEntity.IsDead == true || targetEntity.IsOmnidirectional == true))
+            && (targetEntity.IsHostile == false || targetEntity.IsDead == true
+                || targetEntity.IsInvincible || JobActionPositional.IsTargetOmnidirectional(in frame, in targetEntity)))
         {
             return None;
         }
@@ -93,7 +94,7 @@ internal static class MeleePositionalAdvisor
             else if (statusId == ViperJobFacts.SwiftscaledStatus)
                 swiftscaledMs = Math.Max(swiftscaledMs, status.RemainingMs ?? 0L);
         }
-        var level = frame.Player.Level ?? 100;
+        var level = JobMobilityProfile.EffectivePlayerLevel(in frame, 100);
         var comboId = frame.Player.Combo is { RemainingMs: > 0 } combo ? combo.LastActionId : 0u;
 
         return frame.Player.JobId switch

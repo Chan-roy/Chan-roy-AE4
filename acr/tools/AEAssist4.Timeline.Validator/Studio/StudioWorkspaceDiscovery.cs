@@ -17,15 +17,20 @@ internal sealed class StudioWorkspaceDiscovery
 {
     private readonly ConcurrentDictionary<string, CachedFileMeta<DiscoveredEncounterItem>> _encounterCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedFileMeta<DiscoveredJobItem>> _jobCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _dutyTierByKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<uint, string> _dutyTierByTerritoryId = [];
     private readonly List<DiscoveredJobProfileInfo> _jobProfiles = [];
     private readonly List<AcrCapabilityManifest> _capabilities = [];
     private StudioLocalizationBundle _localization = new();
 
-    /// <summary>解析后的游戏时间轴用户可写根目录（<c>Timelines/</c>）。</summary>
-    public string TimelinesDir { get; }
+    /// <summary>解析后的 Packs 根目录（<c>Packs/</c>）。</summary>
+    public string PacksDir { get; }
 
-    /// <summary>可选的只读内置基线时间轴根目录（与 <see cref="TimelinesDir"/> 相同时为 null）。</summary>
-    public string? BundledTimelinesDir { get; }
+    /// <summary>可选的只读内置 Packs 根目录（与 <see cref="PacksDir"/> 相同时为 null）。</summary>
+    public string? BundledPacksDir { get; }
+
+    /// <summary>解析后的 Studio 可写工作区根目录（<c>{DataRoot}/StudioWorkspace</c>）。</summary>
+    public string WorkspaceDir { get; }
 
     /// <summary>解析后的 ACR 能力清单目录。</summary>
     public string? CapabilitiesDir { get; }
@@ -42,17 +47,32 @@ internal sealed class StudioWorkspaceDiscovery
     /// <summary>初始化工作区发现服务并加载预置职业档案与 ACR 能力清单。</summary>
     public StudioWorkspaceDiscovery(TimelineStudioOptions options)
     {
-        TimelinesDir = ResolveTimelinesDir(options.TimelinesDir, options.CliConfigPath);
-        var rawBundledTimelines = !string.IsNullOrWhiteSpace(options.BundledTimelinesDir)
-            ? options.BundledTimelinesDir
-            : TimelineCliConfig.DetectDefaultBundledTimelinesDir();
-        if (!string.IsNullOrWhiteSpace(rawBundledTimelines))
+        PacksDir = ResolvePacksDir(options.PacksDir, options.CliConfigPath);
+        var rawBundledPacks = !string.IsNullOrWhiteSpace(options.BundledPacksDir)
+            ? options.BundledPacksDir
+            : TimelineCliConfig.DetectDefaultBundledPacksDir();
+        if (!string.IsNullOrWhiteSpace(rawBundledPacks))
         {
-            var fullBundled = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawBundledTimelines));
-            var fullPrimary = Path.TrimEndingDirectorySeparator(Path.GetFullPath(TimelinesDir));
-            BundledTimelinesDir = string.Equals(fullBundled, fullPrimary, StringComparison.OrdinalIgnoreCase)
+            var fullBundled = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawBundledPacks));
+            var fullPrimary = Path.TrimEndingDirectorySeparator(Path.GetFullPath(PacksDir));
+            BundledPacksDir = string.Equals(fullBundled, fullPrimary, StringComparison.OrdinalIgnoreCase)
                 ? null
                 : fullBundled;
+        }
+
+        var rawWorkspace = !string.IsNullOrWhiteSpace(options.WorkspaceDir)
+            ? options.WorkspaceDir
+            : TimelineCliConfig.DetectDefaultStudioWorkspaceDir();
+        if (!string.IsNullOrWhiteSpace(rawWorkspace))
+        {
+            WorkspaceDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rawWorkspace));
+        }
+        else
+        {
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(PacksDir)));
+            WorkspaceDir = !string.IsNullOrEmpty(parent)
+                ? Path.GetFullPath(Path.Combine(parent, "StudioWorkspace"))
+                : Path.GetFullPath(Path.Combine(PacksDir, "StudioWorkspace"));
         }
 
         CapabilitiesDir = ResolveCapabilitiesDir(options.CapabilitiesDir, options.CliConfigPath);
@@ -75,6 +95,7 @@ internal sealed class StudioWorkspaceDiscovery
                 : null;
         }
 
+        LoadDutyMetadataTiers();
         LoadJobProfiles();
         LoadCapabilities();
         BuildLocalizationBundle();
@@ -180,7 +201,7 @@ internal sealed class StudioWorkspaceDiscovery
         return new StudioStateResponse
         {
             Ok = true,
-            TimelinesDir = TimelinesDir,
+            PacksDir = PacksDir,
             DefaultLang = defaultLang,
             LangSource = langSource,
             Localization = _localization,
@@ -401,83 +422,98 @@ internal sealed class StudioWorkspaceDiscovery
         if (string.IsNullOrWhiteSpace(encounterId) && (jobTerritoryId is null || jobTerritoryId == 0))
             return null;
 
-        var searchDirs = new List<string>();
-        searchDirs.AddRange(RepoRoots("encounters"));
-
-        var cursor = Path.GetDirectoryName(Path.GetFullPath(jobPath));
-        if (!string.IsNullOrEmpty(cursor))
+        var candidateFiles = new List<string>();
+        var jobDir = Path.GetDirectoryName(Path.GetFullPath(jobPath));
+        if (!string.IsNullOrEmpty(jobDir))
         {
-            searchDirs.Add(cursor);
+            // Pack v2 快速配对：<pack>/duties/<dutyKey>/timeline/jobs/<acrId>/<dutyKey>.job.json -> ../../encounter.json
+            var directPackEnc = Path.GetFullPath(Path.Combine(jobDir, "..", "..", StudioPackLayout.EncounterFileName));
+            if (File.Exists(directPackEnc))
+                candidateFiles.Add(directPackEnc);
+        }
+
+        candidateFiles.AddRange(EnumeratePackEncounterFiles());
+
+        if (!string.IsNullOrEmpty(jobDir))
+        {
+            var localDirs = new List<string> { jobDir };
+            var cursor = jobDir;
             for (var depth = 0; depth < 4; depth++)
             {
                 var parent = Path.GetDirectoryName(cursor);
                 if (string.IsNullOrEmpty(parent))
                     break;
+                localDirs.Add(parent);
+                var siblingTimeline = Path.Combine(parent, StudioPackLayout.TimelineFolderName);
+                if (Directory.Exists(siblingTimeline))
+                    localDirs.Add(siblingTimeline);
                 var siblingEnc = Path.Combine(parent, "encounters");
                 if (Directory.Exists(siblingEnc))
-                    searchDirs.Add(siblingEnc);
+                    localDirs.Add(siblingEnc);
                 cursor = parent;
+            }
+
+            foreach (var dir in localDirs.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (!Directory.Exists(dir))
+                    continue;
+                foreach (var file in EnumerateEncounterFilesInDirectory(dir))
+                    candidateFiles.Add(file);
             }
         }
 
         string? territorySlugFallback = null;
         string? territoryOnlyFallback = null;
 
-        foreach (var dir in searchDirs.Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var file in candidateFiles.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (!Directory.Exists(dir))
+            if (string.Equals(file, jobPath, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            foreach (var file in EnumerateTimelineJsonFiles(dir))
+            try
             {
-                if (string.Equals(file, jobPath, StringComparison.OrdinalIgnoreCase))
+                using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("schedule", out _))
+                    continue;
+                if (root.TryGetProperty("kind", out var kEl) && kEl.ValueKind == JsonValueKind.String
+                    && string.Equals(kEl.GetString(), "job", StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                try
+                var fileStem = StudioPackLayout.InferEncounterIdFromPath(file);
+                var candidateId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
+                    ? idEl.GetString()
+                    : fileStem;
+
+                if (!string.IsNullOrWhiteSpace(encounterId)
+                    && (string.Equals(candidateId, encounterId, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(fileStem, encounterId, StringComparison.OrdinalIgnoreCase)))
                 {
-                    using var doc = JsonDocument.Parse(File.ReadAllText(file));
-                    var root = doc.RootElement;
-                    if (!root.TryGetProperty("schedule", out _))
-                        continue;
-                    if (root.TryGetProperty("kind", out var kEl) && kEl.ValueKind == JsonValueKind.String
-                        && string.Equals(kEl.GetString(), "job", StringComparison.OrdinalIgnoreCase))
-                        continue;
+                    return Path.GetFullPath(file);
+                }
 
-                    var fileStem = StripCompoundExtension(file, ".encounter");
-                    var candidateId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
-                        ? idEl.GetString()
-                        : fileStem;
-
-                    if (!string.IsNullOrWhiteSpace(encounterId)
-                        && (string.Equals(candidateId, encounterId, StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(fileStem, encounterId, StringComparison.OrdinalIgnoreCase)))
+                if (jobTerritoryId is > 0)
+                {
+                    uint? candTid = root.TryGetProperty("territoryId", out var cTidEl) && cTidEl.ValueKind == JsonValueKind.Number && cTidEl.TryGetUInt32(out var parsedTid)
+                        ? parsedTid
+                        : TryParseParentTerritoryId(file);
+                    if (candTid == jobTerritoryId)
                     {
-                        return Path.GetFullPath(file);
-                    }
-
-                    if (jobTerritoryId is > 0)
-                    {
-                        uint? candTid = root.TryGetProperty("territoryId", out var cTidEl) && cTidEl.ValueKind == JsonValueKind.Number && cTidEl.TryGetUInt32(out var parsedTid)
-                            ? parsedTid
-                            : TryParseParentTerritoryId(file);
-                        if (candTid == jobTerritoryId)
+                        if (!string.IsNullOrWhiteSpace(jobStem)
+                            && (string.Equals(fileStem, jobStem, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(candidateId, jobStem, StringComparison.OrdinalIgnoreCase)))
                         {
-                            if (!string.IsNullOrWhiteSpace(jobStem)
-                                && (string.Equals(fileStem, jobStem, StringComparison.OrdinalIgnoreCase)
-                                    || string.Equals(candidateId, jobStem, StringComparison.OrdinalIgnoreCase)))
-                            {
-                                territorySlugFallback ??= Path.GetFullPath(file);
-                            }
-                            else
-                            {
-                                territoryOnlyFallback ??= Path.GetFullPath(file);
-                            }
+                            territorySlugFallback ??= Path.GetFullPath(file);
+                        }
+                        else
+                        {
+                            territoryOnlyFallback ??= Path.GetFullPath(file);
                         }
                     }
                 }
-                catch
-                {
-                }
+            }
+            catch
+            {
             }
         }
 
@@ -506,13 +542,10 @@ internal sealed class StudioWorkspaceDiscovery
         var items = new List<DiscoveredEncounterItem>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var encRoot in RepoRoots("encounters"))
+        foreach (var file in EnumeratePackEncounterFiles())
         {
-            foreach (var file in EnumerateTimelineJsonFiles(encRoot))
-            {
-                if (seen.Add(file))
-                    items.Add(ReadDiscoveredEncounterItem(file));
-            }
+            if (seen.Add(file))
+                items.Add(ReadDiscoveredEncounterItem(file));
         }
 
         if (!string.IsNullOrWhiteSpace(currentEncPath) && File.Exists(currentEncPath) && seen.Add(currentEncPath))
@@ -527,13 +560,10 @@ internal sealed class StudioWorkspaceDiscovery
         var items = new List<DiscoveredJobItem>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var jobsRoot in RepoRoots("jobs"))
+        foreach (var file in EnumeratePackJobFiles())
         {
-            foreach (var file in EnumerateTimelineJsonFiles(jobsRoot))
-            {
-                if (seen.Add(file))
-                    items.Add(ReadDiscoveredJobItem(file));
-            }
+            if (seen.Add(file))
+                items.Add(ReadDiscoveredJobItem(file));
         }
 
         if (!string.IsNullOrWhiteSpace(currentJobPath) && File.Exists(currentJobPath) && seen.Add(currentJobPath))
@@ -543,76 +573,337 @@ internal sealed class StudioWorkspaceDiscovery
         return items;
     }
 
-    // 时间轴按仓库分目录：用户根目录与可选只读内置根目录都可能是 encounters/jobs 的父目录（用户优先）。
-    private IEnumerable<string> RepoRoots(string folderName)
+    // 内容包按 Pack v2 布局：<packsRoot>/<packId>/duties/<dutyKey>/timeline/{encounter.json,jobs/<acrId>/*.job.json}；
+    // 用户 Packs 根优先于只读内置 Packs 根，且不盲扫 duties/ 下的 flow.json / strategies.json / waymarks.json / forecast.json。
+    private IEnumerable<(string PacksRoot, string PackId)> EnumeratePacks()
     {
-        foreach (var root in EnumerateTimelinesRoots())
+        foreach (var root in EnumeratePacksRoots())
         {
-            var direct = Path.Combine(root, folderName);
-            if (Directory.Exists(direct))
-                yield return direct;
-
             if (!Directory.Exists(root))
                 continue;
 
-            foreach (var sub in Directory.EnumerateDirectories(root))
+            IEnumerable<string> packDirs;
+            try
             {
-                var name = Path.GetFileName(sub);
-                if (string.IsNullOrEmpty(name) || name.StartsWith('.'))
+                packDirs = Directory.EnumerateDirectories(root).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            foreach (var sub in packDirs)
+            {
+                var packId = Path.GetFileName(sub);
+                if (string.IsNullOrEmpty(packId) || packId.StartsWith('.'))
                     continue;
-                var repoFolder = Path.Combine(sub, folderName);
-                if (Directory.Exists(repoFolder))
-                    yield return repoFolder;
+                yield return (root, packId);
             }
         }
     }
 
-    private IEnumerable<string> EnumerateTimelinesRoots()
+    // 扫描顺序：可写 StudioWorkspace -> 只读官方包 _official -> 含合法 pack.json 的受管包 -> 只读检查 Packs/local/<draftId>/draft.json。
+    // 绝不将无 draft.json/pack.json 的旧版自由目录 Packs/local/{duties,timeline} 视为内容包。
+    private IEnumerable<string> EnumerateDutiesDirectories()
     {
-        if (!string.IsNullOrWhiteSpace(TimelinesDir))
-            yield return TimelinesDir;
-        if (!string.IsNullOrWhiteSpace(BundledTimelinesDir))
-            yield return BundledTimelinesDir;
+        if (!string.IsNullOrWhiteSpace(WorkspaceDir) && Directory.Exists(WorkspaceDir))
+        {
+            var directDuties = Path.Combine(WorkspaceDir, StudioPackLayout.DutiesFolderName);
+            if (Directory.Exists(directDuties))
+                yield return directDuties;
+
+            IEnumerable<string> projects;
+            try
+            {
+                projects = Directory.EnumerateDirectories(WorkspaceDir).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                projects = [];
+            }
+
+            foreach (var proj in projects)
+            {
+                var name = Path.GetFileName(proj);
+                if (string.IsNullOrEmpty(name)
+                    || name.StartsWith('.')
+                    || string.Equals(name, StudioPackLayout.DutiesFolderName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name, StudioPackLayout.TimelineFolderName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var projDuties = Path.Combine(proj, StudioPackLayout.DutiesFolderName);
+                if (Directory.Exists(projDuties))
+                    yield return projDuties;
+            }
+        }
+
+        foreach (var (root, packId) in EnumeratePacks())
+        {
+            var packDir = StudioPackLayout.GetPackDirectory(root, packId);
+            if (string.Equals(packId, StudioPackLayout.LocalDraftsFolderName, StringComparison.OrdinalIgnoreCase))
+            {
+                IEnumerable<string> draftDirs;
+                try
+                {
+                    draftDirs = Directory.EnumerateDirectories(packDir).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                foreach (var draftDir in draftDirs)
+                {
+                    var draftName = Path.GetFileName(draftDir);
+                    if (string.IsNullOrEmpty(draftName) || draftName.StartsWith('.'))
+                        continue;
+                    if (!File.Exists(Path.Combine(draftDir, "draft.json")))
+                        continue;
+                    var draftDuties = Path.Combine(draftDir, "files", "bundle", StudioPackLayout.DutiesFolderName);
+                    if (Directory.Exists(draftDuties))
+                        yield return draftDuties;
+                }
+                continue;
+            }
+
+            // 仅扫描含合法 pack.json 的官方包与受管包。
+            if (!File.Exists(Path.Combine(packDir, StudioPackLayout.PackManifestFileName)))
+                continue;
+
+            var dutiesDir = StudioPackLayout.GetDutiesDirectory(root, packId);
+            if (Directory.Exists(dutiesDir))
+                yield return dutiesDir;
+        }
     }
 
-    private bool IsInBundledTimelinesDir(string filePath)
+    private IEnumerable<string> EnumeratePackEncounterFiles()
     {
-        if (string.IsNullOrWhiteSpace(BundledTimelinesDir))
+        foreach (var dutiesDir in EnumerateDutiesDirectories())
+        {
+            IEnumerable<string> dutyDirs;
+            try
+            {
+                dutyDirs = Directory.EnumerateDirectories(dutiesDir).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            foreach (var dutyDir in dutyDirs)
+            {
+                var dutyKey = Path.GetFileName(dutyDir);
+                if (string.IsNullOrEmpty(dutyKey) || dutyKey.StartsWith('.'))
+                    continue;
+                var encounterPath = Path.Combine(dutyDir, StudioPackLayout.TimelineFolderName, StudioPackLayout.EncounterFileName);
+                if (File.Exists(encounterPath))
+                    yield return Path.GetFullPath(encounterPath);
+            }
+        }
+    }
+
+    private IEnumerable<string> EnumeratePackJobFiles()
+    {
+        foreach (var dutiesDir in EnumerateDutiesDirectories())
+        {
+            IEnumerable<string> dutyDirs;
+            try
+            {
+                dutyDirs = Directory.EnumerateDirectories(dutiesDir).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            foreach (var dutyDir in dutyDirs)
+            {
+                var dutyKey = Path.GetFileName(dutyDir);
+                if (string.IsNullOrEmpty(dutyKey) || dutyKey.StartsWith('.'))
+                    continue;
+                var jobsDir = Path.Combine(dutyDir, StudioPackLayout.TimelineFolderName, StudioPackLayout.JobsFolderName);
+                if (!Directory.Exists(jobsDir))
+                    continue;
+
+                IEnumerable<string> acrDirs;
+                try
+                {
+                    acrDirs = Directory.EnumerateDirectories(jobsDir).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    continue;
+                }
+
+                foreach (var acrDir in acrDirs)
+                {
+                    var acrName = Path.GetFileName(acrDir);
+                    if (string.IsNullOrEmpty(acrName) || acrName.StartsWith('.'))
+                        continue;
+
+                    IEnumerable<string> files;
+                    try
+                    {
+                        files = Directory.EnumerateFiles(acrDir, "*.job.json", SearchOption.TopDirectoryOnly)
+                            .OrderBy(static p => p, StringComparer.OrdinalIgnoreCase);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        continue;
+                    }
+
+                    foreach (var file in files)
+                    {
+                        if (file.Contains(".bak.", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        yield return Path.GetFullPath(file);
+                    }
+                }
+            }
+        }
+    }
+
+    private void LoadDutyMetadataTiers()
+    {
+        _dutyTierByKey.Clear();
+        _dutyTierByTerritoryId.Clear();
+
+        // 优先从官方包 global/duties/metadata.json 读取难度分组，再补充其他内容包。
+        var candidates = new List<string>();
+        foreach (var root in EnumeratePacksRoots())
+            candidates.Add(StudioPackLayout.GetDutiesMetadataPath(root, StudioPackLayout.OfficialPackId));
+        foreach (var (root, packId) in EnumeratePacks())
+        {
+            if (!StudioPackLayout.IsOfficialPackId(packId))
+                candidates.Add(StudioPackLayout.GetDutiesMetadataPath(root, packId));
+        }
+
+        foreach (var path in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!File.Exists(path))
+                continue;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (!doc.RootElement.TryGetProperty("duties", out var dutiesEl) || dutiesEl.ValueKind != JsonValueKind.Array)
+                    continue;
+
+                foreach (var duty in dutiesEl.EnumerateArray())
+                {
+                    if (duty.ValueKind != JsonValueKind.Object)
+                        continue;
+
+                    var tier = MapMetadataToTier(duty);
+                    if (tier is null)
+                        continue;
+
+                    if (duty.TryGetProperty("dutyKey", out var keyEl) && keyEl.ValueKind == JsonValueKind.String
+                        && keyEl.GetString() is { Length: > 0 } key)
+                    {
+                        _dutyTierByKey.TryAdd(key.Trim(), tier);
+                    }
+
+                    if (duty.TryGetProperty("territoryId", out var tidEl) && tidEl.ValueKind == JsonValueKind.Number
+                        && tidEl.TryGetUInt32(out var tid) && tid > 0)
+                    {
+                        _dutyTierByTerritoryId.TryAdd(tid, tier);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+            }
+        }
+    }
+
+    private static string? MapMetadataToTier(JsonElement duty)
+    {
+        if (duty.TryGetProperty("bmrCategory", out var catEl) && catEl.ValueKind == JsonValueKind.String)
+        {
+            var mapped = NormalizeTierName(catEl.GetString());
+            if (mapped is not null)
+                return mapped;
+        }
+
+        if (duty.TryGetProperty("contentType", out var typeEl) && typeEl.ValueKind == JsonValueKind.String)
+        {
+            var mapped = NormalizeTierName(typeEl.GetString());
+            if (mapped is not null)
+                return mapped;
+        }
+
+        return null;
+    }
+
+    private static string? NormalizeTierName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        if (string.Equals(raw, "Ultimate", StringComparison.OrdinalIgnoreCase))
+            return "ultimate";
+        if (string.Equals(raw, "Savage", StringComparison.OrdinalIgnoreCase))
+            return "savage";
+        if (string.Equals(raw, "Extreme", StringComparison.OrdinalIgnoreCase))
+            return "extreme";
+        return null;
+    }
+
+    private IEnumerable<string> EnumeratePacksRoots()
+    {
+        if (!string.IsNullOrWhiteSpace(PacksDir))
+            yield return PacksDir;
+        if (!string.IsNullOrWhiteSpace(BundledPacksDir))
+            yield return BundledPacksDir;
+    }
+
+    /// <summary>仅 StudioWorkspace 内文件可原位编辑；官方包、内置 Packs、受管包与 local 草稿均为只读。</summary>
+    private bool IsReadOnlyPath(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
             return false;
-        var bundledWithSep = StudioPathGuard.EnsureTrailingSeparator(BundledTimelinesDir);
-        return Path.GetFullPath(filePath).StartsWith(bundledWithSep, StringComparison.OrdinalIgnoreCase);
+
+        var full = Path.GetFullPath(filePath);
+        if (!string.IsNullOrWhiteSpace(WorkspaceDir))
+        {
+            var workspaceWithSep = StudioPathGuard.EnsureTrailingSeparator(WorkspaceDir);
+            if (full.StartsWith(workspaceWithSep, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        foreach (var root in EnumeratePacksRoots())
+        {
+            if (string.IsNullOrWhiteSpace(root))
+                continue;
+            var rootWithSep = StudioPathGuard.EnsureTrailingSeparator(Path.GetFullPath(root));
+            if (full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
     }
 
-    /// <summary>
-    /// 若目标文件位于用户 <see cref="TimelinesDir"/> 下由远端清单托管的第三方仓库（排除 <c>local</c> 与 <c>_baseline</c>），
-    /// 返回该仓库 id；用于提示用户原位修改会在下次更新时被覆盖。
-    /// </summary>
-    public string? TryGetManagedRepositoryId(string filePath)
+    /// <summary>返回文件所属内容包 id（相对用户/内置 Packs 根的首段目录）；不在 Packs 根下时返回 null。</summary>
+    public string? TryGetPackId(string filePath)
     {
-        if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(TimelinesDir))
+        if (string.IsNullOrWhiteSpace(filePath))
             return null;
 
         var full = Path.GetFullPath(filePath);
-        var rootWithSep = StudioPathGuard.EnsureTrailingSeparator(Path.GetFullPath(TimelinesDir));
-        if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
-            return null;
-
-        var rel = full[rootWithSep.Length..];
-        var sepIdx = rel.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]);
-        if (sepIdx <= 0)
-            return null;
-
-        var repoId = rel[..sepIdx];
-        if (repoId.StartsWith('.')
-            || string.Equals(repoId, "local", StringComparison.OrdinalIgnoreCase)
-            || TimelineRepositoryLayout.IsBaselineRepositoryId(repoId)
-            || TimelineRepositoryLayout.ReservedRepositoryIds.Contains(repoId))
+        foreach (var root in EnumeratePacksRoots())
         {
-            return null;
+            if (string.IsNullOrWhiteSpace(root))
+                continue;
+            var rootWithSep = StudioPathGuard.EnsureTrailingSeparator(Path.GetFullPath(root));
+            if (!full.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var rel = full[rootWithSep.Length..];
+            var sepIdx = rel.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]);
+            return sepIdx > 0 ? rel[..sepIdx] : null;
         }
 
-        var manifestPath = Path.Combine(TimelinesDir, repoId, TimelineRepositoryLayout.ManifestFileName);
-        return File.Exists(manifestPath) ? repoId : null;
+        return null;
     }
 
     private DiscoveredEncounterItem ReadDiscoveredEncounterItem(string filePath)
@@ -656,11 +947,11 @@ internal sealed class StudioWorkspaceDiscovery
         }
 
         territoryId ??= TryParseParentTerritoryId(filePath);
-        encounterId ??= StripCompoundExtension(filePath, ".encounter");
-        var tier = InferTierFromPath(filePath);
-        var isReadOnly = IsInBundledTimelinesDir(filePath);
-        var managedRepoId = isReadOnly ? null : TryGetManagedRepositoryId(filePath);
-        var item = new DiscoveredEncounterItem(name, filePath, territoryId, encounterId, titleI18n, contentId, tier, isReadOnly, managedRepoId);
+        encounterId ??= StudioPackLayout.InferEncounterIdFromPath(filePath);
+        var tier = ResolveTier(filePath, encounterId, territoryId);
+        var isReadOnly = IsReadOnlyPath(filePath);
+        var packId = TryGetPackId(filePath);
+        var item = new DiscoveredEncounterItem(name, filePath, territoryId, encounterId, titleI18n, contentId, tier, isReadOnly, packId);
         _encounterCache[filePath] = new CachedFileMeta<DiscoveredEncounterItem>(mtime, len, item);
         return item;
     }
@@ -706,10 +997,10 @@ internal sealed class StudioWorkspaceDiscovery
 
         territoryId ??= TryParseAncestorTerritoryId(filePath);
         encounterId ??= StripCompoundExtension(filePath, ".job");
-        var tier = InferTierFromPath(filePath);
-        var isReadOnly = IsInBundledTimelinesDir(filePath);
-        var managedRepoId = isReadOnly ? null : TryGetManagedRepositoryId(filePath);
-        var item = new DiscoveredJobItem(name, filePath, territoryId, acrId, encounterId, titleI18n, tier, isReadOnly, managedRepoId);
+        var tier = ResolveTier(filePath, encounterId, territoryId);
+        var isReadOnly = IsReadOnlyPath(filePath);
+        var packId = TryGetPackId(filePath);
+        var item = new DiscoveredJobItem(name, filePath, territoryId, acrId, encounterId, titleI18n, tier, isReadOnly, packId);
         _jobCache[filePath] = new CachedFileMeta<DiscoveredJobItem>(mtime, len, item);
         return item;
     }
@@ -816,7 +1107,7 @@ internal sealed class StudioWorkspaceDiscovery
 
     private void BuildLocalizationBundle()
     {
-        var gameDict = StudioGameDictionaryLoader.Load(TimelinesDir, BundledTimelinesDir);
+        var gameDict = StudioGameDictionaryLoader.Load(PacksDir, BundledPacksDir);
 
         var actionKeys = new Dictionary<string, Dictionary<string, uint>>(StringComparer.Ordinal);
         foreach (var (acrId, map) in StudioGameDictionaryLoader.GetBuiltinActionKeys())
@@ -923,6 +1214,36 @@ internal sealed class StudioWorkspaceDiscovery
         return map.Count > 0 ? map : null;
     }
 
+    private string ResolveTier(string filePath, string? encounterId, uint? territoryId)
+    {
+        if (!string.IsNullOrWhiteSpace(encounterId) && _dutyTierByKey.TryGetValue(encounterId.Trim(), out var byId))
+            return byId;
+
+        var inferredKey = TryExtractDutyKeyFromPackPath(filePath);
+        if (!string.IsNullOrWhiteSpace(inferredKey) && _dutyTierByKey.TryGetValue(inferredKey, out var byPathKey))
+            return byPathKey;
+
+        if (territoryId is > 0 && _dutyTierByTerritoryId.TryGetValue(territoryId.Value, out var byTid))
+            return byTid;
+
+        return InferTierFromPath(filePath);
+    }
+
+    private static string? TryExtractDutyKeyFromPackPath(string filePath)
+    {
+        var segments = filePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i + 2 < segments.Length; i++)
+        {
+            if (string.Equals(segments[i], StudioPackLayout.DutiesFolderName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(segments[i + 2], StudioPackLayout.TimelineFolderName, StringComparison.OrdinalIgnoreCase))
+            {
+                return segments[i + 1];
+            }
+        }
+
+        return null;
+    }
+
     private static string InferTierFromPath(string filePath)
     {
         var segments = filePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
@@ -938,14 +1259,23 @@ internal sealed class StudioWorkspaceDiscovery
         return "custom";
     }
 
-    private static IEnumerable<string> EnumerateTimelineJsonFiles(string root)
+    private static IEnumerable<string> EnumerateEncounterFilesInDirectory(string root)
     {
-        foreach (var file in Directory.EnumerateFiles(root, "*.json", SearchOption.AllDirectories))
+        IEnumerable<string> files;
+        try
         {
-            var dirName = Path.GetFileName(Path.GetDirectoryName(file) ?? string.Empty);
-            if (string.Equals(dirName, "responses", StringComparison.OrdinalIgnoreCase))
-                continue;
+            files = Directory.EnumerateFiles(root, "*.json", SearchOption.TopDirectoryOnly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            yield break;
+        }
+
+        foreach (var file in files)
+        {
             if (file.Contains(".bak.", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!StudioPackLayout.IsEncounterFileName(file))
                 continue;
             yield return Path.GetFullPath(file);
         }
@@ -959,7 +1289,7 @@ internal sealed class StudioWorkspaceDiscovery
             var root = doc.RootElement;
             string? encId = root.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String
                 ? idEl.GetString()
-                : StripCompoundExtension(origin, ".encounter");
+                : StudioPackLayout.InferEncounterIdFromPath(origin);
 
             string? encHash = null;
             if (root.TryGetProperty("schedule", out var schedEl))
@@ -1007,16 +1337,16 @@ internal sealed class StudioWorkspaceDiscovery
         }
     }
 
-    private static string ResolveTimelinesDir(string? explicitDir, string? cliConfigPath)
+    private static string ResolvePacksDir(string? explicitDir, string? cliConfigPath)
     {
         if (!string.IsNullOrWhiteSpace(explicitDir))
             return Path.GetFullPath(explicitDir);
 
         var cfg = TimelineCliConfig.Load(cliConfigPath);
-        if (!string.IsNullOrWhiteSpace(cfg.TimelinesDir))
-            return Path.GetFullPath(cfg.TimelinesDir);
+        if (!string.IsNullOrWhiteSpace(cfg.PacksDir))
+            return Path.GetFullPath(cfg.PacksDir);
 
-        return Path.GetFullPath(TimelineCliConfig.DetectDefaultTimelinesDir());
+        return Path.GetFullPath(TimelineCliConfig.DetectDefaultPacksDir());
     }
 
     private static string? ResolveCapabilitiesDir(string? explicitDir, string? cliConfigPath)

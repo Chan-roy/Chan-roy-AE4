@@ -8,20 +8,21 @@ cd "$(dirname "$0")/../../../.."
 ROOT=$(pwd)
 CLI=Output/Tools/Timeline.Validator/AEAssist4.Timeline.Validator.dll
 TOOLS=acr/config/timelines/tools
-BASELINE=acr/config/timelines/_baseline
+AUTHOR=acr/config/timelines
+PACK_DUTIES=data/packs/_official/duties
 GEN=artifacts/timeline-gen
 CAP=Output/Release/TimelineSkills/capabilities
 
 echo "== 1/7 副本草稿（并行 3 路） =="
 bash "$TOOLS/gen-encounters.sh" A m9s m10s m11s ex74 &
 bash "$TOOLS/gen-encounters.sh" B m12s ex75 fru dmad &
-bash "$TOOLS/gen-encounters.sh" C ucob uwu tea dsr top &
+bash "$TOOLS/gen-encounters.sh" C ucob uwu tea dsw2 top &
 wait
 
 echo "== 2/7 后处理（普攻剔除/去重/中文名/证据） =="
 for f in "$GEN"/drafts/*.encounter.json; do
   slug=$(basename "$f" .encounter.json)
-  python "$TOOLS/finalize.py" "$GEN/final/$slug.encounter.json" "$BASELINE/fights.json" "$GEN/lumina.json" "$slug" "$f"
+  python "$TOOLS/finalize.py" "$GEN/final/$slug.encounter.json" "$AUTHOR/fights.json" "$GEN/lumina.json" "$slug" "$f"
 done
 
 echo "== 3/7 应用校时点覆盖 =="
@@ -41,9 +42,9 @@ python "$TOOLS/genjobs.py" "$GEN"/final/*.encounter.json
 
 echo "== 7/7 攻略来源回填 + 全量复检 =="
 python "$TOOLS/apply_guides.py"
-for enc in acr/config/timelines/_baseline/encounters/*/*.encounter.json; do
-  slug=$(basename "$enc" .encounter.json)
-  for job in acr/config/timelines/_baseline/jobs/*/*/"$slug".job.json; do
+for enc in "$PACK_DUTIES"/*/timeline/encounter.json; do
+  slug=$(basename "$(dirname "$(dirname "$enc")")")
+  for job in "$PACK_DUTIES/$slug/timeline/jobs"/*/"$slug".job.json; do
     dotnet "$CLI" validate --level=L3 --encounter "$enc" --job "$job" --capabilities "$CAP" >/dev/null || { echo "FAIL $job"; exit 1; }
   done
 done

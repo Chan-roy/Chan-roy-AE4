@@ -1,4 +1,5 @@
 using System.Numerics;
+using AEAssist4.CombatRoutine.Contracts;
 
 namespace AEAssist4.Mechanics;
 
@@ -9,11 +10,13 @@ internal static class MobilityEdgePlanner
 {
     private const float DefaultAnimationLockSec = 0.60f;
     private const float AnimationLockCostRateYalms = 1.5f;
-    private const float BlinkDurationSec = 0.05f;
-    private const float SlideDashSpeedYps = 28.0f;
     private const float EvadeMinImprovementYalms = 1.5f;
-    private const float EvadeMinWalkDistanceYalms = 2.5f;
-    private const float EvadeFixedDashMinWalkYalms = 5.0f;
+    private const float EvadeMinWalkDistanceYalms = 6.0f;
+    private const float EvadeTargetAllyMinWalkDistanceYalms = 8.0f;
+    private const float EvadeMinDisplacementYalms = 5.0f;
+    private const float EvadeMinSavedWalkYalms = 4.5f;
+    private const float SurvivalMobilityMinWalkYalms = 1.5f;
+    private const float EvadeFixedDashMinWalkYalms = 6.0f;
     private const float ReEngageMinSavedWalkYalms = 2.5f;
     private const float ReEngageFixedDashMinSavedWalkYalms = 4.5f;
     private const float ReEngageFixedDashInnerMarginYalms = 0.5f;
@@ -42,6 +45,7 @@ internal static class MobilityEdgePlanner
         float speed,
         float effectiveGcdSec,
         in SolverConfig cfg,
+        bool isPlayerThreatenedAtHardMargin,
         out PlannedMobilityAction plannedAction,
         out float plannedLandingMinSdf,
         out float plannedStage1CostToGo,
@@ -57,18 +61,27 @@ internal static class MobilityEdgePlanner
         if (mobilityOptions.IsEmpty)
             return false;
 
-        // 1. 判定纯步行是否处于无法按时逃生的生存必选危局。
-        var isSurvivalMandatory = walkResult.Tier == SolveTier.Unavoidable
-            || walkResult.UrgencyTier == GuideUrgencyTier.Unavoidable
-            || (walkResult.PlanNeedsMove
-                && float.IsFinite(earliestThreatSec)
-                && walkResult.SlackToDeadlineSec < -0.05f
-                && !walkResult.WantSprint);
+        // 1. 判定纯步行是否处于无法按时逃生的真实生存必选危局：
+        //    仅当玩家在硬安全裕度下确实身处威胁/越界/违反强制硬约束，且所需步程 >= SurvivalMobilityMinWalkYalms (1.5y)
+        //    （或步行目标仍深陷致命危险 > 1.5y 确属无路可走）时才允许升级为生存必选，
+        //    防止 0.42y 等短距离贴边微步误触 HardMobility 触发 8y 队友以太步。
+        var walkDistForSurvival = walkResult.PlanNeedsMove ? walkResult.RequiredMoveDistanceYalms : 0f;
+        var deeplyTrappedWithNoShortExit = !walkResult.PlanNeedsMove
+            && walkResult.Tier == SolveTier.Unavoidable
+            && walkResult.TargetMinHazardSdf < -SurvivalMobilityMinWalkYalms;
+        var isSurvivalMandatory = isPlayerThreatenedAtHardMargin
+            && (walkDistForSurvival >= SurvivalMobilityMinWalkYalms || deeplyTrappedWithNoShortExit)
+            && (walkResult.Tier == SolveTier.Unavoidable
+                || walkResult.UrgencyTier == GuideUrgencyTier.Unavoidable
+                || (walkResult.PlanNeedsMove
+                    && float.IsFinite(earliestThreatSec)
+                    && walkResult.SlackToDeadlineSec < -0.05f
+                    && !walkResult.WantSprint));
 
         // 2. 优先尝试 Evade-Edge / AnchorReturn（救命或综合代价显著优于纯步行）。
         if (TryPlanEvadeOrAnchorEdge(
             ws, in domain, in player, in legacyGoal, in hardConstraints, in combatValue, useLayeredObjective,
-            in mobilityOptions, in walkResult, walkUnifiedCost, isSurvivalMandatory,
+            in mobilityOptions, in walkResult, walkUnifiedCost, isSurvivalMandatory, isPlayerThreatenedAtHardMargin,
             earliestThreatSec, stage0RefEndSec, nowSec, speed, effectiveGcdSec, in cfg,
             out plannedAction, out plannedLandingMinSdf, out plannedStage1CostToGo, out plannedCombatValueCost))
         {
@@ -108,6 +121,7 @@ internal static class MobilityEdgePlanner
         in SolverResult walkResult,
         float walkUnifiedCost,
         bool isSurvivalMandatory,
+        bool isPlayerThreatenedAtHardMargin,
         float earliestThreatSec,
         float stage0RefEndSec,
         float nowSec,
@@ -146,9 +160,16 @@ internal static class MobilityEdgePlanner
         if (!hasHazardOrConstraintTrigger)
             return false;
 
-        // 非生存危局下，若纯步行本身很短且未损伤输出/硬约束，直接走步行，避免白白消耗位移冷却。
+        // 非生存危局下，若纯步行本身很短且未损伤输出/硬约束，或滑步棘轮可零损处理，直接走步行，避免白白消耗位移冷却。
         if (!isSurvivalMandatory && walkDist < EvadeMinWalkDistanceYalms && !walkDamagesOutput && !walkViolatesHard)
             return false;
+        if (!isSurvivalMandatory
+            && walkResult.Regime == CasterMovementRegime.SlidecastRatchet
+            && !walkResult.MustInterruptCast
+            && !walkViolatesHard)
+        {
+            return false;
+        }
 
         var bestScore = isSurvivalMandatory ? float.PositiveInfinity : walkUnifiedCost - EvadeMinImprovementYalms;
         var found = false;
@@ -160,6 +181,21 @@ internal static class MobilityEdgePlanner
             if (!opt.IsValid)
                 continue;
             if (opt.IsSurvivalOnly && !isSurvivalMandatory)
+                continue;
+
+            var stackDash = opt.StackTargetId != 0UL && !isSurvivalMandatory;
+            if (stackDash && (opt.TargetMode != MobilityEdgeTargetMode.TargetAlly
+                || !legacyGoal.IsPartyStack || legacyGoal.Kind != GoalKind.SoakDisk
+                || legacyGoal.TargetEntityId != opt.StackTargetId
+                || !float.IsFinite(legacyGoal.DeadlineSec) || legacyGoal.DeadlineSec <= nowSec
+                || legacyGoal.IsSatisfiedAt(startPos) || walkDist < EvadeTargetAllyMinWalkDistanceYalms
+                || (player.IsCasting && !player.SlidecastWindowActive)))
+            {
+                continue;
+            }
+
+            var meleeEscape = opt.PreferMeleeUptime && !isSurvivalMandatory && !stackDash;
+            if (meleeEscape && (!isPlayerThreatenedAtHardMargin || !walkResult.PlanNeedsMove))
                 continue;
 
             var allowedForEvade = (opt.UsageFlags & (MobilityEdgeUsageFlags.Evade | MobilityEdgeUsageFlags.Backstep | MobilityEdgeUsageFlags.AnchorReturn | MobilityEdgeUsageFlags.AllySnap)) != 0
@@ -179,16 +215,42 @@ internal static class MobilityEdgePlanner
             var usagePenalty = MathF.Max(0f, opt.UsageCostPenaltyYalms);
             var animPenalty = animLock * AnimationLockCostRateYalms;
 
-            var isFixedDirectionDash = opt.TargetMode is MobilityEdgeTargetMode.SelfForward or MobilityEdgeTargetMode.SelfBackward;
+            var isFixedDirectionDash = opt.TargetMode is MobilityEdgeTargetMode.SelfForward or MobilityEdgeTargetMode.SelfBackward
+                || opt.IsEnemyBackstep;
             if (!isSurvivalMandatory && isFixedDirectionDash && !walkViolatesHard && !walkDamagesOutput && walkDist < EvadeFixedDashMinWalkYalms)
                 continue;
+            if (!isSurvivalMandatory
+                && opt.TargetMode == MobilityEdgeTargetMode.TargetAlly
+                && !walkViolatesHard
+                && !walkResult.MustInterruptCast
+                && !(meleeEscape && walkDamagesOutput)
+                && walkDist < EvadeTargetAllyMinWalkDistanceYalms)
+            {
+                continue;
+            }
 
             for (var ci = 0; ci < candCount; ci++)
             {
                 var landing = cands[ci];
+                if (meleeEscape && !MobilityEdgeOption.CanMaintainMelee(in combatValue, landing))
+                    continue;
+                if (stackDash && (!legacyGoal.IsSatisfiedAt(landing)
+                    || combatValue.IsInsideDirectionalParry(landing)
+                    || (combatValue.IsWithinAttackRange(walkResult.TargetPoint) && !combatValue.IsWithinAttackRange(landing))))
+                {
+                    continue;
+                }
                 var dispDist = Vector2.Distance(startPos, landing);
                 if (dispDist <= 0.25f)
                     continue;
+                if (!isSurvivalMandatory
+                    && opt.TargetMode != MobilityEdgeTargetMode.AnchorReturn
+                    && !walkViolatesHard
+                    && !walkDamagesOutput
+                    && dispDist < EvadeMinDisplacementYalms)
+                {
+                    continue;
+                }
                 if (opt.TargetMode == MobilityEdgeTargetMode.AnchorReturn
                     && !isSurvivalMandatory
                     && !float.IsFinite(earliestThreatSec))
@@ -204,19 +266,38 @@ internal static class MobilityEdgePlanner
                 if (!ValidateDisplacementKinematics(
                     ws, in domain, startPos, landing, in opt, nowSec, earliestThreatSec, in cfg,
                     checkBeforeEarliestThreat: isSurvivalMandatory || float.IsFinite(earliestThreatSec),
+                    isSurvivalMandatory: isSurvivalMandatory,
                     out var landSec, out var dashDurSec, out var landingMinSdf))
                 {
                     continue;
                 }
 
-                // 步行已满足硬约束时，禁止位移边缘（含 AnchorReturn 魔纹步）把玩家带出必踩塔/分摊/硬约束区域。
-                if (!walkViolatesHard)
+                if ((isSurvivalMandatory || stackDash)
+                    && !MeetsDashDeadlines(in player, landing, nowSec, actDelay, dashDurSec, opt.KinematicsKind,
+                        in legacyGoal, in hardConstraints, useLayeredObjective))
                 {
-                    var landingViolatesHard = useLayeredObjective
-                        ? !hardConstraints.IsAllSatisfiedAt(landing, player.HasActiveStationAnchor, landSec)
-                        : (legacyGoal.Kind != GoalKind.None && !legacyGoal.IsSatisfiedAt(landing, player.HasActiveStationAnchor));
-                    if (landingViolatesHard)
+                    continue;
+                }
+
+                // 严禁位移边缘（含 TargetAlly 以太步 / AnchorReturn 魔纹步）把玩家带出必踩塔/分摊/硬约束区域；
+                // 即使步行本身尚未满足硬约束，TargetAlly/AnchorReturn 若落点仍违反硬约束，
+                // 也仅允许在「严格缩小违背代价且不落入危险区」时放行（否则一律拒接，防止飞向错误分摊组或偏离点位）。
+                var landingViolatesHard = useLayeredObjective
+                    ? !hardConstraints.IsAllSatisfiedAt(landing, inActiveStationAnchor: false, landSec)
+                    : (legacyGoal.Kind != GoalKind.None && !legacyGoal.IsSatisfiedAt(landing, inActiveStationAnchor: false));
+                if (landingViolatesHard)
+                {
+                    if (stackDash || meleeEscape || !walkViolatesHard)
                         continue;
+
+                    if (opt.TargetMode is MobilityEdgeTargetMode.TargetAlly or MobilityEdgeTargetMode.AnchorReturn)
+                    {
+                        var startHardPen = ComputeHardConstraintViolationPenalty(in legacyGoal, in hardConstraints, useLayeredObjective, startPos, nowSec);
+                        var walkHardPen = ComputeHardConstraintViolationPenalty(in legacyGoal, in hardConstraints, useLayeredObjective, walkResult.TargetPoint, nowSec);
+                        var landHardPen = ComputeHardConstraintViolationPenalty(in legacyGoal, in hardConstraints, useLayeredObjective, landing, landSec);
+                        if (!(landHardPen < MathF.Min(startHardPen, walkHardPen) - 0.5f))
+                            continue;
+                    }
                 }
 
                 var ctg = ws.ActiveFutureHazardCount > 0
@@ -244,7 +325,22 @@ internal static class MobilityEdgePlanner
                 var savedWalk = isSurvivalMandatory
                     ? MathF.Max(walkDist, dispDist)
                     : MathF.Max(0f, walkDist - evalMoveCostOverride);
-                var savedGcds = EstimateEvadeSavedGcds(in walkResult, in combatValue, landing, savedWalk, dashDurSec, speed, effectiveGcdSec, isSurvivalMandatory);
+                if (!isSurvivalMandatory
+                    && opt.TargetMode != MobilityEdgeTargetMode.AnchorReturn
+                    && !walkViolatesHard
+                    && !walkDamagesOutput
+                    && savedWalk < EvadeMinSavedWalkYalms)
+                {
+                    continue;
+                }
+                var savedGcds = meleeEscape || stackDash
+                    ? EstimateMeleeDowntimeSaved(in combatValue, startPos, walkResult.TargetPoint, walkDist, speed,
+                        actDelay + MathF.Max(dashDurSec, animLock), effectiveGcdSec)
+                    : EstimateEvadeSavedGcds(in walkResult, in combatValue, landing, savedWalk, dashDurSec, speed, effectiveGcdSec, isSurvivalMandatory);
+                if (stackDash && !MobilityEdgeOption.CanMaintainMelee(in combatValue, landing))
+                    savedGcds = 0f;
+                if (meleeEscape && walkDist < EvadeTargetAllyMinWalkDistanceYalms && savedGcds <= 0f)
+                    continue;
 
                 bestScore = totalScore;
                 bestMinSdf = landingMinSdf;
@@ -259,6 +355,7 @@ internal static class MobilityEdgePlanner
                     RequiredPreFacingRad = preFacingRad,
                     RequiresPreFacing = reqFacing,
                     TargetEntityId = opt.TargetEntityId,
+                    StackTargetId = stackDash ? opt.StackTargetId : 0UL,
                     ExecuteAtSec = nowSec,
                     NetSavedWalkYalms = savedWalk,
                     NetSavedGcds = savedGcds,
@@ -304,14 +401,19 @@ internal static class MobilityEdgePlanner
         // B. 当前脚下/近战环被即将结算的钢铁 AOE 覆盖，玩家停在或退向圈外安全缘 -> 规划在余波结束时刻立刻突进返场 (ExecuteAtSec = aoe.EndSec + 0.08s)。
         var selfDistToBoss = Vector2.Distance(player.Position, bossPos);
         var selfOutOfRange = selfDistToBoss > meleeMaxR + 0.5f;
-        var anchorPos = walkResult.PlanNeedsMove && !combatValue.IsWithinAttackRange(walkResult.TargetPoint)
-            ? walkResult.TargetPoint
-            : player.Position;
-        var anchorReadySec = walkResult.PlanNeedsMove && !combatValue.IsWithinAttackRange(walkResult.TargetPoint)
-            ? nowSec + MathF.Max(0f, walkResult.EstimatedTravelSec)
-            : nowSec;
+        var useWalkTarget = walkResult.PlanNeedsMove && !combatValue.IsWithinAttackRange(walkResult.TargetPoint);
+        var anchorPos = useWalkTarget ? walkResult.TargetPoint : player.Position;
+        var anchorReadySec = useWalkTarget ? nowSec + MathF.Max(0f, walkResult.EstimatedTravelSec) : nowSec;
+        var anchorDepartOffsetSec = float.PositiveInfinity;
+        var hasAnchor = true;
+        if (walkResult.HasSippWait)
+        {
+            // 路径终点在危险消退后才可到达，返场位移从此前的等待点起步。
+            anchorPos = walkResult.WaitPoint;
+            hasAnchor = TryGetWaitWindow(ws, player.Position, anchorPos, speed, nowSec, out anchorReadySec, out anchorDepartOffsetSec);
+        }
         var anchorDistToBoss = Vector2.Distance(anchorPos, bossPos);
-        var anchorOutOfRange = anchorDistToBoss > meleeMaxR + 0.5f;
+        var anchorOutOfRange = hasAnchor && anchorDistToBoss > meleeMaxR + 0.5f;
 
         if (!selfOutOfRange && !anchorOutOfRange)
             return false;
@@ -342,6 +444,15 @@ internal static class MobilityEdgePlanner
                     continue;
 
                 var tExec = MathF.Max(anchorReadySec, h.EndSec + MultiWaveLookahead.AftermathClearanceBufferSec);
+                // 路径记录的是相对时间且经 SIPP 时间步长量化；仅在等待点不可走或实际等待期间不安全时才拒绝延迟返场。
+                if (walkResult.HasSippWait && !domain.ContainsWalkable(anchorPos, tExec))
+                    continue;
+                if (walkResult.HasSippWait && tExec - nowSec > anchorDepartOffsetSec + 1e-3f)
+                {
+                    var waitSafe = EvaluateHorizonMinSdfLocal(ws, anchorPos, anchorReadySec, tExec - anchorReadySec, in cfg);
+                    if (float.IsNaN(waitSafe) || waitSafe < 0f)
+                        continue;
+                }
                 var dup = false;
                 for (var k = 0; k < execCount; k++)
                 {
@@ -385,7 +496,7 @@ internal static class MobilityEdgePlanner
             for (var oi = 0; oi < options.Count; oi++)
             {
                 var opt = options[oi];
-                if (!opt.IsValid || opt.IsSurvivalOnly)
+                if (!opt.IsValid || opt.IsSurvivalOnly || opt.IsEnemyBackstep)
                     continue;
                 if ((opt.UsageFlags & (MobilityEdgeUsageFlags.ReEngage | MobilityEdgeUsageFlags.AnchorReturn)) == 0)
                     continue;
@@ -431,6 +542,7 @@ internal static class MobilityEdgePlanner
                     if (!ValidateDisplacementKinematics(
                         ws, in domain, launchPos, landing, in opt, execSec, earliestThreatSec: float.PositiveInfinity, in cfg,
                         checkBeforeEarliestThreat: false,
+                        isSurvivalMandatory: false,
                         out var landSec, out var dashDurSec, out var landingMinSdf))
                     {
                         continue;
@@ -479,6 +591,55 @@ internal static class MobilityEdgePlanner
         return found;
     }
 
+    private static bool TryGetWaitWindow(
+        SolverWorkspace ws, Vector2 start, Vector2 waitPoint, float speed, float nowSec,
+        out float readySec, out float departOffsetSec)
+    {
+        readySec = nowSec;
+        departOffsetSec = 0f;
+        for (var i = 0; i < ws.WaypointCount; i++)
+        {
+            var point = ws.Waypoints[i];
+            var arrival = ws.WaypointArriveTimes[i];
+            var departure = ws.WaypointDepartTimes[i];
+            // 与生成轨迹时采用的最短步行时间保持一致。
+            readySec = MathF.Max(readySec + Vector2.Distance(start, point) / speed, nowSec + arrival);
+            if (departure - arrival > 0.05f || ws.WaypointModes[i] == TrajectoryMoveMode.Wait)
+            {
+                departOffsetSec = departure;
+                return point == waitPoint && float.IsFinite(departOffsetSec) && readySec <= nowSec + departOffsetSec + 1e-3f;
+            }
+            start = point;
+        }
+        return false;
+    }
+
+    private static bool MeetsDashDeadlines(
+        in SolverPlayerState player, Vector2 landing, float nowSec, float actDelay, float dashDurationSec,
+        MobilityEdgeKinematics kinematics,
+        in GoalSpec legacyGoal, in HardConstraintBuffer hardConstraints, bool useLayeredObjective)
+    {
+        // Each timed goal can resolve at a different point along the dash.
+        var count = useLayeredObjective ? hardConstraints.Count : 1;
+        for (var i = 0; i < count; i++)
+        {
+            var goal = useLayeredObjective ? hardConstraints[i].Goal : legacyGoal;
+            if (goal.Kind == GoalKind.None || !float.IsFinite(goal.DeadlineSec)
+                || goal.DeadlineSec <= 0f || goal.DeadlineSec <= nowSec)
+                continue;
+
+            var elapsed = goal.DeadlineSec - nowSec - actDelay;
+            if (elapsed > dashDurationSec)
+                continue;
+            var fraction = kinematics == MobilityEdgeKinematics.Blink
+                ? (elapsed >= dashDurationSec ? 1f : 0f)
+                : Math.Clamp(elapsed / dashDurationSec, 0f, 1f);
+            if (!goal.IsSatisfiedAt(Vector2.Lerp(player.Position, landing, fraction), player.HasActiveStationAnchor))
+                return false;
+        }
+        return true;
+    }
+
     private static bool ValidateDisplacementKinematics(
         SolverWorkspace ws,
         in WalkableDomain domain,
@@ -489,54 +650,74 @@ internal static class MobilityEdgePlanner
         float earliestThreatSec,
         in SolverConfig cfg,
         bool checkBeforeEarliestThreat,
+        bool isSurvivalMandatory,
         out float landSec,
         out float dashDurationSec,
         out float landingMinSdf)
     {
         landSec = execSec;
-        dashDurationSec = BlinkDurationSec;
+        dashDurationSec = MobilityTransitModel.BlinkDurationSec;
         landingMinSdf = float.NegativeInfinity;
 
         if (!float.IsFinite(landing.X) || !float.IsFinite(landing.Y))
             return false;
 
         var dist = Vector2.Distance(startPos, landing);
-        if (!IsWithinOptionRange(in opt, dist))
+        // 对目标施放的动作已按实体距离检查过射程。
+        if (opt.TargetMode is not (MobilityEdgeTargetMode.TargetEnemy or MobilityEdgeTargetMode.TargetAlly)
+            && !opt.IsWithinRange(dist))
             return false;
 
         var actDelay = MathF.Max(0f, opt.ActivationDelaySec);
         var dashStartSec = execSec + actDelay;
-        dashDurationSec = opt.KinematicsKind == MobilityEdgeKinematics.Blink
-            ? BlinkDurationSec
-            : Math.Clamp(dist / SlideDashSpeedYps, 0.12f, 0.45f);
+        dashDurationSec = MobilityTransitModel.ComputeTransitDurationSec(dist, opt.KinematicsKind == MobilityEdgeKinematics.Blink);
         landSec = dashStartSec + dashDurationSec;
 
         if (checkBeforeEarliestThreat
             && float.IsFinite(earliestThreatSec)
-            && earliestThreatSec > execSec + 0.05f
-            && landSec > earliestThreatSec - cfg.SnapshotCushionSec + 0.02f)
+            && earliestThreatSec > execSec + 0.05f)
         {
-            return false;
+            if (isSurvivalMandatory)
+            {
+                // 生存必选救命位移允许在快照缓冲窗内起跳：Blink 须在真实生效时刻前落地，SlideDash 须在生效前起步并由下方连续线段复核在 h.StartSec 前脱出。
+                var survivalArrivalSec = opt.KinematicsKind == MobilityEdgeKinematics.Blink ? landSec : dashStartSec;
+                if (survivalArrivalSec > earliestThreatSec)
+                    return false;
+            }
+            else if (landSec > earliestThreatSec - cfg.SnapshotCushionSec + 0.02f)
+            {
+                return false;
+            }
         }
 
         // 1. 落点必须位于可行走台面内（禁止跳入空洞或死亡墙外）；
-        //    纯瞬移允许越过断崖落到孤岛实体地面；地面滑步必须同时满足已证实物理地面与步行连通（绝不盲冲入 Unknown 虚空）。
+        //    纯瞬移允许越过断崖落到孤岛实体地面（无界模式下 GroundTarget Blink 须为已证实物理地面，防盲跳虚空）；
+        //    地面滑步必须同时满足已证实物理地面与步行连通（绝不盲冲入 Unknown 虚空）。
+        var requireConfirmedBlinkFloor = opt.KinematicsKind == MobilityEdgeKinematics.Blink
+            && opt.TargetMode == MobilityEdgeTargetMode.GroundTarget
+            && domain.Arena.IsUnbounded
+            && domain.LearnedDeathwall.IsUnbounded
+            && domain.FloorGrid is { HasData: true };
         var landingOk = opt.KinematicsKind == MobilityEdgeKinematics.Blink
-            ? domain.ContainsLandingFloor(landing, landSec)
+            ? (requireConfirmedBlinkFloor
+                ? domain.ContainsConfirmedLandingFloor(landing, landSec)
+                : domain.ContainsLandingFloor(landing, landSec))
             : domain.ContainsConfirmedSlideLanding(landing, landSec);
         if (!landingOk)
             return false;
 
-        // 2. 落点在驻留/威胁视界内必须严格安全（AnchorReturn / 非紧急避险必须对齐 L0HorizonSafeSec，
-        //    避免玩家在魔纹外安全站位时 evalHorizon 塌缩至 1.5s 而跳入 2-6s 后结算的 Boss 机制）。
-        var minSafeHorizon = opt.TargetMode == MobilityEdgeTargetMode.AnchorReturn
+        // 2. 落点在驻留/威胁视界内必须严格安全（对齐 MobilityFsmSystem）：
+        //    非生存必选或 AnchorReturn 使用 L0HorizonSafeSec；仅生存必选非 AnchorReturn 保持约 1.5s 短视界。
+        var minSafeHorizon = !isSurvivalMandatory || opt.TargetMode == MobilityEdgeTargetMode.AnchorReturn
             ? MathF.Max(cfg.L0MinDwellSec, cfg.L0HorizonSafeSec)
             : MathF.Max(0.8f, cfg.L0MinDwellSec);
         var evalHorizon = float.IsFinite(earliestThreatSec) && earliestThreatSec > landSec
             ? MathF.Max(minSafeHorizon, (earliestThreatSec - landSec) + 0.1f)
             : minSafeHorizon;
         var horizonEndOk = opt.KinematicsKind == MobilityEdgeKinematics.Blink
-            ? domain.ContainsLandingFloor(landing, landSec + evalHorizon)
+            ? (requireConfirmedBlinkFloor
+                ? domain.ContainsConfirmedLandingFloor(landing, landSec + evalHorizon)
+                : domain.ContainsLandingFloor(landing, landSec + evalHorizon))
             : domain.ContainsConfirmedSlideLanding(landing, landSec + evalHorizon);
         if (!horizonEndOk)
             return false;
@@ -545,12 +726,20 @@ internal static class MobilityEdgePlanner
             return false;
 
         // 3. 运动学路径安全区分：
-        //    - Blink：允许跨越中间致命危险与空洞，仅校验落点（含当前与未来生效威胁）；
-        //    - SlideDash：必须校验起止整条线段不穿越致命威胁（含 ws.Hazards 与 ws.FutureHazards）、空洞或死亡墙。
+        //    - Blink：允许跨越普通地火与空洞，仅额外检查穿越时生效的屏障；
+        //    - SlideDash：必须校验起止整条线段不穿越致命威胁（含 ws.Hazards 与 ws.FutureHazards）、空洞或死亡墙，
+        //      并允许途中跨入延迟快照缓冲窗的单调逃生冲刺。
+        if (opt.KinematicsKind == MobilityEdgeKinematics.Blink)
+            return BlinkBarrier.IsPathClear(ws.ActiveHazards, ws.ActiveFutureHazards, startPos, landing,
+                dashStartSec, landSec, cfg.SafetyMarginYalms);
+
         if (opt.KinematicsKind == MobilityEdgeKinematics.SlideDash)
         {
-            if (!AnalyticRefiner.IsSegmentClear(ws, in domain, startPos, landing, dashStartSec, landSec, in cfg))
+            if (!AnalyticRefiner.IsSegmentClear(ws, in domain, startPos, landing, dashStartSec, landSec, in cfg,
+                    allowDelayedSnapshotEscape: true, slideDurationSec: dashDurationSec))
+            {
                 return false;
+            }
             if (ws.ActiveFutureHazardCount > 0
                 && !IsSegmentClearOfFutureHazards(ws, startPos, landing, dashStartSec, landSec, in cfg))
             {
@@ -561,7 +750,7 @@ internal static class MobilityEdgePlanner
         return true;
     }
 
-    private static bool IsSegmentClearOfFutureHazards(
+    internal static bool IsSegmentClearOfFutureHazards(
         SolverWorkspace ws,
         Vector2 a,
         Vector2 b,
@@ -580,21 +769,56 @@ internal static class MobilityEdgePlanner
         var steps = Math.Clamp((int)MathF.Ceiling(dist / 0.35f), 2, 128);
 
         var startOccupiedMask = 0U;
+        var startRawOutsideMask = 0U;
         Span<float> startOccSdf = stackalloc float[SolverWorkspace.MaxFutureHazards];
         Span<float> prevOccSdf = stackalloc float[SolverWorkspace.MaxFutureHazards];
+        var duration = endTimeSec - startTimeSec;
         for (var i = 0; i < count; i++)
         {
             ref readonly var h = ref ws.FutureHazards[i];
             if (h.Kind == HazardKind.KnockbackPreImage || h.DangerWeight <= 0f)
                 continue;
-            if (h.EndSec <= startTimeSec || h.StartSec - cfg.SnapshotCushionSec > startTimeSec)
+            if (h.EndSec <= startTimeSec || h.StartSec - cfg.SnapshotCushionSec > endTimeSec)
                 continue;
-            var sdf0 = h.SignedDistanceAt(a, startTimeSec) - cfg.SafetyMarginYalms;
-            if (sdf0 < ClearThreshold)
+
+            var activeAtStart = h.StartSec - cfg.SnapshotCushionSec <= startTimeSec;
+            var rawSdf0 = activeAtStart ? h.SignedDistanceAt(a, startTimeSec) : float.PositiveInfinity;
+            var sdf0 = rawSdf0 - cfg.SafetyMarginYalms;
+            if (activeAtStart && sdf0 < ClearThreshold)
             {
-                startOccupiedMask |= 1U << i;
+                var bit = 1U << i;
+                startOccupiedMask |= bit;
+                if (rawSdf0 >= 0f)
+                    startRawOutsideMask |= bit;
                 startOccSdf[i] = sdf0;
                 prevOccSdf[i] = sdf0;
+            }
+
+            if (!h.IsMovingOrRotating)
+            {
+                var subA = a;
+                var subB = b;
+                if (duration > 1e-4f)
+                {
+                    var activeStart = MathF.Max(startTimeSec, h.StartSec - cfg.SnapshotCushionSec);
+                    var activeEnd = MathF.Min(endTimeSec, h.EndSec);
+                    if (activeEnd < activeStart)
+                        continue;
+                    subA = Vector2.Lerp(a, b, Math.Clamp((activeStart - startTimeSec) / duration, 0f, 1f));
+                    subB = Vector2.Lerp(a, b, Math.Clamp((activeEnd - startTimeSec) / duration, 0f, 1f));
+                }
+
+                var bit = 1U << i;
+                if ((startOccupiedMask & bit) == 0U)
+                {
+                    if (HazardSegmentGeometry.ComputeMinSignedDistance(in h, subA, subB) - cfg.SafetyMarginYalms < ClearThreshold)
+                        return false;
+                }
+                else if ((startRawOutsideMask & bit) != 0U)
+                {
+                    if (HazardSegmentGeometry.ComputeMinSignedDistance(in h, subA, subB) < 0f)
+                        return false;
+                }
             }
         }
 
@@ -644,24 +868,6 @@ internal static class MobilityEdgePlanner
         return true;
     }
 
-    private static bool IsWithinOptionRange(in MobilityEdgeOption opt, float dist)
-    {
-        if (opt.TargetMode is MobilityEdgeTargetMode.SelfForward or MobilityEdgeTargetMode.SelfBackward)
-        {
-            var fixedDist = opt.FixedDistanceYalms > 0f ? opt.FixedDistanceYalms : opt.MaxRangeYalms;
-            return fixedDist > 0.25f && MathF.Abs(dist - fixedDist) <= 0.15f;
-        }
-
-        if (opt.MinRangeYalms > 0f && dist < opt.MinRangeYalms - 0.05f)
-            return false;
-
-        var maxR = opt.MaxRangeYalms > 0f ? opt.MaxRangeYalms : 25.0f;
-        if (opt.TargetMode == MobilityEdgeTargetMode.TargetEnemy && opt.TargetHitboxRadiusYalms > 0f)
-            maxR += opt.TargetHitboxRadiusYalms;
-
-        return dist <= maxR + 0.05f;
-    }
-
     private static int EmitEvadeCandidatesForOption(
         SolverWorkspace ws,
         in WalkableDomain domain,
@@ -678,13 +884,14 @@ internal static class MobilityEdgePlanner
         var count = 0;
         switch (opt.TargetMode)
         {
-            case MobilityEdgeTargetMode.TargetAlly:
             case MobilityEdgeTargetMode.AnchorReturn:
                 AddUnique(dest, ref count, opt.FixedTargetPosXZ);
                 break;
 
+            case MobilityEdgeTargetMode.TargetAlly:
             case MobilityEdgeTargetMode.TargetEnemy:
-                AddUnique(dest, ref count, ComputeEnemyGapCloseLanding(startPos, opt.FixedTargetPosXZ, opt.TargetHitboxRadiusYalms));
+                if (opt.TryGetTargetLanding(startPos, out var landing))
+                    AddUnique(dest, ref count, landing);
                 break;
 
             case MobilityEdgeTargetMode.SelfForward:
@@ -773,12 +980,9 @@ internal static class MobilityEdgePlanner
         switch (opt.TargetMode)
         {
             case MobilityEdgeTargetMode.TargetEnemy:
-            {
-                var targetCenter = opt.FixedTargetPosXZ.LengthSquared() > 1e-6f ? opt.FixedTargetPosXZ : bossPos;
-                var hitbox = opt.TargetHitboxRadiusYalms > 0f ? opt.TargetHitboxRadiusYalms : combatValue.TargetHitboxRadiusYalms;
-                AddUnique(dest, ref count, ComputeEnemyGapCloseLanding(launchPos, targetCenter, hitbox));
+                if (opt.TryGetTargetLanding(launchPos, out var landing))
+                    AddUnique(dest, ref count, landing);
                 break;
-            }
 
             case MobilityEdgeTargetMode.AnchorReturn:
                 AddUnique(dest, ref count, opt.FixedTargetPosXZ);
@@ -821,17 +1025,6 @@ internal static class MobilityEdgePlanner
             }
         }
         return count;
-    }
-
-    private static Vector2 ComputeEnemyGapCloseLanding(Vector2 startPos, Vector2 enemyCenter, float hitboxRadius)
-    {
-        if (hitboxRadius <= 0.25f)
-            return enemyCenter;
-        var toStart = startPos - enemyCenter;
-        var dist = toStart.Length();
-        if (dist <= hitboxRadius)
-            return enemyCenter;
-        return enemyCenter + ((toStart / dist) * (hitboxRadius * 0.85f));
     }
 
     private static void ComputePreFacing(
@@ -896,6 +1089,15 @@ internal static class MobilityEdgePlanner
 
         combatValueCostOut = cvCost;
         return hardPenalty + cvCost;
+    }
+
+    private static float EstimateMeleeDowntimeSaved(in CombatValueField combat, Vector2 start, Vector2 walkEnd,
+        float walkDistance, float speed, float dashLockSec, float gcdSec)
+    {
+        // Only count travel that must be outside melee reach, even on a detour.
+        var farthest = MathF.Max(Vector2.Distance(start, combat.TargetPositionXZ), Vector2.Distance(walkEnd, combat.TargetPositionXZ));
+        var outOfReach = MathF.Min(walkDistance, farthest - combat.EffectiveMaxAttackRangeYalms);
+        return MathF.Max(0f, outOfReach / speed - dashLockSec) / gcdSec;
     }
 
     private static float EstimateEvadeSavedGcds(
@@ -1025,5 +1227,19 @@ internal static class MobilityEdgePlanner
                 return;
         }
         dest[count++] = pt;
+    }
+
+    private static float ComputeHardConstraintViolationPenalty(
+        in GoalSpec legacyGoal,
+        in HardConstraintBuffer hardConstraints,
+        bool useLayeredObjective,
+        Vector2 pos,
+        float evalSec)
+    {
+        if (useLayeredObjective)
+            return hardConstraints.EvaluatePenalty(pos, inActiveStationAnchor: false, evalSec);
+        if (legacyGoal.Kind == GoalKind.None || legacyGoal.IsSatisfiedAt(pos, inActiveStationAnchor: false))
+            return 0f;
+        return legacyGoal.ComputeRangePenalty(pos) + legacyGoal.ComputePositionalPenalty(pos);
     }
 }

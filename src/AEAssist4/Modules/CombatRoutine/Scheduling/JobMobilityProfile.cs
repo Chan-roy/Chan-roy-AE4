@@ -1,5 +1,7 @@
 using AEAssist4.CombatRoutine.Contracts;
+using AEAssist4.Jobs.Beastmaster;
 using AEAssist4.Jobs;
+using AEAssist4.Jobs.Dancer;
 
 namespace AEAssist4.CombatRoutine;
 
@@ -128,6 +130,25 @@ public static class JobMobilityProfile
             Usage: MobilityUsageFlags.ReEngage | MobilityUsageFlags.Evade,
             EnhancedChargesLevel: 88,
             EnhancedMaxCharges: 3),
+        new(
+            ActionId: 25753u,
+            Job: JobId.Warrior,
+            AsciiName: "Primal Rend",
+            UnlockLevel: 90,
+            RecastMs: 2_500,
+            BaseMaxCharges: 1,
+            CastRangeYalms: 20f,
+            TravelDistanceYalms: 20f,
+            IsFixedDistance: false,
+            TargetMode: MobilityTargetMode.TargetEnemy,
+            Kinematics: MobilityKinematicsKind.SlideDash,
+            AnimationLockMs: 1_150,
+            DealsDamage: true,
+            BasePotency: 700,
+            Tier: MobilityTier.Tier2Damaging,
+            Usage: MobilityUsageFlags.ReEngage,
+            IsGcd: true,
+            RequiredStatusId: 2624u),
     ];
 
     // 7.x 暗影步为零威力高仇恨目标突进；归入 Tier 1（常规保留 1 层充能防抽干返场/乱仇恨）。
@@ -465,7 +486,7 @@ public static class JobMobilityProfile
             UnlockLevel: 15,
             RecastMs: 30_000,
             BaseMaxCharges: 1,
-            CastRangeYalms: 5f,
+            CastRangeYalms: 15f,
             TravelDistanceYalms: 10f,
             IsFixedDistance: true,
             TargetMode: MobilityTargetMode.TargetEnemy,
@@ -481,12 +502,12 @@ public static class JobMobilityProfile
     private static readonly JobMobilityAbilitySpec[] DancerAbilities =
     [
         new(
-            ActionId: 16010u,
+            ActionId: DancerJobFacts.EnAvantId,
             Job: JobId.Dancer,
             AsciiName: "En Avant",
-            UnlockLevel: 50,
+            UnlockLevel: DancerJobFacts.EnAvantLevel,
             RecastMs: 30_000,
-            BaseMaxCharges: 2,
+            BaseMaxCharges: 1,
             CastRangeYalms: 0f,
             TravelDistanceYalms: 10f,
             IsFixedDistance: true,
@@ -497,7 +518,7 @@ public static class JobMobilityProfile
             BasePotency: 0,
             Tier: MobilityTier.Tier0PureUtility,
             Usage: MobilityUsageFlags.Evade | MobilityUsageFlags.ReEngage,
-            EnhancedChargesLevel: 78,
+            EnhancedChargesLevel: DancerJobFacts.EnAvantThreeChargesLevel,
             EnhancedMaxCharges: 3,
             RequiresPreFacing: true,
             AllowManualClipGcd: true),
@@ -534,7 +555,7 @@ public static class JobMobilityProfile
             ActionId: 24295u,
             Job: JobId.Sage,
             AsciiName: "Icarus",
-            UnlockLevel: 45,
+            UnlockLevel: 40,
             RecastMs: 45_000,
             BaseMaxCharges: 1,
             CastRangeYalms: 25f,
@@ -702,7 +723,7 @@ public static class JobMobilityProfile
             Usage: MobilityUsageFlags.Evade,
             CastTimeMs: 1_000,
             IsGcd: true,
-            RequiredMpCost: 300u),
+            RequiredMpCost: 200u),
         new(
             ActionId: 18325u,
             Job: JobId.BlueMage,
@@ -720,8 +741,99 @@ public static class JobMobilityProfile
             BasePotency: 300,
             Tier: MobilityTier.Tier2Damaging,
             Usage: MobilityUsageFlags.ReEngage,
-            SharedRecastGroup: 7),
+            SharedRecastGroup: 7,
+            RequiredMpCost: 300u),
+        new(
+            ActionId: 11389u,
+            Job: JobId.BlueMage,
+            AsciiName: "Flying Frenzy",
+            UnlockLevel: 1,
+            RecastMs: 2_500,
+            BaseMaxCharges: 1,
+            CastRangeYalms: 20f,
+            TravelDistanceYalms: 20f,
+            IsFixedDistance: false,
+            TargetMode: MobilityTargetMode.TargetEnemy,
+            Kinematics: MobilityKinematicsKind.SlideDash,
+            AnimationLockMs: 800,
+            DealsDamage: true,
+            BasePotency: 150,
+            Tier: MobilityTier.Tier2Damaging,
+            Usage: MobilityUsageFlags.ReEngage,
+            CastTimeMs: 1_000,
+            IsGcd: true,
+            RequiredMpCost: 200u),
     ];
+
+    private static readonly JobMobilityAbilitySpec[] BeastmasterAbilities =
+    [
+        new(
+            ActionId: 44893u,
+            Job: JobId.Beastmaster,
+            AsciiName: "Shield Charge",
+            UnlockLevel: 24,
+            RecastMs: 60_000,
+            BaseMaxCharges: 1,
+            CastRangeYalms: 20f,
+            TravelDistanceYalms: 20f,
+            IsFixedDistance: false,
+            TargetMode: MobilityTargetMode.TargetEnemy,
+            Kinematics: MobilityKinematicsKind.SlideDash,
+            AnimationLockMs: 800,
+            DealsDamage: true,
+            BasePotency: 150,
+            Tier: MobilityTier.Tier2Damaging,
+            Usage: MobilityUsageFlags.ReEngage | MobilityUsageFlags.Evade),
+        new(
+            ActionId: 44930u,
+            Job: JobId.Beastmaster,
+            AsciiName: "Brutal Rage",
+            UnlockLevel: BeastmasterJobFacts.MaxLevel,
+            RecastMs: BeastmasterJobFacts.InstinctualRecastMs,
+            BaseMaxCharges: 1,
+            CastRangeYalms: BeastmasterJobFacts.UpgradedInstinctualRange,
+            TravelDistanceYalms: BeastmasterJobFacts.UpgradedInstinctualRange,
+            IsFixedDistance: false,
+            TargetMode: MobilityTargetMode.TargetEnemy,
+            Kinematics: MobilityKinematicsKind.SlideDash,
+            AnimationLockMs: 800,
+            DealsDamage: true,
+            BasePotency: BeastmasterJobFacts.UpgradedInstinctualPotency,
+            Tier: MobilityTier.Tier2Damaging,
+            Usage: MobilityUsageFlags.ReEngage,
+            IsGcd: true,
+            SharedRecastGroup: BeastmasterJobFacts.InstinctualRecastGroup,
+            RequiredGaugeCost: BeastmasterJobFacts.TpCap),
+        new(
+            ActionId: 44931u,
+            Job: JobId.Beastmaster,
+            AsciiName: "Hawkish Talons",
+            UnlockLevel: BeastmasterJobFacts.MaxLevel,
+            RecastMs: BeastmasterJobFacts.InstinctualRecastMs,
+            BaseMaxCharges: 1,
+            CastRangeYalms: BeastmasterJobFacts.UpgradedInstinctualRange,
+            TravelDistanceYalms: BeastmasterJobFacts.UpgradedInstinctualRange,
+            IsFixedDistance: false,
+            TargetMode: MobilityTargetMode.TargetEnemy,
+            Kinematics: MobilityKinematicsKind.SlideDash,
+            AnimationLockMs: 800,
+            DealsDamage: true,
+            BasePotency: BeastmasterJobFacts.UpgradedInstinctualPotency,
+            Tier: MobilityTier.Tier2Damaging,
+            Usage: MobilityUsageFlags.ReEngage,
+            IsGcd: true,
+            SharedRecastGroup: BeastmasterJobFacts.InstinctualRecastGroup,
+            RequiredGaugeCost: BeastmasterJobFacts.TpCap),
+    ];
+
+    /// <summary>解析玩家生效等级：等级同步时按同步等级封顶，避免按未同步等级误判技能解锁与充能上限。</summary>
+    internal static byte EffectivePlayerLevel(in CombatFrame frame, byte fallback = 100)
+    {
+        var raw = frame.Player.Level;
+        if (frame.Encounter.IsLevelSynced == true && frame.Encounter.SyncedLevel is > 0 and var synced)
+            return raw is > 0 ? Math.Min(raw.Value, synced) : synced;
+        return raw ?? fallback;
+    }
 
     /// <summary>全部 21 个标准 PvE 战斗职业列表（零堆分配只读切片）。</summary>
     public static ReadOnlySpan<JobId> StandardPvEJobs => StandardPvEJobList;
@@ -763,7 +875,8 @@ public static class JobMobilityProfile
         JobId.Pictomancer => PictomancerAbilities,
         JobId.Sage => SageAbilities,
         JobId.BlueMage => BlueMageAbilities,
-        // 机工士、学者、占星术士、驯兽师无原生位移技能（仅使用通用冲刺）。
+        JobId.Beastmaster => BeastmasterAbilities,
+        // 机工士、学者、占星术士无原生位移技能（仅使用通用冲刺）。
         _ => ReadOnlySpan<JobMobilityAbilitySpec>.Empty,
     };
 
@@ -793,6 +906,9 @@ public static class JobMobilityProfile
                 return true;
             case 7386u:
                 spec = WarriorAbilities[0];
+                return true;
+            case 25753u:
+                spec = WarriorAbilities[1];
                 return true;
             case 36926u:
                 spec = DarkKnightAbilities[0];
@@ -874,6 +990,18 @@ public static class JobMobilityProfile
                 return true;
             case 18325u:
                 spec = BlueMageAbilities[1];
+                return true;
+            case 11389u:
+                spec = BlueMageAbilities[2];
+                return true;
+            case 44893u:
+                spec = BeastmasterAbilities[0];
+                return true;
+            case 44930u:
+                spec = BeastmasterAbilities[1];
+                return true;
+            case 44931u:
+                spec = BeastmasterAbilities[2];
                 return true;
             default:
                 spec = default;
@@ -981,7 +1109,7 @@ public static class JobMobilityProfile
         if (abilities.IsEmpty)
             return 0;
 
-        var playerLevel = frame.Player.Level ?? 100;
+        var playerLevel = EffectivePlayerLevel(in frame, 100);
         var nowMs = frame.Header.SampledAtMs;
         var playerId = frame.Player.ObjectId;
         var actionStates = frame.ActionStates.Span;
@@ -1010,7 +1138,10 @@ public static class JobMobilityProfile
             HasLifeOfTheDragon: hasLifeOfTheDragon,
             SamuraiKenki: samuraiKenki,
             CurrentMp: currentMp,
-            PlayerIsMoving: isMoving);
+            PlayerIsMoving: isMoving)
+        {
+            BeastmasterTp = frame.JobGauge?.Beastmaster?.TpGauge ?? 0
+        };
 
         var count = 0;
         for (var i = 0; i < abilities.Length; i++)
@@ -1208,6 +1339,9 @@ public static class JobMobilityProfile
             return false;
 
         if (spec.RequiredGaugeCost > 0 && spec.Job == JobId.Samurai && env.SamuraiKenki < spec.RequiredGaugeCost)
+            return false;
+
+        if (spec.Job == JobId.Beastmaster && env.BeastmasterTp < spec.RequiredGaugeCost)
             return false;
 
         if (spec.RequiresLifeOfTheDragon && !env.HasLifeOfTheDragon)

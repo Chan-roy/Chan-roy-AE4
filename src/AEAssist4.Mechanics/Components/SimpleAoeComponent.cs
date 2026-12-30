@@ -23,6 +23,8 @@ public sealed class SimpleAoeComponent : EncounterComponent
     public const int MaxActiveCasts = 32;
 
     private const int MaxFutureSteps = 2;
+    private const float DelayedEventCastStaleTimeoutSec = 6.0f;
+    private const float EventCastClearDedupWindowSec = 0.15f;
 
     private struct ActiveCast
     {
@@ -46,6 +48,10 @@ public sealed class SimpleAoeComponent : EncounterComponent
     private readonly float _delayAfterCastSec;
     private readonly float _staggerStepSec;
     private readonly uint _clearOnEventCastActionId;
+    private readonly int _maxCasts;
+    private readonly float _riskyWithSecondsLeft;
+    private readonly int _maxRisky;
+    private float _lastClearEventSec = float.NegativeInfinity;
 
     /// <summary>构造通用简单 AoE 组件。</summary>
     public SimpleAoeComponent(
@@ -64,7 +70,10 @@ public sealed class SimpleAoeComponent : EncounterComponent
         float delayAfterCastSec = 0f,
         float staggerStepSec = 0f,
         uint clearOnEventCastActionId = 0u,
-        bool followSourceActor = false)
+        bool followSourceActor = false,
+        int maxCasts = MaxActiveCasts,
+        float riskyWithSecondsLeft = 0f,
+        int maxRisky = MaxActiveCasts)
         : base(module)
     {
         ActionId = actionId;
@@ -82,6 +91,9 @@ public sealed class SimpleAoeComponent : EncounterComponent
         _staggerStepSec = MathF.Max(0f, staggerStepSec);
         _clearOnEventCastActionId = clearOnEventCastActionId;
         FollowSourceActor = followSourceActor;
+        _maxCasts = Math.Clamp(maxCasts, 1, MaxActiveCasts);
+        _riskyWithSecondsLeft = MathF.Max(0f, riskyWithSecondsLeft);
+        _maxRisky = Math.Clamp(maxRisky, 1, MaxActiveCasts);
     }
 
     /// <summary>触发动作 ID。</summary>
@@ -116,6 +128,7 @@ public sealed class SimpleAoeComponent : EncounterComponent
         _count = 0;
         _gateActiveCount = 0;
         _nextSeq = 1u;
+        _lastClearEventSec = float.NegativeInfinity;
     }
 
     /// <inheritdoc />
@@ -185,9 +198,41 @@ public sealed class SimpleAoeComponent : EncounterComponent
         if (cast.ActionId != ActionId || _clearOnEventCastActionId != 0u || _delayAfterCastSec > 0f)
             return;
 
+        RemoveCastsByCaster(caster.EntityId);
+    }
+
+    /// <inheritdoc />
+    public override void OnCastCancelled(in EncounterActor caster, in ActorCastInfo cast, float nowSec)
+    {
+        if (IsGateAction(cast.ActionId) && _gateActiveCount > 0)
+            _gateActiveCount--;
+
+        if (cast.ActionId != ActionId)
+            return;
+
+        RemoveCastsByCaster(caster.EntityId);
+    }
+
+    /// <inheritdoc />
+    public override void OnActorDeath(in EncounterActor actor, float nowSec) => RemoveNonDelayedCastsByCaster(actor.EntityId);
+
+    /// <inheritdoc />
+    public override void OnActorDestroyed(in EncounterActor actor, float nowSec) => RemoveNonDelayedCastsByCaster(actor.EntityId);
+
+    private void RemoveCastsByCaster(ulong casterId)
+    {
         for (var i = _count - 1; i >= 0; i--)
         {
-            if (!_casts[i].IsDelayedQueueItem && _casts[i].CasterId == caster.EntityId)
+            if (_casts[i].CasterId == casterId)
+                RemoveAt(i);
+        }
+    }
+
+    private void RemoveNonDelayedCastsByCaster(ulong casterId)
+    {
+        for (var i = _count - 1; i >= 0; i--)
+        {
+            if (!_casts[i].IsDelayedQueueItem && _casts[i].CasterId == casterId)
                 RemoveAt(i);
         }
     }
@@ -195,8 +240,14 @@ public sealed class SimpleAoeComponent : EncounterComponent
     /// <inheritdoc />
     public override void OnEventCast(in EncounterActor caster, in ActorCastInfo cast, float nowSec)
     {
-        if (_clearOnEventCastActionId != 0u && cast.ActionId == _clearOnEventCastActionId && _count > 0)
-            RemoveAt(0);
+        if (_clearOnEventCastActionId == 0u || cast.ActionId != _clearOnEventCastActionId || _count <= 0)
+            return;
+
+        // 同一波次多目标结算会产生同刻多条 ActionEffect；按短时间窗去重防止单波误弹多个队列项。
+        if (nowSec - _lastClearEventSec < EventCastClearDedupWindowSec)
+            return;
+        _lastClearEventSec = nowSec;
+        RemoveAt(0);
     }
 
     /// <inheritdoc />
@@ -226,7 +277,21 @@ public sealed class SimpleAoeComponent : EncounterComponent
                 }
             }
 
-            if (world.NowSec > c.EndSec + 0.15f && (!c.IsDelayedQueueItem || _clearOnEventCastActionId == 0u) && !stillCastingSame)
+            if (!c.IsDelayedQueueItem && hasLiveCaster && actor.IsDead)
+            {
+                RemoveAt(i);
+                continue;
+            }
+
+            if (c.IsDelayedQueueItem && _clearOnEventCastActionId != 0u)
+            {
+                if (world.NowSec > MathF.Max(c.EndSec, c.ActivateAtSec) + DelayedEventCastStaleTimeoutSec && !stillCastingSame)
+                {
+                    RemoveAt(i);
+                    continue;
+                }
+            }
+            else if (world.NowSec > c.EndSec + 0.15f && !stillCastingSame)
             {
                 RemoveAt(i);
                 continue;
@@ -254,7 +319,7 @@ public sealed class SimpleAoeComponent : EncounterComponent
             return;
 
         var earliestStartSec = float.PositiveInfinity;
-        if (_count > 1 && _staggerStepSec > 0f)
+        if (_count > 1)
         {
             for (var i = 0; i < _count; i++)
             {
@@ -264,9 +329,17 @@ public sealed class SimpleAoeComponent : EncounterComponent
         }
 
         var futureEmitted = 0;
-        for (var i = 0; i < _count; i++)
+        var emittedRisky = 0;
+        var emittedCount = Math.Min(_count, _maxCasts);
+        for (var i = 0; i < emittedCount; i++)
         {
             ref readonly var c = ref _casts[i];
+            var isWithinRiskyWindow = _riskyWithSecondsLeft <= 0f || (c.EndSec - world.NowSec) <= _riskyWithSecondsLeft;
+            var isRisky = isWithinRiskyWindow && emittedRisky < _maxRisky;
+            if (!isRisky)
+                continue;
+            emittedRisky++;
+
             var spec = Shape switch
             {
                 HazardShape.Circle => HazardSpec.Circle(c.OriginXZ, Param1, c.StartSec, c.EndSec, ownerEntityId: c.CasterId, id: c.HazardId, dangerWeight: DangerWeight, actionId: ActionId),
@@ -293,9 +366,9 @@ public sealed class SimpleAoeComponent : EncounterComponent
             sink.SubmitHazard(in spec);
 
             if (c.IsDelayedQueueItem
-                && _staggerStepSec > 0f
                 && futureEmitted < MaxFutureSteps
                 && c.EndSec > world.NowSec
+                && float.IsFinite(earliestStartSec)
                 && c.StartSec > earliestStartSec + 0.25f)
             {
                 sink.SubmitFutureHazard(in spec);

@@ -3,8 +3,10 @@ using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.CombatRoutine.Ui;
 using AEAssist4.Config;
 using AEAssist4.Framework.MemApi;
+using AEAssist4.Framework.Modules;
 using AEAssist4.Framework.OnlineData;
 using AEAssist4.Jobs;
+using AEAssist4.Jobs.BlackMage;
 using AEAssist4.Simulation;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
@@ -144,12 +146,14 @@ public sealed class CombatRoutineServiceWindowTests
 
         var forceCancelMechanic = false;
         var forceCancelAi = false;
-        var plugins = CreateBmrPlugins(() => forceCancelMechanic, () => forceCancelAi, () => 0, () => float.MaxValue);
+        var hints = new DelegateWorldHintsProvider((CombatFrame _) => new WorldHintsFrameOutput(
+            WorldHints: new WorldHints { IsAvailable = forceCancelMechanic || forceCancelAi },
+            ForceCancelCast: forceCancelMechanic || forceCancelAi));
         var config = new Configuration { Probe = new ProbeSettings { Enabled = false } };
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            actions, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
-            new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras));
+            actions, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras), worldHintsProvider: hints);
         service.IsEnabled = true;
 
         var dispatcher = new RecordingDispatcher();
@@ -207,8 +211,50 @@ public sealed class CombatRoutineServiceWindowTests
         }
     }
 
+    [Theory]
+    [InlineData(true, false, 0u, CastCancelReason.MechanicForceCancelCast)]
+    [InlineData(false, true, 0u, CastCancelReason.MechanicForceCancelCast)]
+    [InlineData(false, false, 3793u, CastCancelReason.ManualOrOther)]
+    public void DutyFlowSuppressionStillHonorsExplicitCastRestrictions(
+        bool forceCancel, bool pyretic, uint noCastingStatus, CastCancelReason expectedReason)
+    {
+        const uint actionId = 100u;
+        var world = new SimulatedCombatWorld();
+        world.Declare(SimulatedActionSpec.Gcd(actionId, castMs: 2_000));
+        var hints = new DelegateWorldHintsProvider((CombatFrame _) => new WorldHintsFrameOutput(
+            WorldHints: new WorldHints
+            {
+                IsAvailable = forceCancel || pyretic,
+                ImminentSpecialMode = pyretic ? WorldSpecialMode.Pyretic : WorldSpecialMode.None,
+            },
+            ForceCancelCast: forceCancel || pyretic,
+            SuppressActions: pyretic));
+        var config = new Configuration { Probe = new ProbeSettings { Enabled = false } };
+        var auras = CombatRoutineServiceStubs.Aura();
+        using var service = new CombatRoutineService(
+            world, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras), worldHintsProvider: hints);
+        service.IsEnabled = true;
+        service.SetExternalCombatSuppressed(true);
+        var dispatcher = new RecordingDispatcher();
+        Assert.True(world.TryUseAction(actionId, NativeActionKind.Action, ResolvedActionTarget.ForObjectId(world.Player.ObjectId)).Succeeded);
+        world.Advance(100);
+        Assert.Equal(actionId, world.CastingActionId);
+        if (noCastingStatus != 0)
+        {
+            service.NoCastingStatusRulesOverride = () => NoCastingStatusTable.Create([new(noCastingStatus, NoCastingStopMode.OnExpire)]);
+            world.SetStatuses([new StatusSnapshot(world.Player.ObjectId, noCastingStatus, world.Player.ObjectId, 1_000, 1)]);
+        }
+
+        service.ProcessFrame(CreateHotkeys(dispatcher), new TimelineInterpreter(), dispatcher);
+
+        Assert.True(service.IsExternalCombatSuppressed);
+        Assert.Equal(0u, world.CastingActionId);
+        Assert.Equal(expectedReason, service.Snapshot.Verdicts.LastCastCancel?.Reason);
+    }
+
     [Fact]
-    public void BossModPyreticSuppressesActionsDisablesAutoAttackAndResumesCleanly()
+    public void WorldPyreticSuppressesActionsDisablesAutoAttackAndResumesCleanly()
     {
         var world = new SimulatedCombatWorld();
         var castingActionId = 100u;
@@ -227,12 +273,23 @@ public sealed class CombatRoutineServiceWindowTests
         var forceCancelMechanic = false;
         var specialModeType = 1;
         var specialModeIn = 3.0f;
-        var plugins = CreateBmrPlugins(() => forceCancelMechanic, () => false, () => specialModeType, () => specialModeIn);
+        var hints = new DelegateWorldHintsProvider((CombatFrame _) =>
+        {
+            var suppress = specialModeType == 1 && specialModeIn <= 1.0f;
+            return new WorldHintsFrameOutput(
+                WorldHints: new WorldHints
+                {
+                    IsAvailable = suppress || forceCancelMechanic,
+                    ImminentSpecialMode = suppress ? WorldSpecialMode.Pyretic : WorldSpecialMode.None,
+                },
+                ForceCancelCast: forceCancelMechanic || suppress,
+                SuppressActions: suppress);
+        });
         var config = new Configuration { Probe = new ProbeSettings { Enabled = false } };
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            actions, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
-            new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras));
+            actions, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras), worldHintsProvider: hints);
         service.IsEnabled = true;
 
         var dispatcher = new RecordingDispatcher();
@@ -374,10 +431,9 @@ public sealed class CombatRoutineServiceWindowTests
             Probe = new ProbeSettings { Enabled = false },
             CombatRoutine = new CombatRoutineSettings { AutoAutos = true }
         };
-        var plugins = CreateBmrPlugins(() => false, () => false, () => 0, () => float.MaxValue);
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            actions, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
+            actions, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
             new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras))
         {
             NoCastingStatusRulesOverride = () => NoCastingStatusTable.Create([new(3793, NoCastingStopMode.OnExpire)])
@@ -462,7 +518,7 @@ public sealed class CombatRoutineServiceWindowTests
     [InlineData(JobId.Warrior, JobRole.Tank, 7548u, 2.0f, true, 2663u, 4_000L, false)]
     [InlineData(JobId.WhiteMage, JobRole.Healer, 7559u, 2.0f, true, 160u, 4_000L, false)]
     [InlineData(JobId.Warrior, JobRole.Tank, 7548u, 2.0f, true, 1209u, 1_500L, true)]
-    public void BossModKnockbackUsesRoleAntiKnockbackWhenEnabledAndNotAlreadyImmune(
+    public void WorldKnockbackUsesRoleAntiKnockbackWhenEnabledAndNotAlreadyImmune(
         JobId job, JobRole role, uint expectedActionId, float knockbackInSeconds,
         bool autoAntiKnockback, uint activeStatusId, long statusRemainingMs, bool expected)
     {
@@ -480,8 +536,11 @@ public sealed class CombatRoutineServiceWindowTests
             world.SetStatuses([new(world.Player.ObjectId, activeStatusId, world.Player.ObjectId, statusRemainingMs, 0)]);
 
         var kbIn = knockbackInSeconds;
-        var plugins = CreateBmrPlugins(() => false, () => false, () => 0, () => float.MaxValue,
-            predictedKnockback: () => kbIn);
+        var hints = new DelegateWorldHintsProvider((CombatFrame f) => new WorldHintsFrameOutput(
+            WorldHints: new WorldHints { IsAvailable = true },
+            KnockbackAtMs: float.IsFinite(kbIn) && kbIn >= 0f && kbIn < 30f
+                ? f.Header.SampledAtMs + (long)Math.Round(kbIn * 1000f)
+                : null));
         var config = new Configuration
         {
             Probe = new ProbeSettings { Enabled = false },
@@ -489,8 +548,8 @@ public sealed class CombatRoutineServiceWindowTests
         };
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            world, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
-            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras));
+            world, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras), worldHintsProvider: hints);
         service.IsEnabled = true;
 
         var dispatcher = new RecordingDispatcher();
@@ -519,7 +578,7 @@ public sealed class CombatRoutineServiceWindowTests
     }
 
     [Theory]
-    [InlineData(968u, true, null, false, true, null, false)] // BMR 在真实读条前提前预测
+    [InlineData(968u, true, null, false, true, null, false)] // 在真实读条前提前预测
     [InlineData(968u, true, 2f, true, true, null, false)]
     [InlineData(968u, true, null, true, true, null, false)]
     [InlineData(968u, true, 8f, true, true, null, true)]
@@ -555,8 +614,11 @@ public sealed class CombatRoutineServiceWindowTests
         world.DeclareRange([SimulatedActionSpec.Ogcd(7548, recastMs: 120_000, rangeYalms: 0) with { Level = 32 }]);
 
         var knockbackIn = float.MaxValue;
-        var plugins = CreateBmrPlugins(() => false, () => false, () => 0, () => float.MaxValue,
-            predictedKnockback: () => knockbackIn);
+        var hints = new DelegateWorldHintsProvider((CombatFrame f) => new WorldHintsFrameOutput(
+            WorldHints: new WorldHints { IsAvailable = knockbackIn < 30f },
+            KnockbackAtMs: float.IsFinite(knockbackIn) && knockbackIn >= 0f && knockbackIn < 30f
+                ? f.Header.SampledAtMs + (long)Math.Round(knockbackIn * 1000f)
+                : null));
         var config = new Configuration
         {
             Probe = new ProbeSettings { Enabled = false },
@@ -576,8 +638,8 @@ public sealed class CombatRoutineServiceWindowTests
         }
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            world, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
-            new EncounterTimelineLoader(), timelineService, new WorldProbe(config, world, auras));
+            world, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), timelineService, new WorldProbe(config, world, auras), worldHintsProvider: hints);
         service.IsEnabled = true;
 
         var dispatcher = new RecordingDispatcher();
@@ -698,52 +760,10 @@ public sealed class CombatRoutineServiceWindowTests
                 PressedKeys: new HashSet<int>(), Control: false, Shift: false, Alt: false)
         }, new HotkeyCapture());
 
-    private static IDalamudPluginInterface CreateBmrPlugins(Func<bool> forceCancelMechanic, Func<bool> forceCancelAi,
-        Func<int> specialModeType, Func<float> specialModeIn,
-        Func<float>? timelineKnockback = null, Func<float>? predictedKnockback = null,
-        Func<int>? forbiddenDirectionsCount = null, Func<float>? forbiddenDirectionsNextIn = null)
+    private sealed class DelegateWorldHintsProvider(Func<CombatFrame, WorldHintsFrameOutput> evaluate) : IWorldHintsProvider
     {
-        var plugin = DispatchProxyStub.Create<IExposedPlugin>((method, _) => method.Name switch
-        {
-            "get_InternalName" => "BossModReborn",
-            "get_IsLoaded" => true,
-            _ => DispatchProxyStub.Default(method.ReturnType)
-        });
-        var movementGate = Gate(() => false);
-        var maxCastGate = Gate(() => float.MaxValue);
-        var timelineGate = Gate(() => float.MaxValue);
-        var cancelGate = Gate(forceCancelMechanic);
-        var cancelAiGate = Gate(forceCancelAi);
-        var specialModeTypeGate = Gate(specialModeType);
-        var specialModeInGate = Gate(specialModeIn);
-        var timelineKnockbackGate = Gate(timelineKnockback ?? (() => float.MaxValue));
-        var predictedKnockbackGate = Gate(predictedKnockback ?? (() => float.MaxValue));
-        var forbiddenCountGate = Gate(forbiddenDirectionsCount ?? (() => 0));
-        var forbiddenNextGate = Gate(forbiddenDirectionsNextIn ?? (() => float.MaxValue));
-        return DispatchProxyStub.Create<IDalamudPluginInterface>((method, args) => method.Name switch
-        {
-            "GetPluginConfigDirectory" => Path.GetTempPath(),
-            "get_InstalledPlugins" => new[] { plugin },
-            "GetIpcSubscriber" => args?[0] switch
-            {
-                "BossMod.Movement.IsMoving" => movementGate,
-                "BossMod.Hints.MaxCastTime" => maxCastGate,
-                "BossMod.Timeline.NextRaidwideIn" => timelineGate,
-                "BossMod.Hints.NextRaidwideDamageIn" => timelineGate,
-                "BossMod.Timeline.NextTankbusterIn" => timelineGate,
-                "BossMod.Hints.NextTankbusterDamageIn" => timelineGate,
-                "BossMod.Hints.ForceCancelCastMechanic" => cancelGate,
-                "BossMod.Hints.ForceCancelCastMechanicAI" => cancelAiGate,
-                "BossMod.Hints.SpecialModeType" => specialModeTypeGate,
-                "BossMod.Hints.SpecialModeIn" => specialModeInGate,
-                "BossMod.Timeline.NextKnockbackIn" => timelineKnockbackGate,
-                "BossMod.Hints.NextKnockbackIn" => predictedKnockbackGate,
-                "BossMod.Hints.ForbiddenDirectionsCount" => forbiddenCountGate,
-                "BossMod.Hints.ForbiddenDirectionsNextActivation" => forbiddenNextGate,
-                _ => throw new InvalidOperationException("Unexpected IPC.")
-            },
-            _ => DispatchProxyStub.Default(method.ReturnType)
-        });
+        public bool IsActiveFor(in CombatFrame frame) => frame.Encounter is { DutyState: DutyState.InProgress, IsPvp: false };
+        public WorldHintsFrameOutput Evaluate(in CombatFrame frame, in WorldHintsReadOptions options) => evaluate(frame);
     }
 
     [Theory]
@@ -770,8 +790,8 @@ public sealed class CombatRoutineServiceWindowTests
     [InlineData(7506u, 800f)]   // 赤魔法师：短兵相接
     [InlineData(7515u, 800f)]   // 赤魔法师：移转
     [InlineData(16527u, 600f)]  // 赤魔法师：交剑（原地技能保持 600ms）
-    [InlineData(25835u, 800f)]  // 召唤师：深红旋风
-    [InlineData(18325u, 800f)]  // 青魔法师：正义飞踢
+    [InlineData(25835u, 750f)]  // 召唤师：深红旋风
+    [InlineData(18325u, 900f)]  // 青魔法师：正义飞踢
     [InlineData(49235u, 800f)]  // 诗人：4级巧力之宝药
     public void JobCatalogExposesIntrinsicAnimationLockForMovementAndSpecialActions(uint actionId, float expectedLockMs)
     {
@@ -892,10 +912,9 @@ public sealed class CombatRoutineServiceWindowTests
             Probe = new ProbeSettings { Enabled = false },
             CombatRoutine = new CombatRoutineSettings { IsEnabled = true }
         };
-        var plugins = CreateBmrPlugins(() => false, () => false, () => 0, () => float.MaxValue);
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            actions, auras, CombatRoutineServiceStubs.Client(), source, config, plugins,
+            actions, auras, CombatRoutineServiceStubs.Client(), source, config, CombatRoutineServiceStubs.PluginInterface(),
             new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras));
 
         var catalog = new ActionCatalog([
@@ -1048,10 +1067,9 @@ public sealed class CombatRoutineServiceWindowTests
             Probe = new ProbeSettings { Enabled = false },
             CombatRoutine = new CombatRoutineSettings { IsEnabled = true, CancelCastOnDeadTarget = true }
         };
-        var plugins = CreateBmrPlugins(() => false, () => false, () => 0, () => float.MaxValue);
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            actions, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
+            actions, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
             new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras));
         service.IsEnabled = true;
 
@@ -1158,10 +1176,9 @@ public sealed class CombatRoutineServiceWindowTests
             Probe = new ProbeSettings { Enabled = false },
             CombatRoutine = new CombatRoutineSettings { IsEnabled = true }
         };
-        var plugins = CreateBmrPlugins(() => false, () => false, () => 0, () => float.MaxValue);
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            actions, auras, CombatRoutineServiceStubs.Client(), source, config, plugins,
+            actions, auras, CombatRoutineServiceStubs.Client(), source, config, CombatRoutineServiceStubs.PluginInterface(),
             new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras));
 
         var dispatcher = new RecordingDispatcher();
@@ -1190,6 +1207,271 @@ public sealed class CombatRoutineServiceWindowTests
         world.Advance(100);
         service.ProcessFrame(hotkeys, timeline, dispatcher);
         Assert.Null(service.Snapshot.Verdicts.LastCastCancel);
+    }
+
+    [Theory]
+    [InlineData(-254, 32)]
+    [InlineData(-33, 362)]
+    [InlineData(0, 400)]
+    [InlineData(15, 329)]
+    public void BlizzardEffectAroundTargetDeathConfirmsOnceDespiteLingeringCastBar(int effectOffsetMs, int remainingAtDeathMs)
+    {
+        using var cast = new BlizzardCastFixture();
+        var untilDeathMs = 1_984 - remainingAtDeathMs;
+        if (effectOffsetMs < 0)
+        {
+            cast.Tick(untilDeathMs + effectOffsetMs, remainingAtDeathMs - effectOffsetMs, effectTarget: 7);
+            untilDeathMs = -effectOffsetMs;
+        }
+        cast.Tick(untilDeathMs, remainingAtDeathMs, dead: true, effectTarget: effectOffsetMs == 0 ? 7UL : null);
+        Assert.Equal(effectOffsetMs > 0 ? ActionAttemptState.Submitted : ActionAttemptState.Confirmed, cast.AttemptState);
+        if (effectOffsetMs > 0)
+        {
+            cast.EndCombat();
+            cast.Tick(effectOffsetMs, remainingAtDeathMs - effectOffsetMs, dead: true, effectTarget: 7);
+        }
+        Assert.Equal(ActionAttemptState.Confirmed, cast.AttemptState);
+        if (remainingAtDeathMs > 203)
+            cast.Tick(203 - Math.Max(effectOffsetMs, 0), remainingAtDeathMs - 203, dead: true);
+        cast.Tick(15, null, dead: true);
+        Assert.Equal(0, cast.CancelCalls);
+        Assert.Null(cast.Service.Snapshot.Verdicts.LastCastCancel);
+        Assert.Equal(ActionAttemptState.Confirmed, cast.AttemptState);
+    }
+
+    [Theory]
+    [InlineData(8, true, false)]
+    [InlineData(4, false, false)]
+    [InlineData(7, true, true)]
+    [InlineData(4, false, true)]
+    public void BlizzardEffectAfterTargetDeathSurvivesShortFrames(int frameMs, bool visible, bool endCombat)
+    {
+        using var cast = new BlizzardCastFixture();
+        cast.Tick(1_655, 329, dead: true);
+        if (endCombat)
+            cast.EndCombat();
+
+        var elapsed = 0;
+        while (elapsed + frameMs < 15)
+        {
+            elapsed += frameMs;
+            cast.Tick(frameMs, visible ? 329 - elapsed : null, dead: true);
+            Assert.Equal(ActionAttemptState.Submitted, cast.AttemptState);
+        }
+        cast.Tick(15 - elapsed, visible ? 314 : null, dead: true, effectTarget: 7);
+        cast.Tick(17, null, dead: true);
+
+        Assert.Equal(ActionAttemptState.Confirmed, cast.AttemptState);
+        Assert.Equal(0, cast.CancelCalls);
+        Assert.Null(cast.Service.Snapshot.Verdicts.LastCastCancel);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TargetDeathWithoutEffectStillSettlesAfterShortFrames(bool visible)
+    {
+        using var cast = new BlizzardCastFixture();
+        cast.Tick(1_655, 329, dead: true);
+        cast.EndCombat();
+        cast.Tick(8, visible ? 321 : null, dead: true);
+        Assert.Equal(ActionAttemptState.Submitted, cast.AttemptState);
+        cast.Tick(8, visible ? 313 : null, dead: true);
+
+        Assert.Equal(ActionAttemptState.Cancelled, cast.AttemptState);
+        Assert.Equal(visible ? 1 : 0, cast.CancelCalls);
+        Assert.Equal(CastCancelReason.TargetDead, cast.Service.Snapshot.Verdicts.LastCastCancel?.Reason);
+    }
+
+    [Theory]
+    [InlineData(7UL, ActionAttemptState.Confirmed)]
+    [InlineData(8UL, ActionAttemptState.Cancelled)]
+    public void BlizzardRequiresMatchingTargetWhenCastBarDisappearsAfterTargetDeath(ulong effectTarget, ActionAttemptState expected)
+    {
+        using var cast = new BlizzardCastFixture();
+        cast.Tick(1_584, 400, dead: true);
+        Assert.Equal(ActionAttemptState.Submitted, cast.AttemptState);
+        cast.Tick(15, null, dead: true, effectTarget: effectTarget);
+        Assert.Equal(expected, cast.AttemptState);
+        Assert.Equal(0, cast.CancelCalls);
+        Assert.Equal(expected == ActionAttemptState.Cancelled ? CastCancelReason.TargetDead : (CastCancelReason?)null,
+            cast.Service.Snapshot.Verdicts.LastCastCancel?.Reason);
+    }
+
+    [Theory]
+    [InlineData(1_200)]
+    [InlineData(400)]
+    public void DeadTargetStillCancelsBlizzardWithoutMatchingEffect(int remainingMs)
+    {
+        using var cast = new BlizzardCastFixture();
+        cast.Tick(1_984 - remainingMs, remainingMs, dead: true, effectTarget: 8);
+        if (remainingMs == 400)
+        {
+            Assert.Equal(0, cast.CancelCalls);
+            Assert.Equal(ActionAttemptState.Submitted, cast.AttemptState);
+            cast.Tick(15, remainingMs - 15, dead: true);
+        }
+        Assert.Equal(1, cast.CancelCalls);
+        Assert.Equal(CastCancelReason.TargetDead, cast.Service.Snapshot.Verdicts.LastCastCancel?.Reason);
+        Assert.Equal(ActionAttemptState.Cancelled, cast.AttemptState);
+    }
+
+    [Theory]
+    [InlineData(7UL, 1_200)]
+    [InlineData(8UL, 385)]
+    public void ConfirmedBlizzardDoesNotProtectAnotherCastOnADeadTarget(ulong targetId, int remainingMs)
+    {
+        using var cast = new BlizzardCastFixture();
+        cast.Tick(1_584, 400, effectTarget: 7);
+        Assert.Equal(ActionAttemptState.Confirmed, cast.AttemptState);
+        cast.Tick(15, remainingMs, targetId, dead: true);
+        cast.Tick(15, remainingMs - 15, targetId, dead: true);
+        Assert.Equal(1, cast.CancelCalls);
+        Assert.Equal(targetId, cast.Service.Snapshot.Verdicts.LastCastCancel?.TargetObjectId);
+        Assert.Equal(ActionAttemptState.Confirmed, cast.AttemptState);
+    }
+
+    [Theory]
+    [InlineData(7UL, ActionAttemptState.Confirmed)]
+    [InlineData(8UL, ActionAttemptState.Cancelled)]
+    public void BlizzardIIUsesTheAnimationTargetWhenTheFirstHitIsAnotherEnemy(ulong animationTarget, ActionAttemptState expected)
+    {
+        using var cast = new BlizzardCastFixture(new AreaEffectCapture(animationTarget));
+        cast.Tick(2_590, 400, dead: true);
+        cast.Tick(8, 392, dead: true);
+        cast.Tick(7, 385, dead: true, effectTarget: 8);
+
+        Assert.Equal(expected, cast.AttemptState);
+        Assert.Equal(expected == ActionAttemptState.Confirmed ? 0 : 1, cast.CancelCalls);
+    }
+
+    [Theory]
+    [InlineData(7UL, true, true, ActionAttemptState.Confirmed)]
+    [InlineData(8UL, true, true, ActionAttemptState.Cancelled)]
+    [InlineData(8UL, true, false, ActionAttemptState.Cancelled)]
+    [InlineData(8UL, false, true, ActionAttemptState.Cancelled)]
+    [InlineData(0UL, true, true, ActionAttemptState.Confirmed)]
+    public void BlizzardIIKeepsSubmittedHostilityWhenTheTargetBecomesUnattackable(
+        ulong animationTarget, bool hostileAtCastStart, bool visible, ActionAttemptState expected)
+    {
+        using var cast = new BlizzardCastFixture(new AreaEffectCapture(animationTarget), hostileAtCastStart);
+        cast.Tick(2_590, 400, dead: true, hostile: false);
+        cast.Tick(8, 392, dead: true, hostile: false);
+        cast.Tick(7, visible ? 385 : null, dead: true, effectTarget: 8, hostile: false);
+
+        Assert.Equal(expected, cast.AttemptState);
+        Assert.Equal(visible && expected == ActionAttemptState.Cancelled ? 1 : 0, cast.CancelCalls);
+        Assert.Equal(expected == ActionAttemptState.Cancelled ? CastCancelReason.TargetDead : (CastCancelReason?)null,
+            cast.Service.Snapshot.Verdicts.LastCastCancel?.Reason);
+    }
+
+    [Theory]
+    [InlineData(7UL, 1)]
+    [InlineData(8UL, 0)]
+    public void ManualBlizzardIIUsesHostilityFromCastStartAfterSwitchingTargets(ulong animationTarget, int expectedCancels)
+    {
+        using var cast = new BlizzardCastFixture(new AreaEffectCapture(animationTarget));
+        cast.Tick(10, null);
+        cast.Tick(10, 2_980, targetId: 8);
+        cast.Tick(2_580, 400, targetId: 8, dead: true, hostile: false);
+        cast.Tick(15, 385, targetId: 8, dead: true, effectTarget: 8, hostile: false);
+
+        Assert.Equal(7UL, Assert.Single(cast.Service.Snapshot.Attempts).TargetObjectId);
+        Assert.Equal(expectedCancels, cast.CancelCalls);
+    }
+
+    private sealed class AreaEffectCapture(ulong animationTarget) : IMemApiCombatEventCapture, IActionEffectTargetSource
+    {
+        public void Start() { }
+        public void Stop() { }
+        public void AdvancePublished(int count) { }
+        public int CopyPendingEvents(Span<CombatEvent> destination, out bool overflowed)
+        {
+            overflowed = false;
+            return 0;
+        }
+
+        public ReadOnlySpan<ulong> GetActionEffectTargets(in CombatEvent effect, out ulong animationTargetId)
+        {
+            animationTargetId = animationTarget;
+            return [8UL, 7UL];
+        }
+    }
+
+    private sealed class BlizzardCastFixture : IDisposable
+    {
+        private readonly uint _actionId;
+        private readonly SimulatedCombatWorld _world = new();
+        private readonly RecordingDispatcher _dispatcher = new();
+        private readonly TimelineInterpreter _timeline = new();
+        private readonly CombatRoutineHotkeys _hotkeys;
+        private readonly IDisposable _rotation;
+        private BattleCastRead? _cast;
+        private long? _remainingMs;
+        private CombatEvent[]? _events;
+
+        public CombatRoutineService Service { get; }
+        public int CancelCalls { get; private set; }
+        public ActionAttemptState AttemptState => Assert.Single(Service.Snapshot.Attempts).State;
+
+        public BlizzardCastFixture(AreaEffectCapture? areaEffect = null, bool hostileAtCastStart = true)
+        {
+            var action = areaEffect is null ? BlackMageActions.Blizzard : BlackMageActions.BlizzardII;
+            var castMs = areaEffect is null ? 1_994 : 3_000;
+            _actionId = action.CanonicalId;
+            _hotkeys = CreateHotkeys(_dispatcher);
+            _world.SetPlayer(_world.Player with { Job = JobId.BlackMage, Role = JobRole.MagicDps, Level = 12 });
+            _world.SetEncounter(SimulatedCombatWorld.DefaultEncounter with { InCombat = true, IsPvp = false, DutyState = DutyState.InProgress });
+            _world.DeclareRange([SimulatedActionSpec.Gcd(_actionId, castMs: castMs, recastMs: 2_490, rangeYalms: 25)]);
+            var actions = WrapWorldActionWithCast(_world, () => _cast, _ => { CancelCalls++; return true; });
+            var source = new OverrideSnapshotSource(_world, () => _cast, () => _remainingMs, () => false, () => _events);
+            var config = new Configuration
+            {
+                Probe = new ProbeSettings { Enabled = false },
+                CombatRoutine = new CombatRoutineSettings { IsEnabled = true, CancelCastOnDeadTarget = true }
+            };
+            var auras = CombatRoutineServiceStubs.Aura();
+            Service = new CombatRoutineService(
+                actions, auras, CombatRoutineServiceStubs.Client(), source, config, CombatRoutineServiceStubs.PluginInterface(),
+                new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras), eventCapture: areaEffect);
+            var catalog = new ActionCatalog([action]);
+            _rotation = InstallTestRotation(Service, catalog,
+                (_, _) => _world.LastActionId == 0
+                    ? ResolverResult.Execute(new(action.Key, action.Kind, ActionLane.Gcd, ActionTarget.CurrentTarget, Source: "test"))
+                    : ResolverResult.NoDecision,
+                (_, _) => ResolverResult.NoDecision);
+            Tick(100, null);
+            Assert.Equal(ActionAttemptState.Submitted, AttemptState);
+            Tick(10, castMs - 10, hostile: hostileAtCastStart);
+        }
+
+        public void EndCombat() => _world.SetEncounter(_world.Encounter with { InCombat = false });
+
+        public void Tick(long elapsedMs, long? remainingMs, ulong targetId = 7, bool dead = false,
+            ulong? effectTarget = null, bool hostile = true)
+        {
+            _world.Advance(elapsedMs);
+            Assert.True(_world.TryReadLiveEntity(_world.Player.ObjectId, out var player));
+            var enemy = CombatRoutineServiceFixture.Enemy(targetId, 100) with { InCombat = true, PositionYalms = new(1, 0, 0) };
+            if (dead)
+                enemy = enemy with { IsDead = true, CurrentHp = 0 };
+            if (!hostile)
+                enemy = enemy with { Category = CombatEntityCategory.Friendly, IsHostile = false };
+            _world.SetEntities([new(player, "Player"), new(enemy, "Enemy")]);
+            _world.SetCurrentTarget(targetId);
+            _cast = remainingMs.HasValue ? new BattleCastRead(_actionId, 1, targetId, false) : null;
+            _remainingMs = remainingMs;
+            _events = effectTarget.HasValue
+                ? [new CombatEvent(CombatEventKind.ActionEffect, _world.Player.ObjectId, _actionId, _world.MonotonicTimeMs, 2, 1, effectTarget)]
+                : null;
+            Service.ProcessFrame(_hotkeys, _timeline, _dispatcher);
+        }
+
+        public void Dispose()
+        {
+            _rotation.Dispose();
+            Service.Dispose();
+        }
     }
 
     private static IMemApiAction WrapWorldActionWithCast(
@@ -1349,11 +1631,10 @@ public sealed class CombatRoutineServiceWindowTests
             nameof(IMemApiAction.GetGCDDurationMs) => 1_940f,
             _ => DispatchProxyStub.Default(method.ReturnType)
         });
-        var plugins = CreateBmrPlugins(() => false, () => false, () => 0, () => float.MaxValue);
         var config = new Configuration { Probe = new ProbeSettings { Enabled = false } };
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            actions, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
+            actions, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
             new EncounterTimelineLoader(), null, new WorldProbe(config, actions, auras),
             rotationUi: uiService);
         service.IsEnabled = true;
@@ -1379,7 +1660,7 @@ public sealed class CombatRoutineServiceWindowTests
     }
 
     [Fact]
-    public void OnExpireMaxCastTimePropagatesToFrameWorldHintsWhenBossModIntegrationIsDisabled()
+    public void OnExpireMaxCastTimePropagatesToFrameWorldHints()
     {
         const uint longCastGcdId = 102u;
         const ulong enemyId = 7UL;
@@ -1401,7 +1682,7 @@ public sealed class CombatRoutineServiceWindowTests
         var config = new Configuration
         {
             Probe = new ProbeSettings { Enabled = false },
-            CombatRoutine = new CombatRoutineSettings { IsEnabled = true, BossModIntegrationEnabled = false }
+            CombatRoutine = new CombatRoutineSettings { IsEnabled = true }
         };
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
@@ -1427,7 +1708,7 @@ public sealed class CombatRoutineServiceWindowTests
         var hotkeys = CreateHotkeys(dispatcher);
         var timeline = new TimelineInterpreter();
 
-        // 关闭 BMR 联动时，OnExpire 规则产出的 MaxCastTimeMs=2500 仍须写入 frame.WorldHints。
+        // OnExpire 规则产出的 MaxCastTimeMs=2500 须写入 frame.WorldHints。
         world.Advance(100);
         world.SetStatuses([new StatusSnapshot(world.Player.ObjectId, 3793, enemyId, 4_000, 1)]);
         service.ProcessFrame(hotkeys, timeline, dispatcher);
@@ -1445,6 +1726,71 @@ public sealed class CombatRoutineServiceWindowTests
         Assert.False(observedHints.IsAvailable);
         Assert.Null(observedHints.MaxCastTimeMs);
         Assert.Null(service.Snapshot.HostState.MaxCastTimeMs);
+    }
+
+    [Fact]
+    public void ManualBlizzardWaitsForStatusDeadlineEvenWhenFloorPredictionIsZero()
+    {
+        const ulong enemyId = 7UL;
+        var blizzard = BlackMageActions.Blizzard;
+        var world = new SimulatedCombatWorld();
+        world.SetPlayer(world.Player with { Job = JobId.BlackMage, Role = JobRole.MagicDps, Level = 23 });
+        Assert.True(world.TryReadLiveEntity(world.Player.ObjectId, out var player));
+        var enemy = CombatRoutineServiceFixture.Enemy(enemyId, 100) with { InCombat = true, PositionYalms = new(1, 0, 0) };
+        world.SetEntities([new(player, "Player"), new(enemy, "Enemy")]);
+        world.SetCurrentTarget(enemyId);
+        world.SetEncounter(SimulatedCombatWorld.DefaultEncounter with { InCombat = true, IsPvp = false });
+        world.DeclareRange([SimulatedActionSpec.Gcd(blizzard.CanonicalId, castMs: 1_990)]);
+        var config = new Configuration
+        {
+            CombatRoutine = new CombatRoutineSettings { IsEnabled = true, QueueManualActions = true }
+        };
+        var channel = new AEAssist4.Mechanics.MechanicsWorldHintsChannel();
+        var hints = new AEAssist4.Framework.Modules.WorldHintsFrameOutput(
+            WorldHints: new WorldHints { IsAvailable = true, MaxCastTimeMs = 0, MaxStationaryMs = 0 }, MaxCastTimeMs: 0)
+        {
+            IsTerrainOnlyCastLimit = true
+        };
+        Func<ManualActionPress, bool>? capture = null;
+        var manual = DispatchProxyStub.Create<IMemApiManualActions>((_, args) =>
+        {
+            capture = (Func<ManualActionPress, bool>?)args![0];
+            return null;
+        });
+        var auras = CombatRoutineServiceStubs.Aura();
+        using var service = new CombatRoutineService(
+            world, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras), manualActions: manual,
+            worldHintsProvider: new AEAssist4.Mechanics.CompositeWorldHintsProvider(channel))
+        {
+            NoCastingStatusRulesOverride = () => NoCastingStatusTable.Create([new(3793, NoCastingStopMode.OnExpire)])
+        };
+        using var rotation = InstallTestRotation(service, new ActionCatalog([blizzard]),
+            (_, _) => ResolverResult.NoDecision, (_, _) => ResolverResult.NoDecision);
+        var dispatcher = new RecordingDispatcher();
+        var hotkeys = CreateHotkeys(dispatcher);
+        var timeline = new TimelineInterpreter();
+        Tick();
+        Assert.NotNull(capture);
+        Assert.True(capture(new ManualActionPress(blizzard.CanonicalId, blizzard.CanonicalId, true,
+            ResolvedActionTarget.ForObjectId(enemyId) with { FrozenDataId = 100 },
+            world.Player.ObjectId, service.Snapshot.LastFrame.Header.TerritoryId, JobId.BlackMage, world.MonotonicTimeMs)));
+        world.SetStatuses([new StatusSnapshot(world.Player.ObjectId, 3793, enemyId, 2_500, 1)]);
+        Tick();
+        Assert.Empty(service.Snapshot.Attempts);
+        Assert.Equal(0u, world.LastActionId);
+
+        world.SetStatuses([]);
+        Tick();
+        Assert.Equal(blizzard.CanonicalId, world.LastActionId);
+        Assert.Equal("manual-hotbar", Assert.Single(service.Snapshot.Attempts).Source);
+
+        void Tick()
+        {
+            world.Advance(100);
+            channel.Publish(hints, world.MonotonicTimeMs);
+            service.ProcessFrame(hotkeys, timeline, dispatcher);
+        }
     }
 
     [Fact]
@@ -1468,13 +1814,16 @@ public sealed class CombatRoutineServiceWindowTests
 
         var forbiddenCount = 1;
         var forbiddenNextIn = 0.5f;
-        var plugins = CreateBmrPlugins(
-            () => false,
-            () => false,
-            () => 0,
-            () => float.MaxValue,
-            forbiddenDirectionsCount: () => forbiddenCount,
-            forbiddenDirectionsNextIn: () => forbiddenNextIn);
+        var hints = new DelegateWorldHintsProvider((CombatFrame _) => new WorldHintsFrameOutput(
+            WorldHints: new WorldHints
+            {
+                IsAvailable = forbiddenCount > 0,
+                ForbiddenDirectionsActive = forbiddenCount > 0 && forbiddenNextIn <= 0.75f,
+            },
+            SuppressTargetFacingActions: forbiddenCount > 0 && forbiddenNextIn <= 0.75f,
+            ForbiddenDirectionsNextInMs: forbiddenCount > 0 && float.IsFinite(forbiddenNextIn)
+                ? (long)Math.Round(forbiddenNextIn * 1000f)
+                : null));
         var data = DispatchProxyStub.Create<IMemApiData>((method, args) => method.Name switch
         {
             nameof(IMemApiData.GetActionTargetInfo) when (uint)args![0]! == groundActionId =>
@@ -1484,12 +1833,12 @@ public sealed class CombatRoutineServiceWindowTests
         var config = new Configuration
         {
             Probe = new ProbeSettings { Enabled = false },
-            CombatRoutine = new CombatRoutineSettings { IsEnabled = true, BossModIntegrationEnabled = true }
+            CombatRoutine = new CombatRoutineSettings { IsEnabled = true }
         };
         var auras = CombatRoutineServiceStubs.Aura();
         using var service = new CombatRoutineService(
-            world, auras, CombatRoutineServiceStubs.Client(), world, config, plugins,
-            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras), data: data);
+            world, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras), data: data, worldHintsProvider: hints);
         service.IsEnabled = true;
 
         var groundKey = new ActionCatalogKey("ground_heal");
@@ -1518,7 +1867,7 @@ public sealed class CombatRoutineServiceWindowTests
         IActionExecutionHost host = service;
         var groundIntent = new ActionIntent(groundKey, ContractActionKind.Ogcd, ActionLane.Ogcd, ActionTarget.ForLocation(new(3, 0, 0)), Source: "test");
         var selfIntent = new ActionIntent(selfKey, ContractActionKind.Ogcd, ActionLane.Ogcd, ActionTarget.Self, Source: "test");
-        Assert.Equal(ContractErrorCode.ActionUnavailable, host.ValidateLive(groundIntent, groundActionId, AEAssist4.Framework.MemApi.ResolvedActionTarget.ForLocation(new(3, 0, 0))));
+        Assert.Equal(ContractErrorCode.WindowUnavailable, host.ValidateLive(groundIntent, groundActionId, AEAssist4.Framework.MemApi.ResolvedActionTarget.ForLocation(new(3, 0, 0))));
         Assert.Equal(ContractErrorCode.None, host.ValidateLive(selfIntent, selfActionId, AEAssist4.Framework.MemApi.ResolvedActionTarget.ForObjectId(world.Player.ObjectId)));
 
         var hotkeySubmit = service.SubmitCustomHotkeyAction(new CustomHotkeyDefinition("custom.hotkey.1", groundActionId, "Asylum", CustomHotkeyTargetKind.CurrentTarget));
@@ -1684,5 +2033,191 @@ public sealed class CombatRoutineServiceWindowTests
         world.Advance(100);
         service.ProcessFrame(hotkeys, timeline, dispatcher);
         Assert.Equal(ContractErrorCode.None, host.ValidateLive(intent, benedictionId, target));
+    }
+
+    [Fact]
+    public void FreezingSpecialModeAllowsInstantGcdWhileBlockingHardcast_AndPyreticSuppressesAllActions()
+    {
+        const uint instantGcdId = 90101u; // 瞬发 GCD（避开职业量谱前提，纯测特殊模式门控）
+        const uint castGcdId = 90102u;    // 读条 GCD
+        const ulong enemyId = 7UL;
+
+        var world = new SimulatedCombatWorld();
+        world.SetPlayer(world.Player with { Job = JobId.Samurai, Role = JobRole.MeleeDps, Level = 100 });
+        Assert.True(world.TryReadLiveEntity(world.Player.ObjectId, out var player));
+        var enemy = CombatRoutineServiceFixture.Enemy(enemyId, 100) with { InCombat = true, PositionYalms = new(2, 0, 0) };
+        world.SetEntities([new(player, "Player"), new(enemy, "Boss")]);
+        world.SetCurrentTarget(enemyId);
+        world.SetEncounter(SimulatedCombatWorld.DefaultEncounter with { InCombat = true, IsPvp = false, DutyState = DutyState.InProgress });
+        world.DeclareRange([
+            SimulatedActionSpec.Gcd(instantGcdId, recastMs: 2_500, castMs: 0, rangeYalms: 3) with { Level = 1 },
+            SimulatedActionSpec.Gcd(castGcdId, recastMs: 2_500, castMs: 1_300, rangeYalms: 6) with { Level = 30 }
+        ]);
+
+        var specialModeType = 3; // Freezing
+        var specialModeIn = 0.2f;
+        var hints = new DelegateWorldHintsProvider((CombatFrame _) =>
+        {
+            var isFreezing = specialModeType == 3 && specialModeIn <= 1.0f;
+            var isPyretic = specialModeType == 1 && specialModeIn <= 1.0f;
+            return new WorldHintsFrameOutput(
+                WorldHints: new WorldHints
+                {
+                    IsAvailable = isFreezing || isPyretic,
+                    ImminentSpecialMode = isFreezing ? WorldSpecialMode.Freezing
+                        : isPyretic ? WorldSpecialMode.Pyretic
+                        : WorldSpecialMode.None,
+                    MaxCastTimeMs = isFreezing ? 0L : null,
+                },
+                HoldCasts: isFreezing,
+                ForceCancelCast: isFreezing || isPyretic,
+                SuppressActions: isPyretic,
+                MaxCastTimeMs: isFreezing ? 0L : null);
+        });
+        var config = new Configuration
+        {
+            Probe = new ProbeSettings { Enabled = false },
+            CombatRoutine = new CombatRoutineSettings { IsEnabled = true }
+        };
+        var auras = CombatRoutineServiceStubs.Aura();
+        using var service = new CombatRoutineService(
+            world, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras), worldHintsProvider: hints);
+        service.IsEnabled = true;
+
+        var instantKey = new ActionCatalogKey("instant_gcd");
+        var castKey = new ActionCatalogKey("cast_gcd");
+        var catalog = new ActionCatalog([
+            new ActionCatalogEntry(instantKey, ContractActionKind.Gcd, instantGcdId, ActionTargetCompatibility.Hostile, false),
+            new ActionCatalogEntry(castKey, ContractActionKind.Gcd, castGcdId, ActionTargetCompatibility.Hostile, false)
+        ]);
+        var preferCast = true;
+        using var rotation = InstallTestRotation(
+            service,
+            catalog,
+            (_, _) => ResolverResult.Execute(new ActionIntent(preferCast ? castKey : instantKey, ContractActionKind.Gcd, ActionLane.Gcd, ActionTarget.CurrentTarget, Source: "test")),
+            (_, _) => ResolverResult.NoDecision);
+
+        var dispatcher = new RecordingDispatcher();
+        var hotkeys = CreateHotkeys(dispatcher);
+        var timeline = new TimelineInterpreter();
+
+        // 1. Freezing 期间：不全面停手，硬读条 GCD 被 MaxCastTimeMs=0 拦下。
+        world.Advance(100);
+        service.ProcessFrame(hotkeys, timeline, dispatcher);
+        Assert.False(service.Snapshot.HostState.ActionsSuppressed);
+        Assert.False(service.Snapshot.HostState.SuppressActions);
+        Assert.Equal(0L, service.Snapshot.HostState.MaxCastTimeMs);
+        Assert.Equal(0, world.ActionRequests);
+
+        // 2. Freezing 期间切换瞬发 GCD：正常提交，不因保持移动机制自己停手。
+        preferCast = false;
+        world.Advance(100);
+        service.ProcessFrame(hotkeys, timeline, dispatcher);
+        Assert.Equal(1, world.ActionRequests);
+        Assert.Equal(instantGcdId, world.LastActionId);
+
+        // 推一帧确认该次 GCD 提交已完成回执，再推进至下一轮 GCD 就绪。
+        world.Advance(100);
+        service.ProcessFrame(hotkeys, timeline, dispatcher);
+
+        // 3. 解除 Freezing 后读条 GCD 正常开始咏唱（反证步骤 1 确由 Freezing 的 MaxCastTimeMs=0 拦截；
+        //    读条技能在开始咏唱时记录 CastingActionId 与 LastActionId，完成后再累加 ActionRequests）。
+        specialModeType = 0;
+        specialModeIn = float.MaxValue;
+        preferCast = true;
+        world.Advance(2_500);
+        service.ProcessFrame(hotkeys, timeline, dispatcher);
+        Assert.Null(service.Snapshot.HostState.MaxCastTimeMs);
+        Assert.Equal(castGcdId, world.CastingActionId);
+        Assert.Equal(castGcdId, world.LastActionId);
+
+        // 4. Pyretic 期间：全面停手并打断正在咏唱的读条，瞬发 GCD 也不再提交。
+        specialModeType = 1;
+        specialModeIn = 0.2f;
+        preferCast = false;
+        world.Advance(100);
+        service.ProcessFrame(hotkeys, timeline, dispatcher);
+        Assert.True(service.Snapshot.HostState.ActionsSuppressed);
+        Assert.True(service.Snapshot.HostState.SuppressActions);
+        Assert.Equal(0u, world.CastingActionId);
+
+        world.Advance(2_600);
+        service.ProcessFrame(hotkeys, timeline, dispatcher);
+        Assert.Equal(1, world.ActionRequests);
+    }
+
+    [Fact]
+    public void QueuedGcdBlockedByImpendingGazeWhileInstantOgcdRemainsAllowed()
+    {
+        const uint gcdId = 90201u;
+        const uint ogcdId = 90202u;
+        const uint selfGcdId = 90203u;
+        const ulong enemyId = 7UL;
+
+        var world = new SimulatedCombatWorld();
+        world.SetPlayer(world.Player with { Job = JobId.Samurai, Role = JobRole.MeleeDps, Level = 100 });
+        Assert.True(world.TryReadLiveEntity(world.Player.ObjectId, out var player));
+        var enemy = CombatRoutineServiceFixture.Enemy(enemyId, 100) with { InCombat = true, PositionYalms = new(2, 0, 0) };
+        world.SetEntities([new(player, "Player"), new(enemy, "Boss")]);
+        world.SetCurrentTarget(enemyId);
+        world.SetEncounter(SimulatedCombatWorld.DefaultEncounter with { InCombat = true, IsPvp = false, DutyState = DutyState.InProgress });
+        world.DeclareRange([
+            SimulatedActionSpec.Gcd(gcdId, recastMs: 2_500, castMs: 0, rangeYalms: 3) with { Level = 1 },
+            SimulatedActionSpec.Ogcd(ogcdId, recastMs: 1_000, rangeYalms: 3) with { Level = 52 },
+            SimulatedActionSpec.Gcd(selfGcdId, recastMs: 2_500, castMs: 0, rangeYalms: 0) with { Level = 15 }
+        ]);
+
+        // 凝视将在 950ms 后结算（> 750ms，故 SuppressTargetFacingActions=false，但已落入 450ms 排队 GCD 的 750+450=1200ms 窗内）。
+        var hints = new DelegateWorldHintsProvider((CombatFrame _) => new WorldHintsFrameOutput(
+            WorldHints: new WorldHints { IsAvailable = true },
+            ForbiddenDirectionsNextInMs: 950L));
+        var config = new Configuration
+        {
+            Probe = new ProbeSettings { Enabled = false },
+            CombatRoutine = new CombatRoutineSettings { IsEnabled = true }
+        };
+        var auras = CombatRoutineServiceStubs.Aura();
+        using var service = new CombatRoutineService(
+            world, auras, CombatRoutineServiceStubs.Client(), world, config, CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(), null, new WorldProbe(config, world, auras), worldHintsProvider: hints);
+        service.IsEnabled = true;
+
+        var gcdKey = new ActionCatalogKey("hostile_gcd");
+        var ogcdKey = new ActionCatalogKey("hostile_ogcd");
+        var selfKey = new ActionCatalogKey("self_gcd");
+        var catalog = new ActionCatalog([
+            new ActionCatalogEntry(gcdKey, ContractActionKind.Gcd, gcdId, ActionTargetCompatibility.Hostile, false),
+            new ActionCatalogEntry(ogcdKey, ContractActionKind.Ogcd, ogcdId, ActionTargetCompatibility.Hostile, false),
+            new ActionCatalogEntry(selfKey, ContractActionKind.Gcd, selfGcdId, ActionTargetCompatibility.Self, false)
+        ]);
+        using var rotation = InstallTestRotation(
+            service,
+            catalog,
+            (_, _) => ResolverResult.NoDecision,
+            (_, _) => ResolverResult.NoDecision);
+
+        var dispatcher = new RecordingDispatcher();
+        var hotkeys = CreateHotkeys(dispatcher);
+        var timeline = new TimelineInterpreter();
+
+        // 先触发一次 GCD 使其进入 450ms 排队窗（2500 - 2050 = 450ms 剩余）。
+        world.TryUseAction(gcdId, AEAssist4.Framework.MemApi.NativeActionKind.Action, AEAssist4.Framework.MemApi.ResolvedActionTarget.ForObjectId(enemyId));
+        world.Advance(2_050);
+        service.ProcessFrame(hotkeys, timeline, dispatcher);
+
+        Assert.False(service.Snapshot.HostState.SuppressTargetFacingActions);
+        Assert.Equal(950L, service.Snapshot.HostState.ForbiddenDirectionsNextInMs);
+        Assert.Equal(450L, service.Snapshot.HostState.StartDelayMs);
+
+        IActionExecutionHost host = service;
+        var enemyTarget = AEAssist4.Framework.MemApi.ResolvedActionTarget.ForObjectId(enemyId);
+        var selfTarget = AEAssist4.Framework.MemApi.ResolvedActionTarget.ForObjectId(world.Player.ObjectId);
+        Assert.Equal(ContractErrorCode.WindowUnavailable,
+            host.ValidateLive(new ActionIntent(gcdKey, ContractActionKind.Gcd, ActionLane.Gcd, ActionTarget.CurrentTarget, Source: "test"), gcdId, enemyTarget));
+        Assert.Equal(ContractErrorCode.None,
+            host.ValidateLive(new ActionIntent(ogcdKey, ContractActionKind.Ogcd, ActionLane.Ogcd, ActionTarget.CurrentTarget, Source: "test"), ogcdId, enemyTarget));
+        Assert.Equal(ContractErrorCode.None,
+            host.ValidateLive(new ActionIntent(selfKey, ContractActionKind.Gcd, ActionLane.Gcd, ActionTarget.Self, Source: "test"), selfGcdId, selfTarget));
     }
 }

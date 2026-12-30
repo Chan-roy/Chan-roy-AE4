@@ -6,6 +6,7 @@ using Xunit;
 namespace AEAssist4.Mechanics.Tests;
 
 /// <summary>声明式阶段编排规划器与软预站位价值场业务行为测试。</summary>
+[Collection(AllocationMeasurementCollection.Name)]
 public sealed class PhaseChoreographyAndSoftValueTests
 {
     private static void AssertVecClose(Vector2 expected, Vector2 actual, float eps = 0.05f)
@@ -452,33 +453,52 @@ public sealed class PhaseChoreographyAndSoftValueTests
         ];
         var hazardRes = PhaseChoreographyPlanner.Evaluate(rt, in baseInput, in domain, coveringHazards);
         Assert.Equal(ChoreographyStage.YieldedToRuntimeSensor, hazardRes.Stage);
+
+        // 4. Handoff action ID matched via activeActionIds even when HazardPrimitive.Id carries an instance offset (ActionId + i)
+        ReadOnlySpan<HazardPrimitive> offsetIdHazards =
+        [
+            HazardPrimitive.CreateCircle(new Vector2(-15f, -15f), 2f, startSec: 0f, endSec: 5f, id: 777u + 3u)
+        ];
+        ReadOnlySpan<uint> activeActionIds = [777u];
+        var metaActionRes = PhaseChoreographyPlanner.Evaluate(rt, in baseInput, in domain, offsetIdHazards, activeActionIds);
+        Assert.Equal(ChoreographyStage.YieldedToRuntimeSensor, metaActionRes.Stage);
+
+        // 5. Active/imminent Stillness (NoMovement/Pyretic) immediately yields even inside HardCommit window
+        var stillnessHardCommit = baseInput with
+        {
+            CombatElapsedMs = 9000,
+            IsStillnessActiveOrImminent = true
+        };
+        var stillnessRes = PhaseChoreographyPlanner.Evaluate(rt, in stillnessHardCommit, in domain, ReadOnlySpan<HazardPrimitive>.Empty);
+        Assert.Equal(ChoreographyStage.YieldedToRuntimeSensor, stillnessRes.Stage);
     }
 
     [Fact]
     public void DutyDataCatalog_ValidateAllAssetsCatchesInvalidWaymarkAndReversedLeads()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"aeassist_choreo_val_{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
+        Directory.CreateDirectory(Path.Combine(tempDir, "global", "duties"));
+        Directory.CreateDirectory(Path.Combine(tempDir, "duties", "bad_duty"));
         try
         {
-            File.WriteAllText(Path.Combine(tempDir, "manifest.json"), """
+            File.WriteAllText(Path.Combine(tempDir, "global", "duties", "manifest.json"), """
                 {
                   "schemaVersion": 1,
-                  "dutiesFile": "duties.json",
+                  "dutiesFile": "global/duties/metadata.json",
                   "entries": [
                     {
                       "dutyKey": "bad_duty",
                       "territoryId": 9999,
-                      "strategiesFile": "bad.strategies.json",
-                      "waymarksFile": "bad.waymarks.json"
+                      "strategiesFile": "duties/bad_duty/strategies.json",
+                      "waymarksFile": "duties/bad_duty/waymarks.json"
                     }
                   ]
                 }
                 """);
-            File.WriteAllText(Path.Combine(tempDir, "duties.json"), """
+            File.WriteAllText(Path.Combine(tempDir, "global", "duties", "metadata.json"), """
                 { "schemaVersion": 1, "duties": [ { "dutyKey": "bad_duty", "territoryId": 9999, "name": "BadDuty" } ] }
                 """);
-            File.WriteAllText(Path.Combine(tempDir, "bad.waymarks.json"), """
+            File.WriteAllText(Path.Combine(tempDir, "duties", "bad_duty", "waymarks.json"), """
                 {
                   "schemaVersion": 1,
                   "dutyKey": "bad_duty",
@@ -486,7 +506,7 @@ public sealed class PhaseChoreographyAndSoftValueTests
                   "presets": [ { "mapId": 1, "strategyId": "s1", "marks": { "A": { "x": 0, "y": 0, "z": -5 } } } ]
                 }
                 """);
-            File.WriteAllText(Path.Combine(tempDir, "bad.strategies.json"), """
+            File.WriteAllText(Path.Combine(tempDir, "duties", "bad_duty", "strategies.json"), """
                 {
                   "schemaVersion": 1,
                   "dutyKey": "bad_duty",

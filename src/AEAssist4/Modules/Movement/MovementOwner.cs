@@ -43,6 +43,12 @@ public readonly record struct MicroMovementRequest(
     float? ArrivalToleranceYalms = null,
     bool PreferFacingOverMove = false)
 {
+    /// <summary>脱战走廊脚下地面存疑。仅允许跟随已核验的寻路结果，本身不请求避险接管。</summary>
+    internal bool RequiresVerifiedPath { get; init; }
+
+    /// <summary>战斗中无危险走廊地面存疑：仅允许 CombatPositioning 沿已核验路径移动，不得放行给脱战宏导航。</summary>
+    internal bool CombatOnlyVerifiedPath { get; init; }
+
     /// <summary>Empty micro movement request.</summary>
     public static MicroMovementRequest None => default;
 
@@ -68,9 +74,11 @@ public readonly record struct MicroMovementRequest(
             TargetPoint3D: new Vector3(result.NextWaypoint.X, playerY, result.NextWaypoint.Y),
             FallbackDirection3D: Vector3.Zero,
             LockedFacingRad: lockedFacingRad,
-            AllowMoveWhileCasting: !isTurretMode || result.MovePermittedNow,
+            AllowMoveWhileCasting: result.MovePermittedNow || (!isTurretMode && result.NeedsMove),
             IsTurretMode: isTurretMode,
-            AllowEmergencyBreak: !isTurretMode || result.Regime == CasterMovementRegime.EmergencyBreak || result.MustInterruptCast,
+            AllowEmergencyBreak: result.Regime == CasterMovementRegime.EmergencyBreak
+                || result.MustInterruptCast
+                || result.Tier == SolveTier.Unavoidable,
             NeedStopBeforeNextCast: needStopBeforeNextCast,
             StopFlushMarginMs: stopFlushMarginMs,
             PlannedNextCastMs: plannedNextCastMs,
@@ -88,6 +96,8 @@ public readonly record struct MicroMovementRequest(
 /// <param name="DeflectDirection3D">Sidestep direction applied during macro movement (both Navex waypoint following and degraded straight-line mode).</param>
 /// <param name="BypassNavmesh">是否跳过 Navex 寻路规划，直接执行本地直行或方向脱离移动。</param>
 /// <param name="DirectMoveDirection3D">直行脱离模式下的世界空间移动方向（非零时优先于 Destination3D 直行）。</param>
+/// <param name="UseSetPos">是否以直接坐标传送（SetPos）方式驱动副本流程宏观移动（仅在副本内且无显式方向向量时生效）。</param>
+/// <param name="SetPosCooldownSec">SetPos 两次传送之间的最小冷却秒数。</param>
 public readonly record struct MacroMovementRequest(
     bool IsActive,
     Vector3 Destination3D,
@@ -96,7 +106,9 @@ public readonly record struct MacroMovementRequest(
     bool ShouldJump = false,
     Vector3 DeflectDirection3D = default,
     bool BypassNavmesh = false,
-    Vector3 DirectMoveDirection3D = default)
+    Vector3 DirectMoveDirection3D = default,
+    bool UseSetPos = false,
+    float SetPosCooldownSec = 0.25f)
 {
     /// <summary>Empty macro movement request.</summary>
     public static MacroMovementRequest None => default;
@@ -143,7 +155,8 @@ public readonly record struct MovementMacroFeedback(
     bool IsMacroArrivedShort,
     int MacroConsecutiveFailures,
     bool WasMacroDrivingMovement,
-    bool ShouldHoldCastsForMovement);
+    bool ShouldHoldCastsForMovement,
+    bool WasMacroTeleported = false);
 
 /// <summary>Single-frame summary produced by <see cref="MovementArbiter"/>.</summary>
 public readonly record struct MovementArbiterDecision(
@@ -152,4 +165,5 @@ public readonly record struct MovementArbiterDecision(
     bool WithinArrivalDeadband,
     float RemainingHysteresisSec,
     bool FacingApplied = false,
-    bool StopFlushActive = false);
+    bool StopFlushActive = false,
+    bool TeleportApplied = false);

@@ -1,4 +1,5 @@
 using System.Numerics;
+using AEAssist4.CombatRoutine;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Config;
 using AEAssist4.Framework.Di;
@@ -26,6 +27,8 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
     private const float LandingSettleDeltaYThresholdYalms = 0.05f;
     private const int LandingSettleRequiredFrames = 3;
     private const long LandingSettleHysteresisMs = 400L;
+    private const long SelfTeleportMatchWindowMs = 500L;
+    private const float SelfTeleportMatchRadiusSqYalms = 4.0f;
     private const float CombatNavFailLogThrottleSec = 10f;
 
     private readonly Configuration _configuration;
@@ -44,9 +47,11 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
     private readonly MechanicsCoordinator? _mechanicsCoordinator;
     private readonly IMemApiNavigation? _navigation;
     private readonly ICasterMoveCommitmentChannel? _moveCommitment;
+    private readonly IOutlookCastPreviewChannel? _outlookPreview;
     private readonly ICondition? _condition;
     private readonly IMemApiAura? _auras;
     private readonly IExternalFacingSource? _externalFacingSource;
+    private readonly MechanicsPluginConflictGuard? _mechanicsConflictGuard;
     private readonly HazardPrimitive[] _hazardScratch = new HazardPrimitive[SolverWorkspace.MaxHazards];
     private bool _wasActive;
     private bool _wasControllingMovement;
@@ -59,11 +64,17 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
     private long _transitSettleUntilMs;
     private bool _isInTransitLockout;
     private long _lastTransitLandedAtMs;
+    private Vector3 _lastSelfTeleportOrigin3D;
+    private Vector3 _lastSelfTeleportTarget3D;
+    private long _lastSelfTeleportAtMs = long.MinValue;
+    private bool _selfTeleportArrivalPending;
+    private bool _selfTeleportSnapBackArmed;
     private bool _lastCpLoggedDutyActive;
     private bool _lastCpLoggedActive;
     private string _lastCpLoggedSkipReason = string.Empty;
     private string _lastCpLoggedReason = string.Empty;
     private float _nextCombatNavFailLogSec = float.NegativeInfinity;
+    private long _lastArbitrationNowMs;
     private bool _disposed;
 
     /// <summary>构造统一运动驱动服务。</summary>
@@ -86,7 +97,9 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
         ICasterMoveCommitmentChannel? moveCommitment = null,
         ICondition? condition = null,
         IMemApiAura? auras = null,
-        IExternalFacingSource? externalFacingSource = null)
+        IExternalFacingSource? externalFacingSource = null,
+        IOutlookCastPreviewChannel? outlookPreview = null,
+        MechanicsPluginConflictGuard? mechanicsConflictGuard = null)
     {
         _configuration = configuration;
         _arbiter = arbiter;
@@ -107,6 +120,8 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
         _condition = condition;
         _auras = auras;
         _externalFacingSource = externalFacingSource;
+        _outlookPreview = outlookPreview;
+        _mechanicsConflictGuard = mechanicsConflictGuard;
     }
 
     /// <inheritdoc />
@@ -142,8 +157,23 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
     /// <summary>上一帧是否由宏观寻路驱动本地移动。</summary>
     public bool WasMacroDrivingMovement => _arbiter.WasMacroDrivingMovement;
 
+    /// <summary>本服务实际执行最终运动仲裁的累计次数（同一 Update 至多一次）。</summary>
+    public int ArbitrationCount { get; private set; }
+
+    /// <summary>最近一次最终运动仲裁所属的 Update 序号（未执行为 0）。</summary>
+    public long LastArbitrationUpdateSeq { get; private set; }
+
     /// <summary>是否建议战斗调度器暂缓新硬读条以完成移位。</summary>
     public bool ShouldHoldCastsForMovement => _arbiter.ShouldHoldCastsForMovement;
+
+    /// <summary>最近一次 P11 仲裁是否读取到有效的 v3 纯前瞻只读“下一发读条”预告（非承诺、非冻结）。</summary>
+    public bool HasOutlookCastPreview { get; private set; }
+
+    /// <summary>最近一次 P11 仲裁读取到的只读“下一发读条”预告值；无预告时为 default。</summary>
+    public OutlookCastPreview LastOutlookCastPreview { get; private set; }
+
+    /// <summary>当前是否存在已受理且记账后的排队硬读条冻结（纯预告不会置位）。</summary>
+    public bool IsPendingQueuedCastFreezeActive => _arbiter.IsPendingQueuedCastFreezeActive(_lastArbitrationNowMs);
 
     /// <summary>宏观寻路当前是否被手动输入、滞空转场、微观避险、战斗走位或读条保护等外部原因抢占（不含 Navex 自身 Planning 态）。</summary>
     public bool IsMacroMovementBlocked => IsMacroMovementBlockedBy(_arbiter, _macroController);
@@ -166,7 +196,7 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
             return true;
         }
 
-        // MacroDirect 表示宏观移动正在无阻塞直行/脱离，不视为外部阻塞。
+        // MacroDirect 与 MacroSetPos 均属于宏观主动推进，不视为外部阻塞。
 
         return arbiter.LastLockReason is MovementLockReason.ManualOverride
             or MovementLockReason.ManualHysteresis
@@ -186,6 +216,8 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
     /// <inheritdoc />
     public void OnFrameworkUpdate()
     {
+        // 复用框架派发的 Update 作用域；直接调用时自成一次 Update。
+        using var updateLease = FrameworkUpdateScope.Enter();
         try
         {
             OnFrameworkUpdateCore();
@@ -202,7 +234,13 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
         if (_disposed)
             return;
 
-        var controlMove = _configuration.Mechanics.Enabled && _configuration.Mechanics.ControlMovement;
+        // 同一次 Update 只允许一次最终运动裁决：重复/重入调用直接返回，不通过第二次仲裁反向纠正用户或旧锚点。
+        var updateScope = FrameworkUpdateScope.Current;
+        if (updateScope is not null && !updateScope.TryBeginMovementArbitration())
+            return;
+
+        var mechanicsBlocked = _mechanicsConflictGuard?.EnforceAutoDisableIfBlocked(_configuration) == true;
+        var controlMove = !mechanicsBlocked && _configuration.Mechanics.Enabled && _configuration.Mechanics.ControlMovement;
         var dutyFlowActive = _configuration.DutyFlow.Enabled;
         if (_wasControllingMovement && !controlMove)
             _arbiter.ReleaseMicroOwnership();
@@ -241,10 +279,29 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
 
         _wasActive = true;
         _arbiter.ArrivalDeadbandYalms = _configuration.Mechanics.Coop.ArrivalDeadbandYalms;
-        var micro = controlMove ? _micro.LatestMicroRequest : MicroMovementRequest.None;
-        var macro = dutyFlowActive ? _macro.LatestMacroRequest : MacroMovementRequest.None;
+        // 完整管线 Update 只消费本次 P5/P10 成功发布的槽位：P5 失败/跳帧或 P10 失败时，旧战斗运动请求与旧锚点都不可见。
+        var pipelineUpdate = updateScope is { IsPipelineUpdate: true };
+        CombatMovementPublication combatPublication = default;
+        DutyMovementPublication dutyPublication = default;
+        var hasCombatPublication = pipelineUpdate
+            && updateScope!.TryGetCombatMovement(out combatPublication);
+        var hasDutyPublication = pipelineUpdate
+            && updateScope!.TryGetDutyMovement(out dutyPublication);
+        var micro = controlMove
+            ? (pipelineUpdate
+                ? (hasCombatPublication ? combatPublication.MicroRequest : MicroMovementRequest.None)
+                : _micro.LatestMicroRequest)
+            : MicroMovementRequest.None;
+        var macro = dutyFlowActive
+            ? (pipelineUpdate
+                ? (hasDutyPublication ? dutyPublication.MacroRequest : MacroMovementRequest.None)
+                : _macro.LatestMacroRequest)
+            : MacroMovementRequest.None;
         var nowMs = _clock.ElapsedMs;
         var nowSec = nowMs / 1000f;
+        var inCombat = (_condition is not null && _condition[ConditionFlag.InCombat])
+            || (_auras is not null && _auras.IsInCombat());
+
         var microWantsControl = micro.IsActive
             || micro.HoldPosition
             || (micro.LockedFacingRad is { } microFace && float.IsFinite(microFace));
@@ -257,13 +314,20 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
                 IsBossEngaged: _mechanicsCoordinator?.IsBossEngaged ?? false,
                 HasActiveBoundedArena: hasActiveBoundedArena,
                 HasActivePlanarGoal: _mechanicsCoordinator is { LastEffectiveGoal.Kind: not GoalKind.None })
+            {
+                RequiresVerifiedPath = micro.RequiresVerifiedPath
+            }
             : CombatPositioningMechanicsContext.None;
 
         var combatPositioningReq = CombatPositioningRequest.None;
         if (dutyFlowActive && _combatPositioning is not null)
         {
-            var dutyCtx = _dutyContextSource?.CurrentDutyContext ?? CombatPositioningDutyContext.None;
-            var rangeFeedback = _rangeFeedbackSource?.LatestRangeFeedback ?? CombatPositioningRangeFeedback.None;
+            var dutyCtx = pipelineUpdate
+                ? (hasDutyPublication ? dutyPublication.DutyContext : CombatPositioningDutyContext.None)
+                : (_dutyContextSource?.CurrentDutyContext ?? CombatPositioningDutyContext.None);
+            var rangeFeedback = pipelineUpdate
+                ? (hasCombatPublication ? combatPublication.RangeFeedback : CombatPositioningRangeFeedback.None)
+                : (_rangeFeedbackSource?.LatestRangeFeedback ?? CombatPositioningRangeFeedback.None);
             var hazardCount = _mechanicsCoordinator is not null
                 ? _mechanicsCoordinator.CopyResolvedHazardPrimitives(_hazardScratch)
                 : 0;
@@ -294,7 +358,28 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
             ResetCombatPositioningLogState();
         }
 
-        var isCastingOutsideSlidecast = IsCastingOutsideSlidecast(player);
+        var combatPositioningOwnsVerifiedRoute = combatPositioningReq.IsActive
+            || combatPositioningReq.SuppressMacroFallback;
+        // 实时战斗标志可早于避险快照到达，或战斗中无 CombatPositioning 接管时，严禁把地面约束放行给脱战宏导航；
+        // 仅当帧停步（HoldPosition = true），不置 HasActiveHazard 以免自激续期 _microHoldUntilSec 导致 CombatPositioning 永久 YieldToPlanarMechanics。
+        if (micro.RequiresVerifiedPath
+            && !combatPositioningOwnsVerifiedRoute
+            && (micro.CombatOnlyVerifiedPath || inCombat || (_condition is null && _auras is null)))
+        {
+            micro = micro with
+            {
+                RequiresVerifiedPath = false,
+                CombatOnlyVerifiedPath = false,
+                HoldPosition = true,
+                HasActiveHazard = false
+            };
+        }
+
+        var isCastingOutsideSlidecast = IsCastingOutsideSlidecast(player)
+            || _arbiter.IsPendingQueuedCastFreezeActive(nowMs)
+            || IsNativeQueuedHardcastPending();
+        var isChannelFreezeActive = (_mechanicsCoordinator?.LastChannelFreezeActive == true)
+            || _arbiter.IsChannelFreezeActive(nowMs);
         var gcdRemainingMs = _actions?.GetRemainingGCDMs() ?? float.PositiveInfinity;
         var needStopBeforeNextCast = false;
         var stopFlushMarginMs = MovementArbiter.DefaultStopFlushMarginMs;
@@ -310,12 +395,51 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
             plannedNextCastMs = commitment.PlannedNextCastMs;
         }
 
-        var inCombat = (_condition is not null && _condition[ConditionFlag.InCombat])
-            || (_auras is not null && _auras.IsInCombat());
-        var transitLockRemainingSec = UpdateTransitLockout(player.Position, nowMs, inCombat, locoFlags);
+        // v3 纯前瞻只读预告：只在移动请求实际生效时推动 StopFlush 预停；不建立读条冻结、不证明已停稳、不写承诺通道。
+        // 手动接管（手操移动）时完全不消费预告；过期/撤销/无计划由通道/调度器保证。
+        var manualTakeover = _arbiter.IsManualTakeoverActive
+            || _arbiter.LastLockReason is MovementLockReason.ManualOverride or MovementLockReason.ManualHysteresis;
+        var outlookPreview = default(OutlookCastPreview);
+        var hasOutlookPreview = _outlookPreview is not null
+            && _outlookPreview.TryGetLatest(nowMs, out outlookPreview)
+            && outlookPreview.IsValid
+            && outlookPreview.CastTimeMs > 0
+            && outlookPreview.TargetObjectId != 0UL
+            && !manualTakeover;
+        HasOutlookCastPreview = hasOutlookPreview;
+        LastOutlookCastPreview = hasOutlookPreview ? outlookPreview : default;
+        if (hasOutlookPreview && !needStopBeforeNextCast)
+        {
+            needStopBeforeNextCast = true;
+            stopFlushMarginMs = outlookPreview.StopFlushMarginMs > 0
+                ? outlookPreview.StopFlushMarginMs
+                : MovementArbiter.DefaultStopFlushMarginMs;
+            plannedNextCastMs = outlookPreview.CastTimeMs;
+        }
+        // 微移动请求自身未声明 StopFlush、且不是紧急破锁/危险逃生时，纯预告只补“预停”标记（不接管移动、不建冻结）。
+        if (hasOutlookPreview
+            && !micro.NeedStopBeforeNextCast
+            && micro.PlannedNextCastMs <= 0
+            && !micro.AllowEmergencyBreak
+            && !micro.HasActiveHazard)
+        {
+            micro = micro with
+            {
+                NeedStopBeforeNextCast = true,
+                StopFlushMarginMs = outlookPreview.StopFlushMarginMs > 0
+                    ? outlookPreview.StopFlushMarginMs
+                    : MovementArbiter.DefaultStopFlushMarginMs,
+                PlannedNextCastMs = outlookPreview.CastTimeMs
+            };
+        }
+        var preTeleportPos3D = player.Position;
+        var transitLockRemainingSec = UpdateTransitLockout(preTeleportPos3D, nowMs, inCombat, locoFlags);
 
-        _arbiter.Update(
-            player.Position,
+        ArbitrationCount++;
+        LastArbitrationUpdateSeq = updateScope?.Sequence ?? 0;
+        _lastArbitrationNowMs = nowMs;
+        var decision = _arbiter.Update(
+            preTeleportPos3D,
             in micro,
             in combatPositioningReq,
             in macro,
@@ -328,10 +452,22 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
             isAirborneOrTransit: _isInTransitLockout,
             transitLockRemainingSec: transitLockRemainingSec,
             lastTransitLandedAtMs: _lastTransitLandedAtMs,
-            externalFacing: in externalFacing);
+            externalFacing: in externalFacing,
+            isChannelFreezeActive: isChannelFreezeActive);
+
+        // 记录本次宏观 SetPos 起点与目标（不覆盖 _lastPlayerPos3D），以兼容单帧位置延迟与服务端回弹且精确消费抑制窗口。
+        if (decision.TeleportApplied && _arbiter.LastTeleportDestination3D is { } teleportDest)
+        {
+            _lastSelfTeleportOrigin3D = preTeleportPos3D;
+            _lastSelfTeleportTarget3D = teleportDest;
+            _lastSelfTeleportAtMs = nowMs;
+            _selfTeleportArrivalPending = true;
+            _selfTeleportSnapBackArmed = false;
+        }
 
         // 仅在机制避险实际启用且非转场锁定时采样走廊可行走位图；有界首领场地内无宏观/战斗寻路时跳过走廊探测，避免浪费 Navex IPC。
         var shouldSampleCorridor = !_isInTransitLockout
+            && !mechanicsBlocked
             && _configuration.Mechanics.ComputeIsEffectivelyActive()
             && (macro.IsActive || combatPositioningReq.IsActive || (inCombat && !hasActiveBoundedArena));
         if (shouldSampleCorridor)
@@ -344,6 +480,11 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
             _patchSampler.UpdateFrame(player.Position, nowSec, activeWaypointsXZ: waypointsXZ[..wpCount]);
         }
     }
+
+    private bool IsNativeQueuedHardcastPending()
+        => _actions is not null
+            && _actions.ReadActionQueue() is { ActionId: > 0 and var queuedId }
+            && _actions.GetCastTimeMs(queuedId) > 0L;
 
     private bool IsCastingOutsideSlidecast(IPlayerCharacter player)
     {
@@ -416,6 +557,35 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
 
         var absDy = 0f;
         var hasTeleportDiscontinuity = false;
+        var inSelfTeleportWindow = _lastSelfTeleportAtMs != long.MinValue
+            && (nowMs - _lastSelfTeleportAtMs) is >= 0L and <= SelfTeleportMatchWindowMs;
+        if (!inSelfTeleportWindow)
+        {
+            _selfTeleportArrivalPending = false;
+            _selfTeleportSnapBackArmed = false;
+        }
+
+        var suppressSelfTeleportDiscontinuity = false;
+        if (inSelfTeleportWindow
+            && float.IsFinite(playerPos3D.X)
+            && float.IsFinite(playerPos3D.Y)
+            && float.IsFinite(playerPos3D.Z))
+        {
+            if (_selfTeleportArrivalPending
+                && Vector3.DistanceSquared(playerPos3D, _lastSelfTeleportTarget3D) <= SelfTeleportMatchRadiusSqYalms)
+            {
+                suppressSelfTeleportDiscontinuity = true;
+                _selfTeleportArrivalPending = false;
+                _selfTeleportSnapBackArmed = true;
+            }
+            else if (_selfTeleportSnapBackArmed
+                && Vector3.DistanceSquared(playerPos3D, _lastSelfTeleportOrigin3D) <= SelfTeleportMatchRadiusSqYalms)
+            {
+                suppressSelfTeleportDiscontinuity = true;
+                _selfTeleportSnapBackArmed = false;
+            }
+        }
+
         if (_hasLastPlayerPos)
         {
             var dtSec = (nowMs - _lastSampleMs) / 1000f;
@@ -428,8 +598,9 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
                     var dx = playerPos3D.X - _lastPlayerPos3D.X;
                     var dz = playerPos3D.Z - _lastPlayerPos3D.Z;
                     var deltaXZ = MathF.Sqrt((dx * dx) + (dz * dz));
-                    hasTeleportDiscontinuity = absDy > VerticalTeleportThresholdYalms
-                        || (!inCombat && deltaXZ > NonCombatHorizontalTeleportThresholdYalms);
+                    hasTeleportDiscontinuity = !suppressSelfTeleportDiscontinuity
+                        && (absDy > VerticalTeleportThresholdYalms
+                            || (!inCombat && deltaXZ > NonCombatHorizontalTeleportThresholdYalms));
                 }
             }
         }
@@ -517,6 +688,8 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
 
     private void Release()
     {
+        HasOutlookCastPreview = false;
+        LastOutlookCastPreview = default;
         if (!_wasActive)
             return;
 
@@ -528,6 +701,11 @@ public sealed class MovementService : IFrameworkUpdate, IDisposable
         _landingSettleFrames = 0;
         _transitSettleUntilMs = 0L;
         _isInTransitLockout = false;
+        _lastSelfTeleportOrigin3D = Vector3.Zero;
+        _lastSelfTeleportTarget3D = Vector3.Zero;
+        _lastSelfTeleportAtMs = long.MinValue;
+        _selfTeleportArrivalPending = false;
+        _selfTeleportSnapBackArmed = false;
         _combatPositioning?.Reset();
         ResetCombatPositioningLogState();
         _arbiter.Reset();

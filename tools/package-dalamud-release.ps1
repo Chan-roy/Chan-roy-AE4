@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
@@ -6,7 +6,10 @@ param(
     [string]$OutPluginMaster = "",
     [string]$RepoSlug = "",
     [string]$Version = "",
-    [switch]$IncludePdb
+    # 可选构建输出根目录（默认 Output/<Configuration>）；用于隔离副本打包/回读验证。
+    [string]$OutputDirectory = "",
+    [switch]$IncludePdb,
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -16,11 +19,14 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$ConfigurationDir = Join-Path $RepoRoot "Output\$Configuration"
+$ConfigurationDir = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    Join-Path $RepoRoot "Output\$Configuration"
+} else {
+    [System.IO.Path]::GetFullPath($OutputDirectory)
+}
 $PluginSrcDir = Join-Path $ConfigurationDir "AEAssist4"
 $AcrSrcDir = Join-Path $ConfigurationDir "ACR"
-$TimelinesBaselineSrcDir = Join-Path $ConfigurationDir "Timelines\_baseline"
-$DutiesSrcDir = Join-Path $ConfigurationDir "Duties"
+$PacksOfficialSrcDir = Join-Path $ConfigurationDir "Packs\_official"
 $VersionFile = if ([string]::IsNullOrWhiteSpace($env:AEAssistVersionFile)) { Join-Path $RepoRoot "version.json" } else { $env:AEAssistVersionFile }
 
 $EffectiveRepoSlug = if (-not [string]::IsNullOrWhiteSpace($RepoSlug)) {
@@ -38,8 +44,10 @@ foreach ($required in @(
     (Join-Path $PluginSrcDir "images\icon.png"),
     (Join-Path $PluginSrcDir "pack-combat-logs.bat"),
     $AcrSrcDir,
-    (Join-Path $TimelinesBaselineSrcDir "timeline-repo.json"),
-    (Join-Path $DutiesSrcDir "manifest.json")
+    (Join-Path $PacksOfficialSrcDir "pack.json"),
+    (Join-Path $PacksOfficialSrcDir "duties"),
+    (Join-Path $PacksOfficialSrcDir "global"),
+    (Join-Path $PacksOfficialSrcDir "index")
 )) {
     if (-not (Test-Path -LiteralPath $required)) {
         throw "Required build artifact not found: $required. Run build-release.bat first."
@@ -250,15 +258,14 @@ foreach ($pkg in $AcrPackages) {
     }
 }
 
-# 3. Bundled official baseline timelines (Timelines/_baseline/).
-Copy-FilteredTree -SourceDir $TimelinesBaselineSrcDir -DestDir (Join-Path $StageRoot "Timelines\_baseline") -ExpectedRelPaths $ExpectedRelPaths -StageRootFull $StageRootFull -ExcludedExtensions @(".pdb", ".xml")
-
-# 4. Bundled declarative duty data (Duties/).
-Copy-FilteredTree -SourceDir $DutiesSrcDir -DestDir (Join-Path $StageRoot "Duties") -ExpectedRelPaths $ExpectedRelPaths -StageRootFull $StageRootFull -ExcludedExtensions @(".pdb", ".xml")
+# 3. Bundled official content pack (Packs/_official/{pack.json,index,global,duties}).
+# Single source of runtime content: legacy standalone Duties/Timelines roots are no longer staged or shipped.
+Copy-FilteredTree -SourceDir $PacksOfficialSrcDir -DestDir (Join-Path $StageRoot "Packs\_official") -ExpectedRelPaths $ExpectedRelPaths -StageRootFull $StageRootFull -ExcludedExtensions @(".pdb", ".xml")
 
 # 5. Final hygiene sweep on staged tree (remove stale files no longer in source + transient dirs/logs).
 Get-ChildItem -LiteralPath $StageRootFull -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
     $stageRel = $_.FullName.Substring($StageRootFull.Length).TrimStart('\', '/') -replace '\\', '/'
+    if ($stageRel -eq ".zip-stamp") { return }
     if (-not $ExpectedRelPaths.Contains($stageRel) -or $_.Extension -ieq ".log" -or $_.Name -like "*.tmp-*") {
         Remove-Item -LiteralPath $_.FullName -Force
     }
@@ -266,7 +273,36 @@ Get-ChildItem -LiteralPath $StageRootFull -Recurse -File -ErrorAction SilentlyCo
 Get-ChildItem -LiteralPath $StageRootFull -Recurse -Directory -Filter "Log" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 Get-ChildItem -LiteralPath $StageRootFull -Recurse -Directory -Filter ".cache" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
-# 7. Create FLAT ZIP with POSIX forward-slash entry paths (cross-platform safe under Windows PowerShell 5.1).
+# 7. Compute content stamp and skip re-zipping when staged content and metadata are unchanged.
+$StageRootFull = (Resolve-Path -LiteralPath $StageRoot).Path.TrimEnd('\', '/')
+$StagedFiles = @(Get-ChildItem -LiteralPath $StageRootFull -Recurse -File | Where-Object { $_.Name -ne ".zip-stamp" } | Sort-Object FullName)
+$StampPath = Join-Path $StageRootFull ".zip-stamp"
+$Sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $StampBuilder = New-Object System.Text.StringBuilder
+    [void]$StampBuilder.AppendLine("version=$ResolvedVersion")
+    [void]$StampBuilder.AppendLine("assemblyVersion=$ManifestAssemblyVersion")
+    [void]$StampBuilder.AppendLine("repoSlug=$EffectiveRepoSlug")
+    [void]$StampBuilder.AppendLine("includePdb=$IncludePdb")
+    foreach ($file in $StagedFiles) {
+        $entryPath = $file.FullName.Substring($StageRootFull.Length).TrimStart('\', '/') -replace '\\', '/'
+        [void]$StampBuilder.AppendLine("$entryPath|$($file.Length)|$($file.LastWriteTimeUtc.Ticks)")
+    }
+    $StampBytes = [System.Text.Encoding]::UTF8.GetBytes($StampBuilder.ToString())
+    $StampHash = ([System.BitConverter]::ToString($Sha256.ComputeHash($StampBytes)) -replace '-', '').ToLowerInvariant()
+} finally {
+    $Sha256.Dispose()
+}
+
+$ExistingStamp = if (Test-Path -LiteralPath $StampPath) { (Get-Content -LiteralPath $StampPath -Raw -Encoding UTF8).Trim() } else { "" }
+if (-not $Force -and $ExistingStamp -eq $StampHash -and (Test-Path -LiteralPath $EffectiveOutZip) -and (Test-Path -LiteralPath $EffectiveOutPluginMaster)) {
+    $CachedZipInfo = Get-Item -LiteralPath $EffectiveOutZip
+    Write-Host ("OK   Dalamud release unchanged (skipped re-zip) -> {0} ({1:N2} MB, {2} files, v{3})" -f `
+        $CachedZipInfo.FullName, ($CachedZipInfo.Length / 1MB), $StagedFiles.Count, $ResolvedVersion)
+    exit 0
+}
+
+# 8. Create FLAT ZIP with POSIX forward-slash entry paths (cross-platform safe under Windows PowerShell 5.1).
 $ZipDir = Split-Path -Parent $EffectiveOutZip
 if (-not [string]::IsNullOrWhiteSpace($ZipDir) -and -not (Test-Path -LiteralPath $ZipDir)) {
     New-Item -ItemType Directory -Force -Path $ZipDir | Out-Null
@@ -275,8 +311,6 @@ if (Test-Path -LiteralPath $EffectiveOutZip) {
     Remove-Item -LiteralPath $EffectiveOutZip -Force
 }
 
-$StageRootFull = (Resolve-Path -LiteralPath $StageRoot).Path.TrimEnd('\', '/')
-$StagedFiles = @(Get-ChildItem -LiteralPath $StageRootFull -Recurse -File | Sort-Object FullName)
 $Archive = [System.IO.Compression.ZipFile]::Open($EffectiveOutZip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
     foreach ($file in $StagedFiles) {
@@ -368,6 +402,12 @@ try {
         if ($name -match '^ACR/([^/]+)/([^/]+\.dll)$' -and ($Matches[2] -ieq "$($Matches[1]).dll")) {
             $AcrEntryDllCount++
         }
+        if ($name -match '^(Duties|Timelines)/') {
+            throw "ZIP validation failed: legacy root must not be shipped in the release package: $name (content belongs under Packs/_official/)."
+        }
+        if ($name -match '^Packs/_official/(shards|timeline)/') {
+            throw "ZIP validation failed: legacy Pack v1 directory must not be shipped in the release package: $name (Pack v2 uses Packs/_official/{index,global,duties}/)."
+        }
         [void]$EntrySet.Add($name)
     }
 
@@ -377,8 +417,7 @@ try {
         "AEAssist4.deps.json",
         "images/icon.png",
         "pack-combat-logs.bat",
-        "Timelines/_baseline/timeline-repo.json",
-        "Duties/manifest.json"
+        "Packs/_official/pack.json"
     )
     foreach ($reqEntry in $RequiredEntries) {
         if (-not $EntrySet.Contains($reqEntry)) {
@@ -388,8 +427,212 @@ try {
     if ($EntrySet | Where-Object { $_.StartsWith("TimelineSkills/", [System.StringComparison]::OrdinalIgnoreCase) }) {
         throw "ZIP validation failed: TimelineSkills/ must be shipped in AEAssist4-Tools.zip, not AEAssist4.zip."
     }
+    foreach ($entryName in $EntrySet) {
+        if ($entryName -match '(^|/)(_bmr_drafts|drafts|job-profiles)(/|$)' -or $entryName -match '(^|/)\.cache(/|$)' -or $entryName -like '*.tmp-*') {
+            throw "ZIP validation failed: draft/cache artifact leaked into release package: $entryName"
+        }
+    }
     if ($AcrEntryDllCount -lt 1) {
         throw "ZIP validation failed: no bundled ACR entry assemblies found under ACR/<Name>/<Name>.dll."
+    }
+
+    # Official content-pack v2 readback: every L0 -> L1 -> L2 index and every leaf/folded file must be present
+    # in the ZIP with matching sha256. Missing files/hash drift hard-fail packaging instead of shipping an incomplete pack.
+    $PackIndexFile = Join-Path $PacksOfficialSrcDir "pack.json"
+    $PackDoc = Get-Content -LiteralPath $PackIndexFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ([string]$PackDoc.schema -ne "aeassist4-content-pack-v2" -or [int]$PackDoc.schemaVersion -ne 2) {
+        throw "ZIP validation failed: unsupported content pack schema '$($PackDoc.schema)' v$($PackDoc.schemaVersion)."
+    }
+    $PackEntries = New-Object System.Collections.Generic.List[object]
+    foreach ($staticEntry in @($PackDoc.static)) {
+        [void]$PackEntries.Add($staticEntry)
+    }
+    $DutyIndexCount = 0
+    $BucketCount = 0
+    $JobShardCount = 0
+    function Get-PackZipRelativePath {
+        param($PackEntry, [string]$RelativePath)
+        # Pack v2: all entries use root='bundle' with path relative to pack root under global/ or duties/.
+        if ([string]$PackEntry.root -ne "bundle") {
+            throw "ZIP validation failed: content pack entry root must be 'bundle' (got '$([string]$PackEntry.root)'); regenerate the index with DutyDataGen index --pack data/packs/_official."
+        }
+        if ([string]::IsNullOrWhiteSpace($RelativePath) -or $RelativePath.StartsWith('/') -or $RelativePath.Contains('\') -or $RelativePath -match '(^|/)\.\.(/|$)') {
+            throw "ZIP validation failed: unsafe content pack path '$RelativePath'."
+        }
+        if ($RelativePath -notmatch '^(duties|global|index)/') {
+            throw "ZIP validation failed: content pack path '$RelativePath' must start with 'duties/', 'global/', or 'index/' (bundle relative)."
+        }
+        return "Packs/_official/$RelativePath"
+    }
+    function Get-ZipEntrySha256 {
+        param($Archive, [string]$EntryName, [string]$Context)
+        $zipEntry = $Archive.GetEntry($EntryName)
+        if ($null -eq $zipEntry) {
+            throw "ZIP validation failed: content pack entry $Context is missing file '$EntryName'."
+        }
+        $stream = $zipEntry.Open()
+        try {
+            return ([System.BitConverter]::ToString($PackSha256.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    }
+    function Read-ZipVerifiedJson {
+        param($Archive, [string]$RelativePath, [string]$RequiredPrefix, [string]$ExpectedSha, [string]$Context)
+        if ([string]::IsNullOrWhiteSpace($RelativePath) -or -not $RelativePath.StartsWith($RequiredPrefix, [System.StringComparison]::Ordinal) -or $RelativePath.Contains('\') -or $RelativePath -match '(^|/)\.\.(/|$)') {
+            throw "ZIP validation failed: unsafe content pack $Context path '$RelativePath'."
+        }
+        $zipRel = "Packs/_official/$RelativePath"
+        $actualSha = Get-ZipEntrySha256 $Archive $zipRel $Context
+        if ($actualSha -ne $ExpectedSha) {
+            throw "ZIP validation failed: content pack $Context sha256 mismatch (zip=$actualSha, index=$ExpectedSha)."
+        }
+        $zipEntry = $Archive.GetEntry($zipRel)
+        $stream = $zipEntry.Open()
+        $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
+        try {
+            return $reader.ReadToEnd() | ConvertFrom-Json
+        } finally {
+            $reader.Dispose()
+            $stream.Dispose()
+        }
+    }
+    function Get-ScriptGroupSha256 {
+        param([object[]]$Files)
+        $sorted = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $Files) {
+            [void]$sorted.Add($item)
+        }
+        $sorted.Sort([System.Comparison[object]]{
+            param($a, $b)
+            [string]::CompareOrdinal([string]$a.path, [string]$b.path)
+        })
+        $sb = New-Object System.Text.StringBuilder
+        foreach ($f in $sorted) {
+            [void]$sb.Append([string]$f.path).Append([char]0).Append([string]$f.sha256).Append("`n")
+        }
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+        return ([System.BitConverter]::ToString($PackSha256.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+    }
+    $PackSha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($dutyDesc in @($PackDoc.dutyIndexes)) {
+            $dutyKey = [string]$dutyDesc.dutyKey
+            $dutyRel = [string]$dutyDesc.path
+            $dutyDoc = Read-ZipVerifiedJson $VerifyArchive $dutyRel "index/duties/" ([string]$dutyDesc.sha256) "dutyIndex '$dutyKey'"
+            if ([string]$dutyDoc.schema -ne "aeassist4-content-pack-duty-v2" -or [int]$dutyDoc.schemaVersion -ne 2) {
+                throw "ZIP validation failed: unsupported duty index schema '$($dutyDoc.schema)' in '$dutyKey'."
+            }
+            if ([string]$dutyDoc.dutyKey -ne $dutyKey) {
+                throw "ZIP validation failed: duty index dutyKey mismatch in '$dutyRel' (expected '$dutyKey', actual '$($dutyDoc.dutyKey)')."
+            }
+            $dutyEntries = @($dutyDoc.entries)
+            if ($dutyEntries.Count -ne [int]$dutyDesc.entryCount) {
+                throw "ZIP validation failed: duty index '$dutyKey' entryCount mismatch (declared=$([int]$dutyDesc.entryCount), actual=$($dutyEntries.Count))."
+            }
+            foreach ($entry in $dutyEntries) {
+                [void]$PackEntries.Add($entry)
+            }
+            $dutyJobShards = @($dutyDoc.jobShards)
+            if ($dutyJobShards.Count -ne [int]$dutyDesc.jobShardCount) {
+                throw "ZIP validation failed: duty index '$dutyKey' jobShardCount mismatch (declared=$([int]$dutyDesc.jobShardCount), actual=$($dutyJobShards.Count))."
+            }
+            foreach ($jobShardDesc in $dutyJobShards) {
+                $acrId = [string]$jobShardDesc.acrId
+                $shardRel = [string]$jobShardDesc.path
+                $shardDoc = Read-ZipVerifiedJson $VerifyArchive $shardRel "index/timeline/" ([string]$jobShardDesc.sha256) "jobShard '$dutyKey/$acrId'"
+                if ([string]$shardDoc.schema -ne "aeassist4-content-pack-job-shard-v2" -or [int]$shardDoc.schemaVersion -ne 2) {
+                    throw "ZIP validation failed: unsupported job shard schema '$($shardDoc.schema)' in '$dutyKey/$acrId'."
+                }
+                if ([string]$shardDoc.dutyKey -ne $dutyKey -or [string]$shardDoc.acrId -ne $acrId) {
+                    throw "ZIP validation failed: job shard identity mismatch in '$shardRel' (expected '$dutyKey/$acrId', actual '$($shardDoc.dutyKey)/$($shardDoc.acrId)')."
+                }
+                $shardEntries = @($shardDoc.entries)
+                if ($shardEntries.Count -ne [int]$jobShardDesc.entryCount) {
+                    throw "ZIP validation failed: job shard '$dutyKey/$acrId' entryCount mismatch (declared=$([int]$jobShardDesc.entryCount), actual=$($shardEntries.Count))."
+                }
+                foreach ($shardEntry in $shardEntries) {
+                    [void]$PackEntries.Add($shardEntry)
+                }
+                $JobShardCount++
+            }
+            $DutyIndexCount++
+        }
+        foreach ($bucketDesc in @($PackDoc.dutyBuckets)) {
+            $bucketId = [string]$bucketDesc.id
+            $bucketRel = [string]$bucketDesc.path
+            $bucketDoc = Read-ZipVerifiedJson $VerifyArchive $bucketRel "index/duties/bucket-" ([string]$bucketDesc.sha256) "dutyBucket '$bucketId'"
+            if ([string]$bucketDoc.schema -ne "aeassist4-content-pack-bucket-v2" -or [int]$bucketDoc.schemaVersion -ne 2) {
+                throw "ZIP validation failed: unsupported duty bucket schema '$($bucketDoc.schema)' in '$bucketId'."
+            }
+            if ([string]$bucketDoc.bucketId -ne $bucketId) {
+                throw "ZIP validation failed: duty bucket id mismatch in '$bucketRel' (expected '$bucketId', actual '$($bucketDoc.bucketId)')."
+            }
+            $bucketEntries = @($bucketDoc.entries)
+            if ($bucketEntries.Count -ne [int]$bucketDesc.entryCount) {
+                throw "ZIP validation failed: duty bucket '$bucketId' entryCount mismatch (declared=$([int]$bucketDesc.entryCount), actual=$($bucketEntries.Count))."
+            }
+            foreach ($bucketEntry in $bucketEntries) {
+                [void]$PackEntries.Add($bucketEntry)
+            }
+            $BucketCount++
+        }
+        if ($PackEntries.Count -lt 1) {
+            throw "ZIP validation failed: content pack index has no entries."
+        }
+        $LeafFilesVerified = 0
+        foreach ($packEntry in $PackEntries) {
+            $EntryContext = "'$($packEntry.dutyKey)/$($packEntry.role)/$($packEntry.variant)'"
+            $expected = [string]$packEntry.sha256
+            $role = [string]$packEntry.role
+            if ($role -in @("encounterScript", "overworldScript")) {
+                $packFiles = @($packEntry.files)
+                if ($packFiles.Count -eq 0) {
+                    throw "ZIP validation failed: content pack entry $EntryContext has no files[]."
+                }
+                foreach ($packFile in $packFiles) {
+                    $zipRel = Get-PackZipRelativePath $packEntry ([string]$packFile.path)
+                    $actual = Get-ZipEntrySha256 $VerifyArchive $zipRel "$EntryContext file '$($packFile.path)'"
+                    if ($actual -ne [string]$packFile.sha256) {
+                        throw "ZIP validation failed: content pack entry $EntryContext file '$($packFile.path)' sha256 mismatch (zip=$actual, index=$($packFile.sha256))."
+                    }
+                    $LeafFilesVerified++
+                }
+                $actualGroupHash = Get-ScriptGroupSha256 $packFiles
+                if ($actualGroupHash -ne $expected) {
+                    throw "ZIP validation failed: content pack entry $EntryContext group sha256 mismatch (computed=$actualGroupHash, index=$expected)."
+                }
+            } elseif ($role -eq "jobAxis") {
+                $zipRel = Get-PackZipRelativePath $packEntry ([string]$packEntry.path)
+                $actual = Get-ZipEntrySha256 $VerifyArchive $zipRel $EntryContext
+                if ($actual -ne $expected) {
+                    throw "ZIP validation failed: content pack entry $EntryContext sha256 mismatch (zip=$actual, index=$expected)."
+                }
+                $LeafFilesVerified++
+                $foldedFiles = @($packEntry.files)
+                if ($foldedFiles.Count -eq 0) {
+                    throw "ZIP validation failed: content pack jobAxis $EntryContext has no folded files[]."
+                }
+                foreach ($packFile in $foldedFiles) {
+                    $fileZipRel = Get-PackZipRelativePath $packEntry ([string]$packFile.path)
+                    $actualFileSha = Get-ZipEntrySha256 $VerifyArchive $fileZipRel "$EntryContext script '$($packFile.path)'"
+                    if ($actualFileSha -ne [string]$packFile.sha256) {
+                        throw "ZIP validation failed: content pack entry $EntryContext script '$($packFile.path)' sha256 mismatch (zip=$actualFileSha, index=$($packFile.sha256))."
+                    }
+                    $LeafFilesVerified++
+                }
+            } else {
+                $zipRel = Get-PackZipRelativePath $packEntry ([string]$packEntry.path)
+                $actual = Get-ZipEntrySha256 $VerifyArchive $zipRel $EntryContext
+                if ($actual -ne $expected) {
+                    throw "ZIP validation failed: content pack entry $EntryContext sha256 mismatch (zip=$actual, index=$expected)."
+                }
+                $LeafFilesVerified++
+            }
+        }
+        Write-Host ("OK   release ZIP content-pack readback: {0} entries, {1} files verified (presence + sha256; {2} dutyIndexes, {3} buckets, {4} jobShards)" -f $PackEntries.Count, $LeafFilesVerified, $DutyIndexCount, $BucketCount, $JobShardCount)
+    } finally {
+        $PackSha256.Dispose()
     }
 } finally {
     $VerifyArchive.Dispose()
@@ -417,6 +660,7 @@ if ($null -ne $FirstEntry.PSObject.Properties['Changelog']) {
     throw "pluginmaster.json validation failed: Changelog field must be omitted."
 }
 
+[System.IO.File]::WriteAllText($StampPath, $StampHash + "`n", $Utf8NoBom)
 $ZipInfo = Get-Item -LiteralPath $EffectiveOutZip
 Write-Host ("OK   packaged Dalamud release -> {0} ({1:N2} MB, {2} files, {3} ACR packages, v{4} / AssemblyVersion {5})" -f `
     $ZipInfo.FullName, ($ZipInfo.Length / 1MB), $StagedFiles.Count, $AcrPackages.Count, $ResolvedVersion, $ManifestAssemblyVersion)

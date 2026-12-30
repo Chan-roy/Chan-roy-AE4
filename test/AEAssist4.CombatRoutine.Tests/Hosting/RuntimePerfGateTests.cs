@@ -10,6 +10,7 @@ using AEAssist4.Framework.Modules;
 using AEAssist4.Framework.OnlineData;
 using AEAssist4.Framework.Windows;
 using AEAssist4.ImGuiEx.Layout;
+using AEAssist4.Simulation;
 using AEAssist4.Simulator.Mocks;
 using AEAssist4.TargetSelector;
 using AEAssist4.Scripting;
@@ -349,39 +350,6 @@ public sealed class RuntimePerfGateTests
     }
 
     [Fact]
-    public void BossModRebornIpcSteadyStateDutyFramesQueryPluginsOnceAndAllocateZeroBytes()
-    {
-        using var plugins = new StubBmrPluginInterface();
-        using var ipc = new BossModRebornIpc(plugins);
-        var frame = default(CombatFrame) with
-        {
-            Header = new(1_000, 1, 1),
-            Encounter = default(EncounterSnapshot) with { InCombat = true, IsPvp = false, DutyState = DutyState.InProgress }
-        };
-
-        for (var i = 0; i < WarmupIterations; i++)
-            _ = ipc.Read(in frame);
-
-        var queriesAfterWarmup = plugins.InstalledPluginQueries;
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 1_000; i++)
-        {
-            var hint = ipc.Read(in frame);
-            if (!hint.HoldCasts || hint.RaidwideAtMs != 2_400)
-                throw new InvalidOperationException("Unexpected BMR IPC hint.");
-        }
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-
-        Assert.Equal(1, queriesAfterWarmup);
-        Assert.Equal(1, plugins.InstalledPluginQueries);
-        Assert.Equal(0, allocated);
-
-        plugins.RaiseActivePluginsChanged();
-        _ = ipc.Read(in frame);
-        Assert.Equal(2, plugins.InstalledPluginQueries);
-    }
-
-    [Fact]
     public void TargetSelectorOutOfCombatIdleWith512StatusesAllocatesZeroBytes()
     {
         var invincibleQueries = 0;
@@ -395,11 +363,7 @@ public sealed class RuntimePerfGateTests
                 ExcludeTrainingDummies = true
             }
         };
-        var selector = new TargetSelectorService(configuration, new StubMemApiTarget(), [], () =>
-        {
-            invincibleQueries++;
-            return new HashSet<uint> { 325 };
-        });
+        var selector = new TargetSelectorService(configuration, new StubMemApiTarget(), []);
 
         var friendlies = new EntitySnapshot[8];
         for (var i = 0; i < friendlies.Length; i++)
@@ -430,32 +394,42 @@ public sealed class RuntimePerfGateTests
         for (var i = 0; i < statuses.Length; i++)
             statuses[i] = new StatusSnapshot((ulong)(10 + (i % 8)), (uint)(300 + i), 1, 10_000, 0);
 
-        var frame = new CombatFrame
+        var world = new SimulatedCombatWorld();
+        world.SetHeader(70, 1);
+        world.SetCurrentTarget(null);
+        world.SetEnemyList([]);
+        world.SetEncounter(world.Encounter with { InCombat = false, DutyState = DutyState.None, IsPvp = false });
+        world.SetEntities(friendlies.Select(entity => new SimEntity(entity, "Friendly")).ToArray());
+        world.SetStatuses(statuses);
+        var publisher = new CombatFramePublisher(world, new TargetMemory())
         {
-            Header = new CombatFrameHeader(1_000, 70, 1),
-            Player = default(PlayerSnapshot) with { ObjectId = 1, InCombat = false },
-            Encounter = default(EncounterSnapshot) with { InCombat = false, DutyState = DutyState.None, IsPvp = false },
-            Entities = friendlies,
-            Statuses = statuses,
-            EnemyList = new(Availability.Available, default)
+            InvincibleStatus = () =>
+            {
+                invincibleQueries++;
+                return new HashSet<uint> { 325 };
+            }
         };
-
-        for (var i = 0; i < WarmupIterations; i++)
+        Assert.True(publisher.TryPublish(frame =>
         {
-            frame = frame with { Header = frame.Header with { SampledAtMs = 1_000 + i * 16L } };
-            _ = selector.TrySelectTarget(in frame, out _);
-        }
+            Assert.Equal(512, frame.Statuses.Length);
 
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < MeasureIterations; i++)
-        {
-            frame = frame with { Header = frame.Header with { SampledAtMs = 1_000 + (WarmupIterations + i) * 16L } };
-            if (selector.TrySelectTarget(in frame, out _))
-                throw new InvalidOperationException("Unexpected target selection out of combat.");
-        }
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            for (var i = 0; i < WarmupIterations; i++)
+            {
+                frame = frame with { Header = frame.Header with { SampledAtMs = 1_000 + i * 16L } };
+                _ = selector.TrySelectTarget(in frame, out _);
+            }
 
-        Assert.Equal(0, allocated);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < MeasureIterations; i++)
+            {
+                frame = frame with { Header = frame.Header with { SampledAtMs = 1_000 + (WarmupIterations + i) * 16L } };
+                if (selector.TrySelectTarget(in frame, out _))
+                    throw new InvalidOperationException("Unexpected target selection out of combat.");
+            }
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+            Assert.Equal(0, allocated);
+        }));
         Assert.Equal(0, invincibleQueries);
     }
 
@@ -707,87 +681,6 @@ public sealed class RuntimePerfGateTests
 
     // 使用无 DispatchProxy 的轻量桩对象，保证零分配测量不受反射代理干扰。
     private sealed class TempConfigPluginInterface(string configDirectory) : MockPluginInterface(new MockUiBuilder(), configDirectory);
-
-    private sealed class StubBmrPluginInterface : MockPluginInterface, IDalamudPluginInterface
-    {
-        private readonly IExposedPlugin[] _plugins = [new StubExposedPlugin()];
-        private readonly StubCallGateSubscriber<bool> _movement = new(true);
-        private readonly StubCallGateSubscriber<float> _timelineRaidwide = new(2.3f);
-        private readonly StubCallGateSubscriber<float> _predictedRaidwide = new(1.4f);
-        private readonly StubCallGateSubscriber<float> _timelineTankBuster = new(2.75f);
-        private readonly StubCallGateSubscriber<float> _predictedTankBuster = new(1.75f);
-        private readonly StubCallGateSubscriber<float> _maxCastTime = new(1.25f);
-        private readonly StubCallGateSubscriber<bool> _forceCancelCast = new(false);
-        private readonly StubCallGateSubscriber<bool> _forceCancelCastAi = new(false);
-        private readonly StubCallGateSubscriber<int> _specialModeType = new(0);
-        private readonly StubCallGateSubscriber<float> _specialModeIn = new(float.MaxValue);
-        private readonly StubCallGateSubscriber<float> _timelineKnockback = new(float.MaxValue);
-        private readonly StubCallGateSubscriber<float> _predictedKnockback = new(float.MaxValue);
-
-        public StubBmrPluginInterface() : base(new MockUiBuilder()) { }
-
-        public int InstalledPluginQueries { get; private set; }
-
-        public new IEnumerable<IExposedPlugin> InstalledPlugins
-        {
-            get
-            {
-                InstalledPluginQueries++;
-                return _plugins;
-            }
-        }
-
-        public new event IDalamudPluginInterface.ActivePluginsChangedDelegate? ActivePluginsChanged;
-
-        public void RaiseActivePluginsChanged() => ActivePluginsChanged?.Invoke(null!);
-
-        public new ICallGateSubscriber<TRet> GetIpcSubscriber<TRet>(string name) => name switch
-        {
-            "BossMod.Movement.IsMoving" => (ICallGateSubscriber<TRet>)(object)_movement,
-            "BossMod.Timeline.NextRaidwideIn" => (ICallGateSubscriber<TRet>)(object)_timelineRaidwide,
-            "BossMod.Hints.NextRaidwideDamageIn" => (ICallGateSubscriber<TRet>)(object)_predictedRaidwide,
-            "BossMod.Timeline.NextTankbusterIn" => (ICallGateSubscriber<TRet>)(object)_timelineTankBuster,
-            "BossMod.Hints.NextTankbusterDamageIn" => (ICallGateSubscriber<TRet>)(object)_predictedTankBuster,
-            "BossMod.Hints.MaxCastTime" => (ICallGateSubscriber<TRet>)(object)_maxCastTime,
-            "BossMod.Hints.ForceCancelCastMechanic" => (ICallGateSubscriber<TRet>)(object)_forceCancelCast,
-            "BossMod.Hints.ForceCancelCastMechanicAI" => (ICallGateSubscriber<TRet>)(object)_forceCancelCastAi,
-            "BossMod.Hints.SpecialModeType" => (ICallGateSubscriber<TRet>)(object)_specialModeType,
-            "BossMod.Hints.SpecialModeIn" => (ICallGateSubscriber<TRet>)(object)_specialModeIn,
-            "BossMod.Timeline.NextKnockbackIn" => (ICallGateSubscriber<TRet>)(object)_timelineKnockback,
-            "BossMod.Hints.NextKnockbackIn" => (ICallGateSubscriber<TRet>)(object)_predictedKnockback,
-            _ => throw new InvalidOperationException($"Unexpected IPC channel: {name}")
-        };
-    }
-
-    private sealed class StubExposedPlugin : IExposedPlugin
-    {
-        public string Name => "BossModReborn";
-        public string InternalName => "BossModReborn";
-        public bool IsLoaded => true;
-        public bool IsOutdated => false;
-        public bool IsTesting => false;
-        public bool IsOrphaned => false;
-        public bool IsDecommissioned => false;
-        public bool IsBanned => false;
-        public bool IsDev => false;
-        public bool IsThirdParty => true;
-        public Version Version => new(1, 0);
-        public ILocalPluginManifest Manifest => null!;
-        public bool HasMainUi => false;
-        public bool HasConfigUi => false;
-        public void OpenMainUi() { }
-        public void OpenConfigUi() { }
-    }
-
-    private sealed class StubCallGateSubscriber<TRet>(TRet value) : ICallGateSubscriber<TRet>
-    {
-        public bool HasAction => false;
-        public bool HasFunction => true;
-        public void InvokeAction() { }
-        public TRet InvokeFunc() => value;
-        public void Subscribe(Action action) { }
-        public void Unsubscribe(Action action) { }
-    }
 
     private sealed class StubMemApiTarget : IMemApiTarget
     {

@@ -341,18 +341,30 @@ public sealed class Wave2PipelineAndObjectiveIntegrationTests : IDisposable
 
         trueNorthCharges = 2u;
         plainCoord.OnCombatFrame(in channelFrame, isCombatPaused: false, isCombatStopped: false);
-        var withTrueNorthCv = plainCoord.LastCombatValueField;
-        Assert.Equal(PositionalSide.Flank, withTrueNorthCv.DesiredPositional);
-        Assert.True(withTrueNorthCv.TrueNorthAvailableWeight >= 0.75f);
+        var withTwoChargesCv = plainCoord.LastCombatValueField;
+        Assert.Equal(PositionalSide.Flank, withTwoChargesCv.DesiredPositional);
+        // 持有未消耗的 2 层真北充能绝不压低走身位权重，避免浪费充能。
+        Assert.False(withTwoChargesCv.TrueNorthSuppressed);
+        Assert.True(withTwoChargesCv.ComputeEffectivePositionalWeight() > 0f);
 
         trueNorthCharges = 0u;
         var channelFrame2 = MakeSamuraiFrame(12_100L, 100u, playerPos: new Vector3(0f, 0f, 4f), comboLastActionId: 0u);
         var flankSnap2 = flankSnap with { SampledAtMs = 12_100L };
         positionalChannel.Publish(in flankSnap2);
         plainCoord.OnCombatFrame(in channelFrame2, isCombatPaused: false, isCombatStopped: false);
-        var withoutTrueNorthCv = plainCoord.LastCombatValueField;
-        Assert.Equal(0f, withoutTrueNorthCv.TrueNorthAvailableWeight);
-        Assert.True(withoutTrueNorthCv.ComputeEffectivePositionalWeight() > withTrueNorthCv.ComputeEffectivePositionalWeight());
+        var withoutChargesCv = plainCoord.LastCombatValueField;
+        Assert.Equal(0f, withoutChargesCv.TrueNorthAvailableWeight);
+        Assert.Equal(withoutChargesCv.ComputeEffectivePositionalWeight(), withTwoChargesCv.ComputeEffectivePositionalWeight(), precision: 4);
+
+        // 仅当真北 Buff 已激活（HasTrueNorth = true）时才显式抑制身位走位权重归零。
+        var channelFrame3 = MakeSamuraiFrame(12_200L, 100u, playerPos: new Vector3(0f, 0f, 4f), comboLastActionId: 0u);
+        var activeTnSnap = flankSnap with { SampledAtMs = 12_200L, HasTrueNorth = true };
+        positionalChannel.Publish(in activeTnSnap);
+        plainCoord.OnCombatFrame(in channelFrame3, isCombatPaused: false, isCombatStopped: false);
+        var withActiveTnBuffCv = plainCoord.LastCombatValueField;
+        Assert.True(withActiveTnBuffCv.TrueNorthSuppressed);
+        Assert.Equal(1.0f, withActiveTnBuffCv.TrueNorthAvailableWeight);
+        Assert.Equal(0f, withActiveTnBuffCv.ComputeEffectivePositionalWeight());
     }
 
     [Fact]
@@ -402,6 +414,28 @@ public sealed class Wave2PipelineAndObjectiveIntegrationTests : IDisposable
         Assert.True(coord.LastKnockbackPlan.SuppressKnockbackPreImage);
         Assert.Equal(AntiKnockbackPlanMode.PlanAUseAntiKnockback, coord.LastAntiKnockbackPlan);
         Assert.NotNull(hintsChannel.LatestOutput.KnockbackAtMs);
+
+        // 距离击退 1.4 秒时已计划防击退，仍无免疫。步行保持 Plan A，位移不能把人送出西界。
+        var start = new Vector3(-2f, 0f, 0f);
+        var unsafeDestination = new Vector3(-12f, 0f, 0f);
+        var pending = MakeKnockbackFrame(11_600L, territoryId, dirKbCastId, 1_400L, start, emitCastStarted: false);
+        coord.OnCombatFrame(in pending, isCombatPaused: false, isCombatStopped: false);
+        Assert.Equal(KnockbackArbitrationMode.PlanA_UseAntiKnockback, coord.LastKnockbackPlan.Mode);
+        Assert.True(coord.LastKnockbackPlan.SuppressKnockbackPreImage);
+        Assert.True(hintsChannel.IsMechanicsSolverActive);
+        Assert.True(hintsChannel.IsPositionSafe(in pending, start));
+        Assert.False(hintsChannel.IsPositionSafe(in pending, unsafeDestination));
+        Assert.False(hintsChannel.IsDashSafe(in pending, start, unsafeDestination));
+
+        // 下一帧确认免疫足够覆盖，落点恢复可用，不能复用上一帧的预像。
+        var covered = MakeKnockbackFrame(11_650L, territoryId, dirKbCastId, 1_350L, start, emitCastStarted: false) with
+        {
+            Statuses = new[] { new StatusSnapshot(PlayerId, KnockbackPreImage.ArmsLengthStatusId, PlayerId, 4_000L, null) }
+        };
+        coord.OnCombatFrame(in covered, isCombatPaused: false, isCombatStopped: false);
+        Assert.Equal(KnockbackArbitrationMode.AlreadyImmuneStay, coord.LastKnockbackPlan.Mode);
+        Assert.True(hintsChannel.IsPositionSafe(in covered, unsafeDestination));
+        Assert.True(hintsChannel.IsDashSafe(in covered, start, unsafeDestination));
     }
 
     public void Dispose()
@@ -702,6 +736,8 @@ public sealed class Wave2PipelineAndObjectiveIntegrationTests : IDisposable
                 }
             ]
         };
-        File.WriteAllText(Path.Combine(_rootDir, "manifest.json"), JsonSerializer.Serialize(manifest));
+        var manifestDir = Path.Combine(_rootDir, "global", "duties");
+        Directory.CreateDirectory(manifestDir);
+        File.WriteAllText(Path.Combine(manifestDir, "manifest.json"), JsonSerializer.Serialize(manifest));
     }
 }

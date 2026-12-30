@@ -20,6 +20,28 @@ internal readonly struct GuardGateOutput
     public bool ManualOverrideActive { get; init; }
 }
 
+/// <summary>冻结（Freezing）防冻连续微移的局部绕圈会话状态（纯值类型、零堆分配）。</summary>
+internal struct FreezingOrbitState
+{
+    /// <summary>上一帧确认的单位移动方向。</summary>
+    public Vector2 PreferredDir;
+    /// <summary>局部绕圈圆心 XZ 坐标（仅在 <see cref="HasOrbitAnchor"/> 为真时有效）。</summary>
+    public Vector2 OrbitCenterXZ;
+    /// <summary>局部绕圈旋转符号（+1 为逆时针，-1 为顺时针）。</summary>
+    public float OrbitTurnSign;
+    /// <summary>是否已建立有效的局部绕圈圆心锚点。</summary>
+    public bool HasOrbitAnchor;
+
+    /// <summary>清空冻结防冻局部绕圈状态。</summary>
+    public void Reset()
+    {
+        PreferredDir = Vector2.Zero;
+        OrbitCenterXZ = Vector2.Zero;
+        OrbitTurnSign = 0f;
+        HasOrbitAnchor = false;
+    }
+}
+
 /// <summary>离散位移状态机跨帧会话状态（显式外置，便于独立无头测试与重置）。</summary>
 internal struct MobilitySessionState
 {
@@ -78,6 +100,10 @@ internal struct SprintSessionState
     public bool PrevWantSprint;
     /// <summary>最近一次下发的冲刺预约请求。</summary>
     public SprintScheduleRequest? LastRequest;
+    /// <summary>输出优化冲刺候选连续持续起点时间戳（毫秒；0 表示未处于候选防抖期）。</summary>
+    public long UptimeCandidateSinceMs;
+    /// <summary>输出优化冲刺候选启动防抖时的目标落点（用于检测目标点跳变 >= 2y 时重置稳定计时）。</summary>
+    public Vector2 UptimeCandidateAnchorXZ;
 
     /// <summary>清空冲刺会话状态。</summary>
     public void Reset()
@@ -86,6 +112,8 @@ internal struct SprintSessionState
         PrevPriority = default;
         PrevWantSprint = false;
         LastRequest = null;
+        UptimeCandidateSinceMs = 0L;
+        UptimeCandidateAnchorXZ = Vector2.Zero;
     }
 }
 
@@ -163,11 +191,30 @@ internal struct TrustLogEdgeState
     public bool PrevNeedsMove;
     /// <summary>上一帧移动目标点。</summary>
     public Vector2 PrevTargetXZ;
+    /// <summary>是否已记录过近战身位与真北规划边沿日志。</summary>
+    public bool HasLoggedPositional;
+    /// <summary>上一帧生效目标身位。</summary>
+    public byte PrevPosSide;
+    /// <summary>上一帧推荐身位分支。</summary>
+    public byte PrevPosRecSide;
+    /// <summary>上一帧前瞻视界推荐身位分支。</summary>
+    public byte PrevPosHorizonSide;
+    /// <summary>上一帧真北指令模式。</summary>
+    public TrueNorthDirectiveMode PrevPosDirective;
+    /// <summary>上一帧身位受限原因。</summary>
+    public PositionalLockReason PrevPosLockReason;
+    /// <summary>上一帧是否允许无损重排。</summary>
+    public bool PrevPosCanReorder;
+    /// <summary>上一帧真北是否已激活或承诺。</summary>
+    public bool PrevPosTnCommitted;
+    /// <summary>上一帧是否处于平静帧身位微调。</summary>
+    public bool PrevPosCalmSteer;
 
     /// <summary>复位上下文边沿缓存。</summary>
     public void ResetContextEdge()
     {
         HasLoggedContext = false;
+        HasLoggedPositional = false;
         LastSession = null;
         LastFile = null;
     }

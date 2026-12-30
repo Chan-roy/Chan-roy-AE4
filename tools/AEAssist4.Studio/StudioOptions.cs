@@ -11,13 +11,19 @@ public sealed class StudioOptions
     /// <summary>监听端口（0 表示自动分配本地回环临时端口）。</summary>
     public int Port { get; init; } = DefaultCliPort;
 
-    /// <summary>纯数据 <c>data/duties</c> 只读基线根目录（留空时自动探测仓库 <c>data/duties</c> 或运行目录 <c>Duties</c>）。</summary>
-    public string? ScriptsDirectory { get; init; }
+    /// <summary>用户可写 <c>Packs/</c> 根目录（留空时自动探测仓库开发布局 <c>Output/&lt;Cfg&gt;/Packs</c> 或 <c>data/packs</c>）；内容包位于 <c>&lt;packsDir&gt;/&lt;packId&gt;/{pack.json,index,global,duties}</c>。</summary>
+    public string? PacksDirectory { get; init; }
 
-    /// <summary>可选的用户可写 Duties 目录（生产环境为 <c>pluginConfigs/AEAssist4/Duties/</c>）；设置后保存的流程只写入此目录。</summary>
-    public string? UserDutiesDirectory { get; init; }
+    /// <summary>可选只读内置 <c>Packs/</c> 根目录（生产环境为安装目录下 <c>Packs/</c>）；保存的流程只写入可写工作区。</summary>
+    public string? BundledPacksDirectory { get; init; }
 
-    /// <summary>用户脚本/配置覆写根目录（默认：设置了 <see cref="UserDutiesDirectory"/> 时落其下 <c>overrides/</c>，否则 <c>Config/Mechanics/Overrides</c>）。</summary>
+    /// <summary>Studio 可写工作区根目录（默认取 <c>runtime-paths.json</c> 的 <c>studioWorkspaceDir</c> 或 <c>{DataRoot}/StudioWorkspace</c>）。</summary>
+    public string? WorkspaceDirectory { get; init; }
+
+    /// <summary>工作区内的项目子目录名（默认 <c>default</c>；WIP 文件写入 <c>&lt;WorkspaceDirectory&gt;/&lt;ProjectId&gt;/duties/</c> 与 <c>overrides/</c>）。</summary>
+    public string ProjectId { get; init; } = "default";
+
+    /// <summary>用户脚本/配置覆写根目录（默认落在用户包根目录下 <c>overrides/</c>）。</summary>
     public string? OverridesDirectory { get; init; }
 
     /// <summary>Roslyn 可选脚本编译磁盘缓存目录（留空时自动落在临时目录）。</summary>

@@ -20,6 +20,34 @@ internal static class AcrComponentRenderer
 {
     // 无 DI 容器启动的纯单元测试回退服务实例；生产与集成环境均走会话关联的 RotationUiService 实例。
     private static readonly RotationUiService DetachedFallbackUiService = new();
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("AEAssist4", "AEAS0011", Justification = "UI-thread-only bounded control ID cache.")]
+    private static readonly Dictionary<(string Rotation, string Key), string> ControlIdCache = new();
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("AEAssist4", "AEAS0011", Justification = "UI-thread-only bounded card ID cache.")]
+    private static readonly Dictionary<(string Prefix, string Rotation, int Index), string> CardIdCache = new();
+
+    private static string CachedControlId(string rotation, string key)
+    {
+        var cacheKey = (rotation, key);
+        if (ControlIdCache.TryGetValue(cacheKey, out var cached))
+            return cached;
+        var created = $"rotation-ui-{rotation}-{key}";
+        if (ControlIdCache.Count >= 512)
+            ControlIdCache.Clear();
+        ControlIdCache[cacheKey] = created;
+        return created;
+    }
+
+    private static string CachedCardId(string prefix, string rotation, int index)
+    {
+        var cacheKey = (prefix, rotation, index);
+        if (CardIdCache.TryGetValue(cacheKey, out var cached))
+            return cached;
+        var created = $"{prefix}-{rotation}-{index}";
+        if (CardIdCache.Count >= 256)
+            CardIdCache.Clear();
+        CardIdCache[cacheKey] = created;
+        return created;
+    }
 
     private static RotationUiService ResolveUiService(IRotationUiSession? ui = null) =>
         RotationUiService.TryGetOwnerService(ui)
@@ -66,7 +94,7 @@ internal static class AcrComponentRenderer
             var controls = section.Controls;
             new Card
             {
-                Id = $"{cardIdPrefix}-{ui.Owner.Rotation}-{sectionIndex}",
+                Id = CachedCardId(cardIdPrefix, ui.Owner.Rotation.ToString(), sectionIndex),
                 Label = title,
                 ContentsAction = () =>
                 {
@@ -91,7 +119,7 @@ internal static class AcrComponentRenderer
     {
         // 用 ImRaii 而不是手写 PushID/PopID：派发与写回都会走进别的代码，手工配对漏一处就是 ID 栈泄漏，
         // 而这种泄漏在没有 ImGui context 的无头测试里查不出来（进程级访问违例，连 catch 都走不到）。
-        using var id = ImRaii.PushId($"rotation-ui-{ui.Owner.Rotation}-{definition.Key}");
+        using var id = ImRaii.PushId(CachedControlId(ui.Owner.Rotation.ToString(), definition.Key));
         var label = labelOverride ?? LocalizeLabel(definition.LabelKey, ui);
         var read = snapshot.Read(definition.Key, ExpectedKind(definition.Kind));
         var resolvedClock = clock ?? App.GetService<IClock>();
@@ -230,13 +258,13 @@ internal static class AcrComponentRenderer
         }
         // 选中项在 lambda 里算，写回留到 lambda 外：`read` 是 ref 参数，C# 不允许在 lambda 里碰它（CS1628）。
         string? picked = null;
-        // 下拉框至少要放得下当前选中的那一项（选项名往往很长，固定 200 宽会把它截断），但不超过这一行剩下的宽度。
+        // 下拉框尽量放得下当前选中项，但在窄窗口/高缩放下仍受本行剩余可用宽度限制，避免右端越界。
         var scale = Dalamud.Interface.Utility.ImGuiHelpers.GlobalScale;
         var style = ImGui.GetStyle();
         var fitLogical = (ImGui.CalcTextSize(selectedLabel).X + ImGui.GetFrameHeight() + style.FramePadding.X * 2f) / scale;
         var labelWidth = ImGui.CalcTextSize(label, true).X;
         var availLogical = (ImGui.GetContentRegionAvail().X - (labelWidth > 0f ? labelWidth + style.ItemInnerSpacing.X : 0f)) / scale;
-        widthLogical = MathF.Min(MathF.Max(widthLogical, fitLogical), MathF.Max(widthLogical, availLogical));
+        widthLogical = ComputeSelectWidthLogical(widthLogical, fitLogical, availLogical);
         UiLayout.Width(widthLogical, () =>
         {
             UiSelect.Combo(label, selectedLabel, () =>
@@ -255,22 +283,28 @@ internal static class AcrComponentRenderer
         return true;
     }
 
+    internal static float ComputeSelectWidthLogical(float defaultWidthLogical, float fitLogical, float availLogical)
+    {
+        var desired = MathF.Max(defaultWidthLogical, fitLogical);
+        if (!float.IsFinite(availLogical) || availLogical <= 0f)
+            return desired;
+
+        var minLogical = MathF.Min(defaultWidthLogical, 48f);
+        return MathF.Min(desired, MathF.Max(minLogical, availLogical));
+    }
+
     private static bool DrawSlider(string label, Contracts.UiControl definition, ref SettingRead read)
     {
         var value = (float)read.Value.Number;
         // 格式串由作者声明的 Step 决定（DragFormat）。
         var format = DragFormat(definition.Step);
-        var changed = false;
-        if (HasFiniteSliderBounds(definition))
+        bool changed;
+        using (UiLayout.WithLabeledItemWidth(NumericWidgetWidth, label))
         {
-            UiLayout.Width(NumericWidgetWidth, () => changed = UiInput.SliderFloat(
-                label, ref value, (float)definition.Minimum, (float)definition.Maximum, format));
-        }
-        else
-        {
-            var speed = SliderSpeed(definition);
-            UiLayout.Width(NumericWidgetWidth, () => changed = UiInput.DragFloat(
-                label, ref value, speed, (float)definition.Minimum, (float)definition.Maximum, format));
+            if (HasFiniteSliderBounds(definition))
+                changed = UiInput.SliderFloat(label, ref value, (float)definition.Minimum, (float)definition.Maximum, format);
+            else
+                changed = UiInput.DragFloat(label, ref value, SliderSpeed(definition), (float)definition.Minimum, (float)definition.Maximum, format);
         }
 
         if (!changed)
@@ -321,8 +355,9 @@ internal static class AcrComponentRenderer
     private static bool DrawText(string label, ref SettingRead read)
     {
         var value = read.Value.Text!;
-        var changed = false;
-        UiLayout.Width(200f, () => changed = UiInput.Text(label, ref value));
+        bool changed;
+        using (UiLayout.WithLabeledItemWidth(200f, label))
+            changed = UiInput.Text(label, ref value);
         if (!changed)
             return false;
         read = read with { Value = Contracts.SettingValue.FromText(value) };
@@ -336,8 +371,9 @@ internal static class AcrComponentRenderer
         var max = (int)definition.Maximum;
         // 拖动速度消费作者声明的 Step，所以作者写的 step 不会变成死字段。
         var speed = IntegerSpeed(definition);
-        var changed = false;
-        UiLayout.Width(NumericWidgetWidth, () => changed = UiInput.DragInt(label, ref value, speed, min, max));
+        bool changed;
+        using (UiLayout.WithLabeledItemWidth(NumericWidgetWidth, label))
+            changed = UiInput.DragInt(label, ref value, speed, min, max);
         if (!changed)
             return false;
         read = read with { Value = Contracts.SettingValue.FromInt64(value) };

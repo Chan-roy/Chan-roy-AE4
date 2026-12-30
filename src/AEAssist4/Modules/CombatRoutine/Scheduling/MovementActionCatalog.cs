@@ -1,10 +1,11 @@
 using System.Numerics;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Jobs;
+using AEAssist4.Mechanics;
 
 namespace AEAssist4.CombatRoutine;
 
-/// <summary>位移技能在 BossModReborn 安全检查中的分类。</summary>
+/// <summary>位移技能在安全检查中的分类。</summary>
 internal enum MovementActionKind : byte
 {
     TargetDash = 0,
@@ -39,6 +40,7 @@ internal static class MovementActionCatalog
     private static readonly MovementActionSpec[] WarriorSpecs =
     [
         new(7386, JobId.Warrior, MovementActionKind.TargetDash, DealsDamage: true),
+        new(25753, JobId.Warrior, MovementActionKind.TargetDash, RangeYalms: 20f, DealsDamage: true),
     ];
 
     private static readonly MovementActionSpec[] DarkKnightSpecs =
@@ -134,6 +136,23 @@ internal static class MovementActionCatalog
     [
         new(18325, JobId.BlueMage, MovementActionKind.TargetDash, DealsDamage: true),
         new(11401, JobId.BlueMage, MovementActionKind.GroundTeleport),
+        new(11389, JobId.BlueMage, MovementActionKind.TargetDash, RangeYalms: 20f, DealsDamage: true),
+    ];
+
+    private static readonly MovementActionSpec[] BeastmasterSpecs =
+    [
+        new(44893, JobId.Beastmaster, MovementActionKind.TargetDash, RangeYalms: 20f, DealsDamage: true),
+        new(44930, JobId.Beastmaster, MovementActionKind.TargetDash, RangeYalms: 25f, DealsDamage: true),
+        new(44931, JobId.Beastmaster, MovementActionKind.TargetDash, RangeYalms: 25f, DealsDamage: true),
+    ];
+
+    // 新月岛幻影职业与博兹雅特殊技能位移元数据（ActionId 已核对自 BMR PhantomID.cs / FFXIV 数据）。
+    private static readonly MovementActionSpec[] SpecialContentSpecs =
+    [
+        new(41595, default, MovementActionKind.FixedDash, RangeYalms: 15f, Backwards: false, DealsDamage: true),
+        new(41600, default, MovementActionKind.FixedDash, RangeYalms: 15f, Backwards: false, AllowManualClipGcd: true),
+        new(49078, default, MovementActionKind.GroundTeleport),
+        new(22354, default, MovementActionKind.TargetDash, RangeYalms: 20f, DealsDamage: true),
     ];
 
     public static bool TryGet(uint actionId, out MovementActionSpec spec)
@@ -145,6 +164,9 @@ internal static class MovementActionCatalog
                 return true;
             case 7386:
                 spec = WarriorSpecs[0];
+                return true;
+            case 25753:
+                spec = WarriorSpecs[1];
                 return true;
             case 36926:
                 spec = DarkKnightSpecs[0];
@@ -227,6 +249,30 @@ internal static class MovementActionCatalog
             case 11401:
                 spec = BlueMageSpecs[1];
                 return true;
+            case 11389:
+                spec = BlueMageSpecs[2];
+                return true;
+            case 44893:
+                spec = BeastmasterSpecs[0];
+                return true;
+            case 44930:
+                spec = BeastmasterSpecs[1];
+                return true;
+            case 44931:
+                spec = BeastmasterSpecs[2];
+                return true;
+            case 41595:
+                spec = SpecialContentSpecs[0];
+                return true;
+            case 41600:
+                spec = SpecialContentSpecs[1];
+                return true;
+            case 49078:
+                spec = SpecialContentSpecs[2];
+                return true;
+            case 22354:
+                spec = SpecialContentSpecs[3];
+                return true;
             default:
                 spec = default;
                 return false;
@@ -254,6 +300,7 @@ internal static class MovementActionCatalog
         JobId.WhiteMage => WhiteMageSpecs,
         JobId.Sage => SageSpecs,
         JobId.BlueMage => BlueMageSpecs,
+        JobId.Beastmaster => BeastmasterSpecs,
         _ => ReadOnlySpan<MovementActionSpec>.Empty
     };
 
@@ -319,6 +366,79 @@ internal static class MovementActionCatalog
             return targetPos - (delta / distance) * targetHitboxRadius;
 
         return targetPos;
+    }
+
+    /// <summary>
+    /// 计算目标突进的实际安全落点：对中心位于外场地边界之外的挂墙 Boss（且玩家立于可行走场地内），
+    /// 沿玩家到原始落点的线段二分钳制至场地边界内，避免因目标圆心落于场外导致突进被误判不安全；
+    /// 场内常规 Boss 与内洞深渊仍保持原始落点判定，不放过场内点名/圆心 AoE 或穿洞跌落。
+    /// </summary>
+    public static Vector3 ComputeWallSafeTargetDashDestination(
+        Vector3 playerPos,
+        Vector3 targetPos,
+        float targetHitboxRadius,
+        in WalkableDomain domain,
+        float evalSec)
+    {
+        var rawDest = ComputeTargetDashDestination(playerPos, targetPos, targetHitboxRadius);
+        var outerBounds = domain.Arena.Kind == ArenaBoundsKind.Composite && domain.Arena.Holes.Length > 0
+            ? domain.Arena.Holes[0]
+            : domain.Arena;
+        if (outerBounds.IsUnbounded)
+            return rawDest;
+
+        var targetXZ = new Vector2(targetPos.X, targetPos.Z);
+        if (outerBounds.ContainsPlayer(targetXZ))
+            return rawDest;
+
+        var playerXZ = new Vector2(playerPos.X, playerPos.Z);
+        var destXZ = new Vector2(rawDest.X, rawDest.Z);
+        if (!domain.ContainsWalkable(playerXZ, evalSec) || domain.ContainsWalkable(destXZ, evalSec))
+            return rawDest;
+
+        var lo = 0f;
+        var hi = 1f;
+        for (var iter = 0; iter < 8; iter++)
+        {
+            var mid = 0.5f * (lo + hi);
+            var probe = Vector2.Lerp(playerXZ, destXZ, mid);
+            if (domain.ContainsWalkable(probe, evalSec))
+                lo = mid;
+            else
+                hi = mid;
+        }
+
+        var clampedXZ = Vector2.Lerp(playerXZ, destXZ, lo);
+        return new Vector3(clampedXZ.X, playerPos.Y, clampedXZ.Y);
+    }
+
+    /// <summary>计算固定距离前冲/后跳位移技能（如回避跳跃、地狱入境/出境）的世界空间落点。</summary>
+    public static Vector3 ComputeFixedDashDestination(Vector3 playerPos, float facingRadians, float rangeYalms, bool backwards)
+    {
+        if (!float.IsFinite(facingRadians) || !float.IsFinite(rangeYalms) || rangeYalms <= 0f)
+            return playerPos;
+
+        var sign = backwards ? -1f : 1f;
+        var dir = new Vector3(MathF.Sin(facingRadians) * sign, 0f, MathF.Cos(facingRadians) * sign);
+        return playerPos + (dir * rangeYalms);
+    }
+
+    /// <summary>计算远离当前目标的定距后跳技能（如必杀剑·夜天、移步换形、后跃射击）的世界空间落点。</summary>
+    public static Vector3 ComputeBackdashFromTargetDestination(
+        Vector3 playerPos,
+        Vector3 targetPos,
+        float rangeYalms,
+        float fallbackFacingRadians = 0f)
+    {
+        if (!float.IsFinite(rangeYalms) || rangeYalms <= 0f)
+            return playerPos;
+
+        var delta = new Vector3(playerPos.X - targetPos.X, 0f, playerPos.Z - targetPos.Z);
+        var lenSq = delta.LengthSquared();
+        if (lenSq > 1e-6f && float.IsFinite(lenSq))
+            return playerPos + ((delta / MathF.Sqrt(lenSq)) * rangeYalms);
+
+        return ComputeFixedDashDestination(playerPos, fallbackFacingRadians, rangeYalms, backwards: true);
     }
 
     /// <summary>按 ActionId 查询对应的全职业位移画像条目（零堆分配，与现有刹车否决目录一一对齐）。</summary>

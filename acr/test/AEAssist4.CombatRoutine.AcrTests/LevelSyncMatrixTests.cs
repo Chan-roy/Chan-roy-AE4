@@ -63,6 +63,17 @@ public sealed class LevelSyncMatrixTests
 
     [Theory]
     [MemberData(nameof(JobCases))]
+    public void InvincibleEnemyStaysSelectedAndTakesDamageOnlyAfterRecovery(
+        JobId job, JobRole role, string folder, string key, byte maxLevel)
+    {
+        var result = RunLevel(job, role, folder, key, maxLevel, maxLevel, "invincible", durationMs: 18_000);
+        Assert.True(result.Selected);
+        Assert.Empty(result.Failures);
+        Assert.Equal(0u, result.LastFailureId);
+    }
+
+    [Theory]
+    [MemberData(nameof(JobCases))]
     public void RepresentativeCountdownPullDoesNotSubmitInvalidActions(JobId job, JobRole role, string folder, string key, byte maxLevel)
     {
         foreach (var level in RepresentativeLevels.Where(level => level <= maxLevel).Append(maxLevel).Distinct().Order())
@@ -104,6 +115,26 @@ public sealed class LevelSyncMatrixTests
             Assert.True(result.AoeUses > 0,
                 $"{job} L{level}: an unconditional AoE GCD is available but no AoE GCD was used in 30s; actions = [{string.Join(",", result.ActionIds)}].");
         }
+    }
+
+    [Fact]
+    public void BeastmasterAtFullTpOpensWithAnUpgradedAxeThatHitsAllThreeEnemies()
+    {
+        var gauge = new JobGaugePayload(JobGaugeKind.Beastmaster, 1, null)
+        {
+            Beastmaster = new BeastmasterGauge { TpGauge = 250, ActiveBattlehorn = 1 }
+        };
+        var result = RunLevel(JobId.Beastmaster, JobRole.MeleeDps, "BeastmasterAI", "bst", 50, 50, "aoe",
+            durationMs: 2_000, initialGauge: gauge, verify: world =>
+            {
+                var axe = Assert.Single(world.UseLog, entry => entry.ActionId is >= 44930u and <= 44933u);
+                Assert.Equal(new[] { EnemyId, EnemyId + 1, EnemyId + 2 },
+                    world.DamageLog.Where(hit => hit.SourceId == axe.ActionId).Select(hit => hit.TargetObjectId).Order());
+            });
+        Assert.True(result.AoeAvailable);
+        Assert.Equal(1, result.AoeUses);
+        Assert.Empty(result.Failures);
+        Assert.Equal(0u, result.LastFailureId);
     }
 
     [Theory]
@@ -158,7 +189,9 @@ public sealed class LevelSyncMatrixTests
             .Select(static spec => $"{spec.ActionId}>{spec.ReplacementInto}:{spec.Kind}:{spec.Level}:{spec.ReplacementMinLevel}")
             .OrderBy(static item => item, StringComparer.Ordinal));
 
-    private static RunResult RunLevel(JobId job, JobRole role, string folder, string key, byte maxLevel, byte level, string scenario, int durationMs = RunDurationMs)
+    private static RunResult RunLevel(JobId job, JobRole role, string folder, string key, byte maxLevel, byte level,
+        string scenario, int durationMs = RunDurationMs, JobGaugePayload? initialGauge = null,
+        Action<SimulatedCombatWorld>? verify = null)
     {
         var pull = scenario == "pull";
         var world = new SimulatedCombatWorld();
@@ -186,7 +219,7 @@ public sealed class LevelSyncMatrixTests
         world.DeclareDamageModifiers([.. definition.World.DamageModifiers]);
         world.DeclareRateModifiers([.. definition.World.RateModifiers]);
         world.DeclareProcSeed(1);
-        world.SetGauge(definition.World.CreateGaugeModel().GetPayload());
+        world.SetGauge(initialGauge ?? definition.World.CreateGaugeModel().GetPayload());
         world.SetCurrentTarget(EnemyId);
         world.SetUserTargetObservation(TargetObservationOrigin.User, EnemyId, CombatEntityCategory.Hostile);
 
@@ -217,6 +250,8 @@ public sealed class LevelSyncMatrixTests
             Entity(AllyId, CombatEntityCategory.PartyMember, new Vector3(4, 0, 0), 100_000, inCombat: !pull),
             .. enemies,
         ]);
+        if (scenario == "invincible")
+            SetInvincible(world, true);
 
         using var directory = new TemporaryDirectory();
         var host = new MockDalamudHost(world, directory.Path);
@@ -243,9 +278,21 @@ public sealed class LevelSyncMatrixTests
             combat.IsBurstEnabled = true;
             combat.IsAoeEnabled = true;
             combat.IsEnabled = true;
+            // 按开场量谱判断条件替换是否生效。
+            var aoeAvailable = specs.Any(spec => spec.Kind == SimulatedActionKind.Gcd
+                && IsAoe(in spec) && (spec.Preconditions is null or { Count: 0 })
+                && (spec.CanonicalId == 0 || spec.CanonicalId == spec.ActionId
+                    || world.CheckActionChange(spec.CanonicalId) == spec.ActionId));
             var runDurationMs = pull ? 5_500 : durationMs;
             for (var elapsed = 0; elapsed < runDurationMs; elapsed += (int)StepMs)
             {
+                if (scenario == "invincible" && elapsed == 6_000)
+                {
+                    Assert.Equal(EnemyId, world.CurrentTargetObjectId);
+                    Assert.DoesNotContain(combat.Snapshot.Attempts, action => action.TargetObjectId == EnemyId);
+                    Assert.Empty(world.DamageLog);
+                    SetInvincible(world, false);
+                }
                 world.Advance(StepMs);
                 if (!pull)
                     world.SetEncounter(world.Encounter with { CombatElapsedMs = world.CombatElapsedMs });
@@ -253,6 +300,11 @@ public sealed class LevelSyncMatrixTests
                 host.MockFramework.TriggerFrame();
             }
 
+            if (scenario == "invincible")
+            {
+                Assert.Equal(EnemyId, world.CurrentTargetObjectId);
+                Assert.Contains(world.DamageLog, damage => damage.TargetObjectId == EnemyId);
+            }
             var attempts = combat.Snapshot.Attempts;
             var gcdSpecs = new Dictionary<uint, SimulatedActionSpec>();
             foreach (var spec in specs)
@@ -275,8 +327,7 @@ public sealed class LevelSyncMatrixTests
                 && statuses.Any(static status =>
                     status.Side == SimulatedStatusSide.Target && status.Potency > 0 && !status.RefreshOnly);
 
-            var aoeAvailable = gcdSpecs.Values.Any(static spec =>
-                IsAoe(in spec) && (spec.Preconditions is null or { Count: 0 }));
+            verify?.Invoke(world);
             var aoeUses = world.UseLog.Count(entry =>
                 gcdSpecs.TryGetValue(entry.ActionId, out var spec) && IsAoe(in spec));
             var dotAvailable = gcdSpecs.Values.Any(static spec => IsSingleTargetDot(in spec));
@@ -305,6 +356,15 @@ public sealed class LevelSyncMatrixTests
         {
             core.Dispose();
         }
+    }
+
+    private static void SetInvincible(SimulatedCombatWorld world, bool active)
+    {
+        var entities = world.Entities.ToArray();
+        var index = Array.FindIndex(entities, e => e.Snapshot.ObjectId == EnemyId);
+        var enemy = entities[index];
+        entities[index] = enemy with { Snapshot = enemy.Snapshot with { IsInvincible = active } };
+        world.SetEntities(entities);
     }
 
     private static SimEntity Entity(ulong id, CombatEntityCategory category, Vector3 position, uint hp, bool dummy = false, bool inCombat = true) =>

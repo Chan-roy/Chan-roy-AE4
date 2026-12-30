@@ -164,19 +164,17 @@ public sealed class HostCombatControlsTests
               }
             }
             """;
-        var timelinesRoot = Path.Combine(dir.Path, "Timelines");
-        var encounterDir = Path.Combine(timelinesRoot, "encounters", "default");
+        var encounterDir = TimelinePackTestFixture.DutyTimelineDir(dir.Path, "ctrl-hold");
         Directory.CreateDirectory(encounterDir);
-        var encPath = Path.Combine(encounterDir, "ctrl-hold.encounter.json");
+        var encPath = Path.Combine(encounterDir, "encounter.json");
         File.WriteAllText(encPath, encounterJson);
         using var encDoc = JsonDocument.Parse(encounterJson);
         var hash = TimelineScheduleHash.Of(
             TimelineScheduleReader.Read(encDoc.RootElement.GetProperty("schedule"), encPath));
 
-        var jobDir = Path.Combine(timelinesRoot, "jobs", TestTerritoryId.ToString(), "bard");
-        var scriptsDir = Path.Combine(jobDir, "scripts");
-        Directory.CreateDirectory(scriptsDir);
-        File.WriteAllText(Path.Combine(scriptsDir, "HoldAll.cs"), """
+        var jobDir = TimelinePackTestFixture.JobDir(dir.Path, "ctrl-hold", "bard");
+        Directory.CreateDirectory(jobDir);
+        File.WriteAllText(Path.Combine(jobDir, "HoldAll.cs"), """
             using AEAssist4.CombatRoutine.Contracts;
             namespace HostControlsHoldScripts;
             public sealed class HoldAllScript : ITimelineJobScript
@@ -197,9 +195,10 @@ public sealed class HostCombatControlsTests
               "acrId": "bard",
               "encounterId": "ctrl-hold",
               "encounterHash": "{{hash}}",
-              "scripts": [ "scripts/HoldAll.cs" ]
+              "scripts": [ "HoldAll.cs" ]
             }
             """);
+        TimelinePackTestFixture.EnsureIndex(dir.Path, TestTerritoryId);
 
         var config = new Configuration { Probe = new ProbeSettings { Enabled = false } };
         config.CombatRoutine.BurstEnabled = true;
@@ -208,8 +207,11 @@ public sealed class HostCombatControlsTests
         config.CombatRoutine.AutoPotion = true;
 
         var pluginInterface = CombatRoutineServiceStubs.PluginInterface();
-        using var coordinator = new TimelineSessionCoordinator(new EncounterTimelineLoader(), pluginInterface, configuration: config);
-        coordinator.SetTimelinesDirectory(timelinesRoot);
+        using var coordinator = new TimelineSessionCoordinator(
+            new EncounterTimelineLoader(),
+            pluginInterface,
+            configuration: config,
+            pathLayout: TimelinePackTestFixture.CreateLayout(dir.Path));
 
         using var env = CreateService(config, pluginInterface, timelineCoordinator: coordinator);
 

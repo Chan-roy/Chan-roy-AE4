@@ -23,6 +23,8 @@ public interface ICombatFrame
     ReadOnlyMemory<ActionStateSnapshot> ActionStates { get; }
     /// <summary>当前回调内查询已声明动作对指定对象的原生射程和视线。无法提供查询时返回 null。</summary>
     bool? IsActionTargetReachable(ActionCatalogKey action, ulong targetObjectId) => null;
+    /// <summary>常规 GCD 回调内，该动作对指定目标是否因连续本地拒绝而短暂让位。未提供反馈时返回 false。</summary>
+    bool IsGcdRetryDeferred(ActionCatalogKey action, ulong targetObjectId) => false;
     /// <summary>遭遇状态（逐事实可空）。</summary>
     EncounterSnapshot Encounter { get; }
     /// <summary>GCD/插槽执行窗口。</summary>
@@ -59,7 +61,7 @@ public interface ICombatFrame
     bool AoeDisabled => false;
     /// <summary>框架当前关闭四人本道中残血留爆发（默认 false 表示开启留爆发）。</summary>
     bool DungeonSaveBurstDisabled => false;
-    /// <summary>宿主发布的自动带伤害目标突进技能最大距离（雅尔姆）；null 或 0 表示不限制。</summary>
+    /// <summary>宿主发布的自动带伤害目标突进技能最大距离（yalms）；null 或 0 表示不限制。</summary>
     float? DamageDashMaxRangeYalms => null;
     /// <summary>双方脱战且宿主授权当前目标的常规决策。仅在常规解析器回调期间为真，不改变战斗事实或计时。</summary>
     bool IsProactiveAttack => false;
@@ -69,4 +71,12 @@ public interface ICombatFrame
     bool HoldCasts => false;
     /// <summary>全场是否存在可驱散状态；null 表示手工构造帧未预聚合（查询方回退线扫），false 表示宿主已确认全场无 CanDispel == true 状态。</summary>
     bool? HasAnyDispellableStatus => null;
+    /// <summary>场地标点快照（A–D、1–4 共 8 槽，零堆分配）。</summary>
+    FieldWaymarkSnapshot FieldWaymarks => default;
+    /// <summary>目标头顶标记快照（17 槽，零堆分配）。</summary>
+    TargetSignSnapshot TargetSigns => default;
+    /// <summary>小队下一次团辅预计就绪的剩余毫秒；未知或队内无团辅时为 null。</summary>
+    long? NextPartyRaidBuffInMs => null;
+    /// <summary>小队内是否存在任意一名打断技能已就绪的存活成员。</summary>
+    bool AnyPartyInterruptReady => false;
 }

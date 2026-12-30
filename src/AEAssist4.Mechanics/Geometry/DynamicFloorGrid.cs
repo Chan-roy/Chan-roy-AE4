@@ -44,26 +44,31 @@ public enum FloorWallMask : byte
 /// 60y × 60y（48 × 48 × 1.25y）动态地面物理拓扑网格：
 /// 支持锚点平移复用、互逆空气墙边掩码、4-邻域 BFS 连通性、精确 AABB 边缘净空与确定性拓扑指纹（单线程零堆分配）。
 /// </summary>
-public sealed class DynamicFloorGrid
+public sealed partial class DynamicFloorGrid
 {
     /// <summary>网格每边格数。</summary>
     public const int GridSide = 48;
     /// <summary>网格总格数（2304）。</summary>
     public const int CellCount = GridSide * GridSide;
-    /// <summary>单格边长（雅尔姆）。</summary>
+    /// <summary>单格边长（yalms）。</summary>
     public const float CellSizeYalms = 1.25f;
-    /// <summary>网格覆盖总边长（雅尔姆，60y）。</summary>
+    /// <summary>网格覆盖总边长（yalms，60y）。</summary>
     public const float GridExtentYalms = GridSide * CellSizeYalms;
-    /// <summary>玩家与悬崖/阻断格 AABB 的默认精确净空距离（雅尔姆）。</summary>
+    /// <summary>玩家与悬崖/阻断格 AABB 的默认精确净空距离（yalms）。</summary>
     public const float DefaultPlayerEdgeInsetYalms = 0.45f;
-    /// <summary>触发整张网格失效重置的垂直高度变化阈值（雅尔姆）。</summary>
+    /// <summary>触发整张网格失效重置的垂直高度变化阈值（yalms）。</summary>
     public const float FloorElevationResetThresholdYalms = 2.0f;
+
+    private const ushort NoSafeCell = ushort.MaxValue;
+    private const byte MaxOpenUnknownDepth = 4;
 
     private readonly DynamicFloorCellState[] _cells = new DynamicFloorCellState[CellCount];
     private readonly FloorReachability[] _reachability = new FloorReachability[CellCount];
     private readonly FloorWallMask[] _walls = new FloorWallMask[CellCount];
     private readonly float[] _floorY = new float[CellCount];
     private readonly ushort[] _bfsQueue = new ushort[CellCount];
+    private readonly ushort[] _nearestSafeCell = new ushort[CellCount];
+    private readonly byte[] _openUnknownReachable = new byte[CellCount];
 
     private int _anchorCellX;
     private int _anchorCellZ;
@@ -71,11 +76,16 @@ public sealed class DynamicFloorGrid
     private bool _hasAnchor;
     private bool _hasData;
     private bool _hasConnectivity;
+    private bool _connectivityUnbounded;
+    private bool _hasNearestSafeLut;
+    private bool _nearestSafeLutUnbounded;
     private bool _hasCompletedInitialScan;
     private int _walkableCellCount;
     private int _blockedCellCount;
     private int _reachableCellCount;
     private int _disconnectedWalkableCellCount;
+    private int _openFrontierCellCount;
+    private bool _isUnboundedPerimeterClosed;
     private Vector2 _reachableMinXZ;
     private Vector2 _reachableMaxXZ;
     private bool _hasReachableAabb;
@@ -109,6 +119,10 @@ public sealed class DynamicFloorGrid
     public int ReachableCellCount => _reachableCellCount;
     /// <summary>已证实可行走但与玩家断开的孤岛格数量。</summary>
     public int DisconnectedWalkableCellCount => _disconnectedWalkableCellCount;
+    /// <summary>无界模式下与当前可达区域四向邻接的开放未探索格边数。</summary>
+    public int OpenFrontierCellCount => _openFrontierCellCount;
+    /// <summary>无界模式下当前可达区域的四向边界是否已完全由阻断格或空气墙封闭（无任何邻接未探索格）。</summary>
+    public bool IsUnboundedPerimeterClosed => _isUnboundedPerimeterClosed;
     /// <summary>覆盖锚点格、单元状态、连通性与空气墙的确定性 FNV-1a 64 位拓扑指纹。</summary>
     public ulong TopologyHash => _topologyHash;
     /// <summary>每次 <see cref="TopologyHash"/> 变更时递增的拓扑版本号。</summary>
@@ -129,17 +143,23 @@ public sealed class DynamicFloorGrid
         Array.Clear(_reachability);
         Array.Clear(_walls);
         Array.Clear(_floorY);
+        Array.Clear(_openUnknownReachable);
         _anchorCellX = 0;
         _anchorCellZ = 0;
         _anchorElevationY = 0f;
         _hasAnchor = false;
         _hasData = false;
         _hasConnectivity = false;
+        _connectivityUnbounded = false;
+        _hasNearestSafeLut = false;
+        _nearestSafeLutUnbounded = false;
         _hasCompletedInitialScan = false;
         _walkableCellCount = 0;
         _blockedCellCount = 0;
         _reachableCellCount = 0;
         _disconnectedWalkableCellCount = 0;
+        _openFrontierCellCount = 0;
+        _isUnboundedPerimeterClosed = false;
         _reachableMinXZ = Vector2.Zero;
         _reachableMaxXZ = Vector2.Zero;
         _hasReachableAabb = false;
@@ -158,17 +178,24 @@ public sealed class DynamicFloorGrid
         Array.Copy(source._reachability, _reachability, CellCount);
         Array.Copy(source._walls, _walls, CellCount);
         Array.Copy(source._floorY, _floorY, CellCount);
+        Array.Copy(source._nearestSafeCell, _nearestSafeCell, CellCount);
+        Array.Copy(source._openUnknownReachable, _openUnknownReachable, CellCount);
         _anchorCellX = source._anchorCellX;
         _anchorCellZ = source._anchorCellZ;
         _anchorElevationY = source._anchorElevationY;
         _hasAnchor = source._hasAnchor;
         _hasData = source._hasData;
         _hasConnectivity = source._hasConnectivity;
+        _connectivityUnbounded = source._connectivityUnbounded;
+        _hasNearestSafeLut = source._hasNearestSafeLut;
+        _nearestSafeLutUnbounded = source._nearestSafeLutUnbounded;
         _hasCompletedInitialScan = source._hasCompletedInitialScan;
         _walkableCellCount = source._walkableCellCount;
         _blockedCellCount = source._blockedCellCount;
         _reachableCellCount = source._reachableCellCount;
         _disconnectedWalkableCellCount = source._disconnectedWalkableCellCount;
+        _openFrontierCellCount = source._openFrontierCellCount;
+        _isUnboundedPerimeterClosed = source._isUnboundedPerimeterClosed;
         _reachableMinXZ = source._reachableMinXZ;
         _reachableMaxXZ = source._reachableMaxXZ;
         _hasReachableAabb = source._hasReachableAabb;
@@ -207,25 +234,36 @@ public sealed class DynamicFloorGrid
 
         var shiftX = desiredX - _anchorCellX;
         var shiftZ = desiredZ - _anchorCellZ;
-        if (shiftX == 0 && shiftZ == 0)
+        if (shiftX == 0 && shiftZ == 0 && preserveOverlap)
             return;
 
         if (!preserveOverlap || Math.Abs(shiftX) >= GridSide || Math.Abs(shiftZ) >= GridSide)
         {
+            var hadState = _hasData || _hasConnectivity || _hasCompletedInitialScan || _topologyHash != 0UL;
             Array.Clear(_cells);
             Array.Clear(_reachability);
             Array.Clear(_walls);
             Array.Clear(_floorY);
+            Array.Clear(_openUnknownReachable);
             _walkableCellCount = 0;
             _blockedCellCount = 0;
             _reachableCellCount = 0;
             _disconnectedWalkableCellCount = 0;
+            _openFrontierCellCount = 0;
+            _isUnboundedPerimeterClosed = false;
             _hasData = false;
             _hasConnectivity = false;
+            _connectivityUnbounded = false;
+            _hasNearestSafeLut = false;
             _hasReachableAabb = false;
             _hasCompletedInitialScan = false;
             _anchorCellX = desiredX;
             _anchorCellZ = desiredZ;
+            if (hadState)
+            {
+                _topologyHash = 0UL;
+                _topologyVersion++;
+            }
             return;
         }
 
@@ -262,12 +300,64 @@ public sealed class DynamicFloorGrid
             }
         }
 
+        // 清除平移后指向越界或已重置空白区的单侧悬空空气墙位，保持边掩码互逆一致。
+        if (shiftX > 0)
+        {
+            var borderX = GridSide - shiftX - 1;
+            for (var gz = 0; gz < GridSide; gz++)
+            {
+                var row = gz * GridSide;
+                _walls[row] &= ~FloorWallMask.NegX;
+                if ((uint)borderX < GridSide)
+                    _walls[row + borderX] &= ~FloorWallMask.PosX;
+            }
+        }
+        else if (shiftX < 0)
+        {
+            var borderX = -shiftX;
+            for (var gz = 0; gz < GridSide; gz++)
+            {
+                var row = gz * GridSide;
+                _walls[row + (GridSide - 1)] &= ~FloorWallMask.PosX;
+                if ((uint)borderX < GridSide)
+                    _walls[row + borderX] &= ~FloorWallMask.NegX;
+            }
+        }
+        if (shiftZ > 0)
+        {
+            var borderZ = GridSide - shiftZ - 1;
+            var borderRow = borderZ * GridSide;
+            for (var gx = 0; gx < GridSide; gx++)
+            {
+                _walls[gx] &= ~FloorWallMask.NegZ;
+                if ((uint)borderZ < GridSide)
+                    _walls[borderRow + gx] &= ~FloorWallMask.PosZ;
+            }
+        }
+        else if (shiftZ < 0)
+        {
+            var borderZ = -shiftZ;
+            var maxRow = (GridSide - 1) * GridSide;
+            var borderRow = borderZ * GridSide;
+            for (var gx = 0; gx < GridSide; gx++)
+            {
+                _walls[maxRow + gx] &= ~FloorWallMask.PosZ;
+                if ((uint)borderZ < GridSide)
+                    _walls[borderRow + gx] &= ~FloorWallMask.NegZ;
+            }
+        }
+
         Array.Clear(_reachability);
+        Array.Clear(_openUnknownReachable);
         _anchorCellX = desiredX;
         _anchorCellZ = desiredZ;
         _hasConnectivity = false;
+        _connectivityUnbounded = false;
+        _hasNearestSafeLut = false;
         _reachableCellCount = 0;
         _disconnectedWalkableCellCount = 0;
+        _openFrontierCellCount = 0;
+        _isUnboundedPerimeterClosed = false;
         _hasReachableAabb = false;
         RecountCellsAndDataFlag();
         // 平移后旧拓扑指纹立即失配，防止调用方跳过 RecomputeConnectivity 时沿用陈旧哈希。
@@ -336,7 +426,10 @@ public sealed class DynamicFloorGrid
 
             _cells[idx] = state;
             _hasConnectivity = false;
+            // 保留上一轮无界前沿掩码与封闭标记直至 RecomputeConnectivity 重算，
+            // 防止渐进扫描期间距 Blocked >= 2 格的悬崖背面 Unknown 格短暂恢复放行。
             _hasData = _walkableCellCount > 0 || _blockedCellCount > 0 || HasAnyWall();
+            _topologyVersion++;
         }
 
         _floorY[idx] = float.IsFinite(floorY) ? floorY : 0f;
@@ -404,433 +497,19 @@ public sealed class DynamicFloorGrid
         }
 
         if (_walls[idx1] != prev1 || _walls[idx2] != prev2)
+        {
             _hasConnectivity = false;
-        return true;
-    }
-
-    /// <summary>
-    /// 从玩家位置执行严格 4-邻域 BFS（禁止对角穿洞，校验互逆空气墙掩码），
-    /// 更新可达性、孤岛统计、紧凑可达 AABB 与确定性 FNV-1a <see cref="TopologyHash"/>。
-    /// </summary>
-    public void RecomputeConnectivity(Vector2 playerXZ, bool isArenaUnbounded)
-    {
-        if (!_hasAnchor)
-            return;
-
-        Array.Clear(_reachability);
-        var hasWalls = RecountCellsAndDataFlag();
-        _reachableCellCount = 0;
-        _disconnectedWalkableCellCount = 0;
-        _hasReachableAabb = false;
-        _reachableMinXZ = Vector2.Zero;
-        _reachableMaxXZ = Vector2.Zero;
-
-        if (TryFindSeedCell(playerXZ, isArenaUnbounded, out var seedGx, out var seedGz))
-        {
-            var head = 0;
-            var tail = 0;
-            var seedIdx = (seedGz * GridSide) + seedGx;
-            _reachability[seedIdx] = FloorReachability.Reachable;
-            _bfsQueue[tail++] = (ushort)seedIdx;
-
-            while (head < tail)
-            {
-                var idx = _bfsQueue[head++];
-                var gx = idx % GridSide;
-                var gz = idx / GridSide;
-                var wall = _walls[idx];
-
-                // +X
-                if (gx + 1 < GridSide && (wall & FloorWallMask.PosX) == 0)
-                {
-                    var nIdx = idx + 1;
-                    if (_reachability[nIdx] == FloorReachability.Unreachable
-                        && (_walls[nIdx] & FloorWallMask.NegX) == 0
-                        && IsCellTraversable(nIdx, isArenaUnbounded))
-                    {
-                        _reachability[nIdx] = FloorReachability.Reachable;
-                        _bfsQueue[tail++] = (ushort)nIdx;
-                    }
-                }
-
-                // -X
-                if (gx - 1 >= 0 && (wall & FloorWallMask.NegX) == 0)
-                {
-                    var nIdx = idx - 1;
-                    if (_reachability[nIdx] == FloorReachability.Unreachable
-                        && (_walls[nIdx] & FloorWallMask.PosX) == 0
-                        && IsCellTraversable(nIdx, isArenaUnbounded))
-                    {
-                        _reachability[nIdx] = FloorReachability.Reachable;
-                        _bfsQueue[tail++] = (ushort)nIdx;
-                    }
-                }
-
-                // +Z
-                if (gz + 1 < GridSide && (wall & FloorWallMask.PosZ) == 0)
-                {
-                    var nIdx = idx + GridSide;
-                    if (_reachability[nIdx] == FloorReachability.Unreachable
-                        && (_walls[nIdx] & FloorWallMask.NegZ) == 0
-                        && IsCellTraversable(nIdx, isArenaUnbounded))
-                    {
-                        _reachability[nIdx] = FloorReachability.Reachable;
-                        _bfsQueue[tail++] = (ushort)nIdx;
-                    }
-                }
-
-                // -Z
-                if (gz - 1 >= 0 && (wall & FloorWallMask.NegZ) == 0)
-                {
-                    var nIdx = idx - GridSide;
-                    if (_reachability[nIdx] == FloorReachability.Unreachable
-                        && (_walls[nIdx] & FloorWallMask.PosZ) == 0
-                        && IsCellTraversable(nIdx, isArenaUnbounded))
-                    {
-                        _reachability[nIdx] = FloorReachability.Reachable;
-                        _bfsQueue[tail++] = (ushort)nIdx;
-                    }
-                }
-            }
-        }
-
-        var minX = float.PositiveInfinity;
-        var minZ = float.PositiveInfinity;
-        var maxX = float.NegativeInfinity;
-        var maxZ = float.NegativeInfinity;
-        for (var gz = 0; gz < GridSide; gz++)
-        {
-            var row = gz * GridSide;
-            var cellMinZ = (_anchorCellZ + gz) * CellSizeYalms;
-            var cellMaxZ = cellMinZ + CellSizeYalms;
-            for (var gx = 0; gx < GridSide; gx++)
-            {
-                var idx = row + gx;
-                if (_reachability[idx] == FloorReachability.Reachable)
-                {
-                    _reachableCellCount++;
-                    var cellMinX = (_anchorCellX + gx) * CellSizeYalms;
-                    var cellMaxX = cellMinX + CellSizeYalms;
-                    if (cellMinX < minX) minX = cellMinX;
-                    if (cellMaxX > maxX) maxX = cellMaxX;
-                    if (cellMinZ < minZ) minZ = cellMinZ;
-                    if (cellMaxZ > maxZ) maxZ = cellMaxZ;
-                }
-                else if (_cells[idx] == DynamicFloorCellState.Walkable)
-                {
-                    _reachability[idx] = FloorReachability.DisconnectedIsland;
-                    _disconnectedWalkableCellCount++;
-                }
-            }
-        }
-
-        if (_reachableCellCount > 0)
-        {
-            _reachableMinXZ = new Vector2(minX, minZ);
-            _reachableMaxXZ = new Vector2(maxX, maxZ);
-            _hasReachableAabb = true;
-        }
-
-        _hasConnectivity = true;
-        _hasData = _walkableCellCount > 0 || _blockedCellCount > 0 || hasWalls;
-
-        var newHash = ComputeTopologyHash();
-        if (newHash != _topologyHash)
-        {
-            _topologyHash = newHash;
+            // 保留上一轮无界前沿掩码与封闭标记直至 RecomputeConnectivity 重算，
+            // 避免变更空气墙后悬崖背面 Unknown 格出现短暂放行窗口。
             _topologyVersion++;
         }
-    }
-
-    /// <summary>
-    /// 校验指定位置是否存在安全物理地面并满足精确 AABB 边缘净空（默认 0.45y，严禁粗暴整格膨胀抹平窄桥）。
-    /// </summary>
-    public bool ContainsPhysicalFloor(Vector2 point, bool isArenaUnbounded, float extraMargin = 0f) =>
-        ContainsPhysicalFloorCore(point, isArenaUnbounded, extraMargin, allowUnknownInUnbounded: true);
-
-    /// <summary>
-    /// 严格校验指定位置是否为已证实可行走的物理地面（无界模式下拒绝未采样 <see cref="DynamicFloorCellState.Unknown"/> 格，供地面滑步/冲刺防盲冲虚空）。
-    /// </summary>
-    public bool ContainsConfirmedPhysicalFloor(Vector2 point, bool isArenaUnbounded, float extraMargin = 0f) =>
-        ContainsPhysicalFloorCore(point, isArenaUnbounded, extraMargin, allowUnknownInUnbounded: false);
-
-    private bool ContainsPhysicalFloorCore(Vector2 point, bool isArenaUnbounded, float extraMargin, bool allowUnknownInUnbounded)
-    {
-        if (!_hasAnchor || !float.IsFinite(point.X) || !float.IsFinite(point.Y))
-            return !isArenaUnbounded;
-
-        if (!TryWorldToCell(point, out var gx, out var gz))
-            return !isArenaUnbounded;
-
-        var ownState = _cells[(gz * GridSide) + gx];
-        if (ownState == DynamicFloorCellState.Blocked)
-            return false;
-        if (isArenaUnbounded && !allowUnknownInUnbounded && ownState != DynamicFloorCellState.Walkable)
-            return false;
-
-        // 无界渐进扫描期间不把尚未采样到的 Unknown 格本身当作实心悬崖强裁剪，但仍保留对已知 Blocked 邻格的边缘净空校验。
-        var inset = MathF.Max(DefaultPlayerEdgeInsetYalms, extraMargin);
-        var insetSq = inset * inset;
-        var rad = Math.Clamp((int)MathF.Ceiling(inset / CellSizeYalms), 1, 4);
-        var minNx = gx - rad;
-        var maxNx = gx + rad;
-        var minNz = gz - rad;
-        var maxNz = gz + rad;
-
-        for (var nz = minNz; nz <= maxNz; nz++)
-        {
-            var cellMinZ = (_anchorCellZ + nz) * CellSizeYalms;
-            var cellMaxZ = cellMinZ + CellSizeYalms;
-            var dz = point.Y < cellMinZ ? cellMinZ - point.Y : (point.Y > cellMaxZ ? point.Y - cellMaxZ : 0f);
-            var dzSq = dz * dz;
-            if (dzSq >= insetSq)
-                continue;
-
-            for (var nx = minNx; nx <= maxNx; nx++)
-            {
-                if (nx == gx && nz == gz)
-                    continue;
-
-                bool isObstacle;
-                if ((uint)nx >= GridSide || (uint)nz >= GridSide)
-                {
-                    if (!isArenaUnbounded)
-                        continue;
-                    isObstacle = true;
-                }
-                else
-                {
-                    var nState = _cells[(nz * GridSide) + nx];
-                    isObstacle = nState == DynamicFloorCellState.Blocked;
-                }
-
-                if (!isObstacle)
-                    continue;
-
-                var cellMinX = (_anchorCellX + nx) * CellSizeYalms;
-                var cellMaxX = cellMinX + CellSizeYalms;
-                var dx = point.X < cellMinX ? cellMinX - point.X : (point.X > cellMaxX ? point.X - cellMaxX : 0f);
-                if ((dx * dx) + dzSq < insetSq)
-                    return false;
-            }
-        }
-
         return true;
-    }
-
-    /// <summary>校验指定位置同时满足物理地面净空与（若已计算）步行 BFS 连通可达。</summary>
-    public bool ContainsReachableWalkable(Vector2 point, bool isArenaUnbounded, float extraMargin = 0f)
-    {
-        if (!ContainsPhysicalFloor(point, isArenaUnbounded, extraMargin))
-            return false;
-
-        if (_hasConnectivity && TryWorldToCell(point, out var gx, out var gz))
-        {
-            var idx = (gz * GridSide) + gx;
-            if (isArenaUnbounded && _cells[idx] == DynamicFloorCellState.Unknown)
-                return true;
-            return _reachability[idx] == FloorReachability.Reachable;
-        }
-
-        return true;
-    }
-
-    /// <summary>使用网格 DDA 校验线段是否未穿过任何已记录的互逆空气墙边（<see cref="FloorWallMask"/>）。</summary>
-    public bool IsSegmentClearOfWalls(Vector2 startXZ, Vector2 endXZ)
-    {
-        if (!_hasAnchor || !_hasData)
-            return true;
-        if (!TryWorldToCell(startXZ, out var x0, out var z0) || !TryWorldToCell(endXZ, out var x1, out var z1))
-            return true;
-        if (x0 == x1 && z0 == z1)
-            return true;
-
-        var dx = endXZ.X - startXZ.X;
-        var dz = endXZ.Y - startXZ.Y;
-        var stepX = dx > 0f ? 1 : (dx < 0f ? -1 : 0);
-        var stepZ = dz > 0f ? 1 : (dz < 0f ? -1 : 0);
-        var absDx = MathF.Abs(dx);
-        var absDz = MathF.Abs(dz);
-        var tDeltaX = stepX != 0 ? CellSizeYalms / absDx : float.PositiveInfinity;
-        var tDeltaZ = stepZ != 0 ? CellSizeYalms / absDz : float.PositiveInfinity;
-
-        var minXWorld = (_anchorCellX + x0) * CellSizeYalms;
-        var minZWorld = (_anchorCellZ + z0) * CellSizeYalms;
-        var nextBorderX = stepX > 0 ? minXWorld + CellSizeYalms : minXWorld;
-        var nextBorderZ = stepZ > 0 ? minZWorld + CellSizeYalms : minZWorld;
-        var tMaxX = stepX != 0 ? MathF.Abs(nextBorderX - startXZ.X) / absDx : float.PositiveInfinity;
-        var tMaxZ = stepZ != 0 ? MathF.Abs(nextBorderZ - startXZ.Y) / absDz : float.PositiveInfinity;
-
-        var cx = x0;
-        var cz = z0;
-        var maxSteps = GridSide * 3;
-        for (var s = 0; s < maxSteps && (cx != x1 || cz != z1); s++)
-        {
-            var curIdx = (cz * GridSide) + cx;
-            var curWalls = _walls[curIdx];
-            if (tMaxX < tMaxZ)
-            {
-                var wallBit = stepX > 0 ? FloorWallMask.PosX : FloorWallMask.NegX;
-                var revBit = stepX > 0 ? FloorWallMask.NegX : FloorWallMask.PosX;
-                var nx = cx + stepX;
-                if ((curWalls & wallBit) != 0)
-                    return false;
-                if ((uint)nx < GridSide && (_walls[(cz * GridSide) + nx] & revBit) != 0)
-                    return false;
-                cx = nx;
-                tMaxX += tDeltaX;
-            }
-            else
-            {
-                var wallBit = stepZ > 0 ? FloorWallMask.PosZ : FloorWallMask.NegZ;
-                var revBit = stepZ > 0 ? FloorWallMask.NegZ : FloorWallMask.PosZ;
-                var nz = cz + stepZ;
-                if ((curWalls & wallBit) != 0)
-                    return false;
-                if ((uint)nz < GridSide && (_walls[(nz * GridSide) + cx] & revBit) != 0)
-                    return false;
-                cz = nz;
-                tMaxZ += tDeltaZ;
-            }
-
-            if ((uint)cx >= GridSide || (uint)cz >= GridSide)
-                break;
-        }
-
-        return true;
-    }
-
-    /// <summary>乐观判断粗格圆域是否与可达可行走区域相交（供 SIPP 粗网格构建）。</summary>
-    public bool CellIntersectsReachableWalkable(Vector2 cellCenter, float cellRadius, bool isArenaUnbounded)
-    {
-        if (!_hasAnchor)
-            return !isArenaUnbounded;
-
-        var r = MathF.Max(0f, cellRadius);
-        var rSq = r * r;
-        var rawGx0 = (int)MathF.Floor((cellCenter.X - r) / CellSizeYalms) - _anchorCellX;
-        var rawGx1 = (int)MathF.Floor((cellCenter.X + r) / CellSizeYalms) - _anchorCellX;
-        var rawGz0 = (int)MathF.Floor((cellCenter.Y - r) / CellSizeYalms) - _anchorCellZ;
-        var rawGz1 = (int)MathF.Floor((cellCenter.Y + r) / CellSizeYalms) - _anchorCellZ;
-
-        if (rawGx1 < 0 || rawGx0 >= GridSide || rawGz1 < 0 || rawGz0 >= GridSide)
-            return !isArenaUnbounded;
-
-        if (!isArenaUnbounded && (rawGx0 < 0 || rawGx1 >= GridSide || rawGz0 < 0 || rawGz1 >= GridSide))
-            return true;
-
-        var gx0 = Math.Max(0, rawGx0);
-        var gx1 = Math.Min(GridSide - 1, rawGx1);
-        var gz0 = Math.Max(0, rawGz0);
-        var gz1 = Math.Min(GridSide - 1, rawGz1);
-
-        for (var gz = gz0; gz <= gz1; gz++)
-        {
-            var row = gz * GridSide;
-            var minZ = (_anchorCellZ + gz) * CellSizeYalms;
-            var maxZ = minZ + CellSizeYalms;
-            var dz = cellCenter.Y < minZ ? minZ - cellCenter.Y : (cellCenter.Y > maxZ ? cellCenter.Y - maxZ : 0f);
-            var dzSq = dz * dz;
-            if (dzSq > rSq)
-                continue;
-
-            for (var gx = gx0; gx <= gx1; gx++)
-            {
-                var idx = row + gx;
-                var candidate = _hasConnectivity
-                    ? _reachability[idx] == FloorReachability.Reachable
-                    : isArenaUnbounded
-                        ? _cells[idx] == DynamicFloorCellState.Walkable
-                        : _cells[idx] != DynamicFloorCellState.Blocked;
-                if (!candidate)
-                    continue;
-
-                var minX = (_anchorCellX + gx) * CellSizeYalms;
-                var maxX = minX + CellSizeYalms;
-                var dx = cellCenter.X < minX ? minX - cellCenter.X : (cellCenter.X > maxX ? cellCenter.X - maxX : 0f);
-                if ((dx * dx) + dzSq <= rSq)
-                    return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>寻找离目标点最近、同时满足可达可行走净空与场地边界约束的格心。</summary>
-    public Vector2 ClampReachableWalkable(Vector2 point, in ArenaBounds arena, float extraMargin = 0f)
-    {
-        if (!_hasAnchor)
-            return arena.IsUnbounded ? point : arena.ClampInside(point, applyPlayerInset: true, extraMargin: extraMargin);
-
-        var isUnbounded = arena.IsUnbounded;
-        if (ContainsReachableWalkable(point, isUnbounded, extraMargin)
-            && (isUnbounded || arena.ContainsPlayer(point, extraMargin)))
-        {
-            return point;
-        }
-
-        var best = point;
-        var bestDistSq = float.PositiveInfinity;
-        for (var gz = 0; gz < GridSide; gz++)
-        {
-            var row = gz * GridSide;
-            for (var gx = 0; gx < GridSide; gx++)
-            {
-                var idx = row + gx;
-                if (_hasConnectivity)
-                {
-                    if (_reachability[idx] != FloorReachability.Reachable)
-                        continue;
-                }
-                else if (isUnbounded)
-                {
-                    if (_cells[idx] != DynamicFloorCellState.Walkable)
-                        continue;
-                }
-                else if (_cells[idx] == DynamicFloorCellState.Blocked)
-                {
-                    continue;
-                }
-
-                var center = GetCellCenter(gx, gz);
-                var dSq = Vector2.DistanceSquared(point, center);
-                if (dSq >= bestDistSq)
-                    continue;
-                if (!isUnbounded && !arena.ContainsPlayer(center, extraMargin))
-                    continue;
-                if (!ContainsPhysicalFloor(center, isUnbounded, extraMargin))
-                    continue;
-
-                bestDistSq = dSq;
-                best = center;
-            }
-        }
-
-        if (float.IsFinite(bestDistSq))
-            return best;
-
-        return isUnbounded ? point : arena.ClampInside(point, applyPlayerInset: true, extraMargin: extraMargin);
-    }
-
-    /// <summary>获取紧凑可达区域世界包围盒。</summary>
-    public bool TryGetReachableAabb(out Vector2 min, out Vector2 max)
-    {
-        if (_hasReachableAabb && _reachableCellCount > 0)
-        {
-            min = _reachableMinXZ;
-            max = _reachableMaxXZ;
-            return true;
-        }
-
-        min = Vector2.Zero;
-        max = Vector2.Zero;
-        return false;
     }
 
     /// <summary>零堆分配导出所有已证实阻断格的中心坐标。</summary>
     public int CopyBlockedCellCenters(Span<Vector2> dest)
     {
-        if (!_hasAnchor || dest.IsEmpty)
+        if (!_hasAnchor || _blockedCellCount == 0 || dest.IsEmpty)
             return 0;
 
         var count = 0;
@@ -844,56 +523,6 @@ public sealed class DynamicFloorGrid
             }
         }
         return count;
-    }
-
-    private bool IsCellTraversable(int idx, bool isArenaUnbounded) =>
-        isArenaUnbounded
-            ? _cells[idx] == DynamicFloorCellState.Walkable
-            : _cells[idx] != DynamicFloorCellState.Blocked;
-
-    private bool TryFindSeedCell(Vector2 playerXZ, bool isArenaUnbounded, out int seedGx, out int seedGz)
-    {
-        seedGx = 0;
-        seedGz = 0;
-        if (!float.IsFinite(playerXZ.X) || !float.IsFinite(playerXZ.Y))
-            return false;
-
-        var px = (int)MathF.Floor(playerXZ.X / CellSizeYalms) - _anchorCellX;
-        var pz = (int)MathF.Floor(playerXZ.Y / CellSizeYalms) - _anchorCellZ;
-        if ((uint)px < GridSide && (uint)pz < GridSide && IsCellTraversable((pz * GridSide) + px, isArenaUnbounded))
-        {
-            seedGx = px;
-            seedGz = pz;
-            return true;
-        }
-
-        if (px < -1 || px > GridSide || pz < -1 || pz > GridSide)
-            return false;
-
-        var bestDistSq = float.PositiveInfinity;
-        var found = false;
-        var z0 = Math.Max(0, pz - 1);
-        var z1 = Math.Min(GridSide - 1, pz + 1);
-        var x0 = Math.Max(0, px - 1);
-        var x1 = Math.Min(GridSide - 1, px + 1);
-        for (var gz = z0; gz <= z1; gz++)
-        {
-            var row = gz * GridSide;
-            for (var gx = x0; gx <= x1; gx++)
-            {
-                if (!IsCellTraversable(row + gx, isArenaUnbounded))
-                    continue;
-                var dSq = Vector2.DistanceSquared(playerXZ, GetCellCenter(gx, gz));
-                if (dSq < bestDistSq)
-                {
-                    bestDistSq = dSq;
-                    seedGx = gx;
-                    seedGz = gz;
-                    found = true;
-                }
-            }
-        }
-        return found;
     }
 
     private bool HasAnyWall()
@@ -931,6 +560,7 @@ public sealed class DynamicFloorGrid
         var h = basis;
         h = (h ^ unchecked((uint)_anchorCellX)) * prime;
         h = (h ^ unchecked((uint)_anchorCellZ)) * prime;
+        h = (h ^ (_connectivityUnbounded ? 1UL : 0UL)) * prime;
 
         for (var i = 0; i < CellCount; i++)
         {

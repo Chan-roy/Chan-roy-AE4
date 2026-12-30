@@ -749,7 +749,7 @@ internal sealed class DancerPolicy(ICombatTimeline? timelineSource = null)
     internal static bool Ready(ICombatFrame frame, in ActionCatalogEntry action, ulong? native = null, bool forecast = false)
     {
         var state = FrameQuery.Action(frame, action.Key);
-        if (ActionReadyQuery.TryReadyResolved(state, action, frame.AoeDisabled, out var current)
+        if (ActionReadyQuery.TryReadyResolved(frame, state, action, frame.AoeDisabled, out var current, ignoreGcdRetryDeferral: forecast)
             && (action.RequiresReplacementResolution || current == action.CanonicalId)
             && ActionReadyQuery.AcceptsNativeTarget(state, native))
         {
@@ -842,9 +842,6 @@ internal sealed class DancerPolicy(ICombatTimeline? timelineSource = null)
 
     internal static long Remaining(ICombatFrame frame, uint statusId) =>
         FrameQuery.OwnedStatusRemaining(frame, frame.Player.ObjectId, statusId) ?? 0;
-
-    internal static bool HasActivePartyTechnicalFinish(ICombatFrame frame, long minRemainingMs = 2_000) =>
-        StatusQuery.HasActiveStatus(frame, frame.Player.ObjectId, TechnicalFinishStatus, minRemainingMs);
 
     internal static bool HasStatus(ICombatFrame frame, uint statusId) =>
         FrameQuery.HasOwnedPlayerStatus(in frame, statusId);

@@ -25,7 +25,9 @@ public enum HazardKind : byte
     /// <summary>真实多边形危险区（最多 8 顶点，精确射线/距离 SDF，不降级为外接圆）。</summary>
     Polygon = 8,
     /// <summary>视线遮挡（LoS）掩体危险区（全范围危险减去存活遮挡体后方安全阴影，仅占 1 个原语槽位）。</summary>
-    LineOfSight = 9
+    LineOfSight = 9,
+    /// <summary>弧形胶囊危险区（圆心 + 半径 Param1 + 半角 Param2 + 管道半宽 Param3）。</summary>
+    ArcCapsule = 10
 }
 
 /// <summary>击退解析逆像子模式编码。</summary>
@@ -111,8 +113,16 @@ public readonly struct HazardPrimitive
     /// <summary>危险原语的遍历状态免疫/易伤与岛屿作用域条件。</summary>
     public HazardStateCondition StateCondition { get; init; }
 
+    /// <summary>
+    /// 是否抑制 P0 抢占边沿哈希中的 0.5y 连续坐标/速度抖动（仅限移动队友携带型分散/点名圈，禁止用于敌方读条与定向 AoE）。
+    /// </summary>
+    public bool SuppressSpatialPreemptionJitter { get; init; }
+
     /// <summary>精确击退逆像场地（用于 Composite 多洞与 ConvexPolygon 场地，避免退化为圆形近似）。</summary>
     public ArenaBounds PreImageArena { get; init; }
+
+    /// <summary>击退逆像扩展物理语义（安全墙线段、停墙标记、最小距离与作用范围）。</summary>
+    public KnockbackPreImageExtras KnockbackExtras { get; init; }
 
     /// <summary>视线遮挡阴影模式（仅 <see cref="HazardKind.LineOfSight"/> 有效）。</summary>
     public LineOfSightMode LoSMode { get; init; }
@@ -128,6 +138,47 @@ public readonly struct HazardPrimitive
 
     /// <summary>视线遮挡体内部是否不可穿越。</summary>
     public bool LoSBlockersImpassable { get; init; }
+
+    /// <summary>视线遮挡线段墙缓冲（仅 <see cref="HazardKind.LineOfSight"/> 有效，最多 8 条）。</summary>
+    public LineOfSightSegmentBlockerBuffer8 LoSSegmentBlockers { get; init; }
+
+    /// <summary>有效视线遮挡线段墙数量（0..8）。</summary>
+    public byte LoSSegmentBlockerCount { get; init; }
+
+    /// <summary>是否反转安全区语义（true = 形状内部安全，形状外部危险）。</summary>
+    public bool IsInvertedSafeZone { get; init; }
+
+    /// <summary>禁止瞬移穿越此几何的时间窗。普通地面危险保持默认空窗。</summary>
+    public BlinkBarrier BlinkBarrier { get; init; }
+
+    /// <summary>宿主与多波求解共用的朝向判定。即使 ID 相同，也不能合并指向不同区域的预告。</summary>
+    public bool HasSameForecastOrientation(in HazardPrimitive other)
+    {
+        if (Kind != other.Kind)
+            return false;
+        if (Kind == HazardKind.Capsule)
+            return Vector2.DistanceSquared(SecondaryPoint, other.SecondaryPoint) <= 0.15f * 0.15f;
+        if (Kind == HazardKind.LineOfSight && LoSMode != other.LoSMode)
+            return false;
+        if (Kind is not (HazardKind.Cone or HazardKind.DonutSector or HazardKind.Rect or HazardKind.Cross or HazardKind.ArcCapsule)
+            && !(Kind == HazardKind.LineOfSight && LoSMode == LineOfSightMode.Rect))
+            return true;
+
+        // 旋转原语在同一参考时刻比较，避免同向反转的两束射线在交汇时被合并。
+        if (AngularVelocityRadPerSec != other.AngularVelocityRadPerSec)
+            return false;
+        var otherFacing = other.FacingRadians + AngularVelocityRadPerSec * (MotionRefSec - other.MotionRefSec);
+        const float tolerance = 0.001f;
+        var delta = MathF.Abs(MechanicsMath.AngleDelta(FacingRadians, otherFacing));
+        if (delta <= tolerance)
+            return true;
+
+        // 十字形每 90 度重合，前后等长的矩形每 180 度重合。
+        if (Kind == HazardKind.Cross)
+            return MathF.Abs(delta - MathF.PI * 0.5f) <= tolerance || MathF.Abs(delta - MathF.PI) <= tolerance;
+        return Kind == HazardKind.Rect && Param1 == Param3 && other.Param1 == other.Param3
+            && MathF.Abs(delta - MathF.PI) <= tolerance;
+    }
 
     /// <summary>创建圆形危险原语。</summary>
     public static HazardPrimitive CreateCircle(
@@ -295,6 +346,25 @@ public readonly struct HazardPrimitive
             StartSec = startSec, EndSec = endSec, DangerWeight = dangerWeight
         };
 
+    /// <summary>创建弧形胶囊危险原语（Param1=弧心距中心半径，Param2=半角弧度，Param3=管道半宽）。</summary>
+    public static HazardPrimitive CreateArcCapsule(
+        Vector2 origin, float facingRadians, float arcRadiusYalms, float halfAngleRad, float halfWidthYalms,
+        float startSec, float endSec,
+        HazardCertainty certainty = HazardCertainty.DeterministicStatic,
+        ulong ownerEntityId = 0, uint id = 0, float dangerWeight = 1f,
+        bool isMovingOrRotating = false, float angularVelocityRadPerSec = 0f, float motionRefSec = 0f) =>
+        new()
+        {
+            Id = id, Kind = HazardKind.ArcCapsule, Certainty = certainty, Origin = origin, FacingRadians = facingRadians,
+            Param1 = MathF.Max(0f, arcRadiusYalms),
+            Param2 = Math.Clamp(halfAngleRad, 0f, MathF.PI),
+            Param3 = MathF.Max(0f, halfWidthYalms),
+            StartSec = startSec, EndSec = endSec,
+            IsMovingOrRotating = isMovingOrRotating || MathF.Abs(angularVelocityRadPerSec) > 1e-6f,
+            MotionRefSec = motionRefSec, AngularVelocityRadPerSec = angularVelocityRadPerSec,
+            OwnerEntityId = ownerEntityId, DangerWeight = dangerWeight
+        };
+
     /// <summary>创建视线遮挡（LoS）掩体危险原语（单原语表达全范围危险与多遮挡体阴影安全区）。</summary>
     public static HazardPrimitive CreateLineOfSight(in LineOfSightShelterSpec spec) =>
         new()
@@ -314,7 +384,9 @@ public readonly struct HazardPrimitive
             LoSBlockers = spec.Blockers,
             LoSBlockerCount = Math.Min(spec.BlockerCount, (byte)LineOfSightShelterSpec.MaxBlockers),
             LoSSafeInsideHitbox = spec.SafeInsideHitbox,
-            LoSBlockersImpassable = spec.BlockersImpassable
+            LoSBlockersImpassable = spec.BlockersImpassable,
+            LoSSegmentBlockers = spec.SegmentBlockers,
+            LoSSegmentBlockerCount = Math.Min(spec.SegmentBlockerCount, (byte)LineOfSightShelterSpec.MaxSegmentBlockers)
         };
 
     /// <summary>返回升级为指定确定性层级后的副本。</summary>
@@ -370,7 +442,7 @@ public readonly struct HazardPrimitive
     {
         var p3 = new Vector3(p.X, 0f, p.Y);
         var o3 = new Vector3(Origin.X, 0f, Origin.Y);
-        return Kind switch
+        var raw = Kind switch
         {
             HazardKind.Circle => new AoeCircle(o3, Param1).Distance(p3),
             HazardKind.Donut => new AoeDonut(o3, Param2, Param1).Distance(p3),
@@ -382,8 +454,30 @@ public readonly struct HazardPrimitive
             HazardKind.KnockbackPreImage => SignedDistanceKnockbackPreImage(p),
             HazardKind.Polygon => SignedDistancePolygon(p),
             HazardKind.LineOfSight => SignedDistanceLineOfSight(p),
+            HazardKind.ArcCapsule => SignedDistanceArcCapsule(p),
             _ => float.PositiveInfinity
         };
+        return IsInvertedSafeZone ? -raw : raw;
+    }
+
+    private float SignedDistanceArcCapsule(Vector2 p)
+    {
+        var rel = p - Origin;
+        var dist = rel.Length();
+        var arcRadius = Param1;
+        var halfAngle = Param2;
+        var halfWidth = Param3;
+        if (dist < 1e-5f)
+            return arcRadius - halfWidth;
+
+        var angDiff = MathF.Abs(MechanicsMath.AngleDelta(FacingRadians, MechanicsMath.FacingFromDirection(rel)));
+        if (angDiff <= halfAngle)
+            return MathF.Abs(dist - arcRadius) - halfWidth;
+
+        var capA = Origin + (DirectionFromFacing(FacingRadians + halfAngle) * arcRadius);
+        var capB = Origin + (DirectionFromFacing(FacingRadians - halfAngle) * arcRadius);
+        var capDist = MathF.Min(Vector2.Distance(p, capA), Vector2.Distance(p, capB));
+        return capDist - halfWidth;
     }
 
     private float SignedDistancePolygon(Vector2 p)
@@ -398,6 +492,9 @@ public readonly struct HazardPrimitive
     /// <summary>计算给定时刻的有符号距离。</summary>
     public float SignedDistanceAt(Vector2 p, float timeSec) =>
         IsMovingOrRotating ? AtTime(timeSec).SignedDistance(p) : SignedDistance(p);
+
+    internal float GetEscapeRadius(float margin) =>
+        IsInvertedSafeZone ? MathF.Max(0f, Param1 - margin) : Param1 + margin;
 
     /// <summary>将点沿最短解析路径推到危险原语外侧。</summary>
     public Vector2 ProjectOutside(Vector2 p, float margin)
@@ -439,7 +536,7 @@ public readonly struct HazardPrimitive
                 var delta = p - Origin;
                 var len = delta.Length();
                 var dir = len > 1e-6f ? delta / len : new Vector2(1f, 0f);
-                AddIfRoom(dest, ref count, Origin + (dir * (Param1 + m)));
+                AddIfRoom(dest, ref count, Origin + (dir * GetEscapeRadius(m)));
                 break;
             }
             case HazardKind.Donut:
@@ -447,6 +544,22 @@ public readonly struct HazardPrimitive
                 var delta = p - Origin;
                 var len = delta.Length();
                 var dir = len > 1e-6f ? delta / len : new Vector2(1f, 0f);
+                if (IsInvertedSafeZone)
+                {
+                    var minSafe = Param2 + m;
+                    var maxSafe = Param1 - m;
+                    if (maxSafe >= minSafe)
+                    {
+                        AddIfRoom(dest, ref count, Origin + (dir * Math.Clamp(len, minSafe, maxSafe)));
+                        AddIfRoom(dest, ref count, Origin + (dir * minSafe));
+                        AddIfRoom(dest, ref count, Origin + (dir * maxSafe));
+                    }
+                    else
+                    {
+                        AddIfRoom(dest, ref count, Origin + (dir * (0.5f * (Param1 + Param2))));
+                    }
+                    break;
+                }
                 if (Param2 > m + 0.05f)
                     AddIfRoom(dest, ref count, Origin + (dir * MathF.Max(0f, Param2 - m)));
                 else if (Param2 > m)
@@ -462,8 +575,26 @@ public readonly struct HazardPrimitive
                 var outerR = Param1;
                 ToLocal(Origin, FacingRadians, p, out var fwd, out var side);
                 var (edgeSin, edgeCos) = MathF.SinCos(halfAngle);
-                var isWideCone = halfAngle > MathF.PI * 0.5f && halfAngle < MathF.PI - 1e-3f;
                 var sinSafe = MathF.Max(0.15f, edgeSin);
+                if (IsInvertedSafeZone)
+                {
+                    var maxSafeR = MathF.Max(0f, outerR - m);
+                    var minApexR = halfAngle < MathF.PI - 1e-3f ? m / sinSafe : 0f;
+                    var minSafeR = MathF.Max(innerR + m, minApexR);
+                    var clampedR = maxSafeR >= minSafeR
+                        ? Math.Clamp((p - Origin).Length(), minSafeR, maxSafeR)
+                        : MathF.Max(0f, 0.5f * (innerR + outerR));
+                    var curAngle = MathF.Atan2(side, fwd);
+                    var safeHalfAngle = halfAngle < MathF.PI - 1e-3f && clampedR > m
+                        ? MathF.Max(0f, halfAngle - MathF.Asin(Math.Clamp(m / clampedR, 0f, 1f)))
+                        : halfAngle;
+                    var clampedAngle = Math.Clamp(curAngle, -safeHalfAngle, safeHalfAngle);
+                    var (cSin, cCos) = MathF.SinCos(clampedAngle);
+                    AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, clampedR * cCos, clampedR * cSin));
+                    AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, clampedR, 0f));
+                    break;
+                }
+                var isWideCone = halfAngle > MathF.PI * 0.5f && halfAngle < MathF.PI - 1e-3f;
                 // 宽扇形（半角 > 90°，edgeCos < 0）在 t 过小时沿边法线外推会跨越对称轴落入另一侧扇形内，
                 // 须将 t 下界钳位至两外推边界交点 t_min = m * (-cos α) / sin α；
                 // 当 t_min > outerR（小半径极宽扇形或大余量）时跳过侧边投影，避免 Math.Clamp(min > max) 抛异常，改由外弧与背面安全楔逃逸。
@@ -497,6 +628,16 @@ public readonly struct HazardPrimitive
             case HazardKind.Rect:
             {
                 ToLocal(Origin, FacingRadians, p, out var fwd, out var side);
+                if (IsInvertedSafeZone)
+                {
+                    var minFwd = -Param3 + m;
+                    var maxFwd = Param1 - m;
+                    var clampedFwd = maxFwd >= minFwd ? Math.Clamp(fwd, minFwd, maxFwd) : 0.5f * (Param1 - Param3);
+                    var safeHw = MathF.Max(0f, Param2 - m);
+                    var clampedSide = Math.Clamp(side, -safeHw, safeHw);
+                    AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, clampedFwd, clampedSide));
+                    break;
+                }
                 var hw = Param2 + m;
                 AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, fwd, hw));
                 AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, fwd, -hw));
@@ -507,6 +648,15 @@ public readonly struct HazardPrimitive
             case HazardKind.Cross:
             {
                 ToLocal(Origin, FacingRadians, p, out var fwd, out var side);
+                if (IsInvertedSafeZone)
+                {
+                    var safeHw = MathF.Max(0f, Param2 - m);
+                    var safeLen = MathF.Max(0f, Param1 - m);
+                    AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, Math.Clamp(fwd, -safeLen, safeLen), Math.Clamp(side, -safeHw, safeHw)));
+                    AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, Math.Clamp(fwd, -safeHw, safeHw), Math.Clamp(side, -safeLen, safeLen)));
+                    AddIfRoom(dest, ref count, Origin);
+                    break;
+                }
                 var hw = Param2 + m;
                 var len = Param1 + m;
                 AddIfRoom(dest, ref count, FromLocal(Origin, FacingRadians, hw, hw));
@@ -529,20 +679,29 @@ public readonly struct HazardPrimitive
             }
             case HazardKind.Capsule:
             {
+                var radius = GetEscapeRadius(m);
                 var ab = SecondaryPoint - Origin;
                 var lenSq = ab.LengthSquared();
                 var t = lenSq > 1e-6f ? Math.Clamp(Vector2.Dot(p - Origin, ab) / lenSq, 0f, 1f) : 0f;
                 var closest = Origin + (ab * t);
                 var delta = p - closest;
                 var dLen = delta.Length();
+                var abLen = MathF.Sqrt(lenSq);
+                var normal = abLen > 1e-6f ? new Vector2(-ab.Y / abLen, ab.X / abLen) : new Vector2(1f, 0f);
                 if (dLen > 1e-6f)
-                    AddIfRoom(dest, ref count, closest + ((delta / dLen) * (Param1 + m)));
+                {
+                    AddIfRoom(dest, ref count, closest + ((delta / dLen) * radius));
+                    // 同时发射两侧法向候选点，确保处于迎面移动队友胶囊正前方时可优先侧步让道而非被直推。
+                    if (abLen > 0.1f)
+                    {
+                        AddIfRoom(dest, ref count, closest + (normal * radius));
+                        AddIfRoom(dest, ref count, closest - (normal * radius));
+                    }
+                }
                 else
                 {
-                    var abLen = MathF.Sqrt(lenSq);
-                    var normal = abLen > 1e-6f ? new Vector2(-ab.Y / abLen, ab.X / abLen) : new Vector2(1f, 0f);
-                    AddIfRoom(dest, ref count, closest + (normal * (Param1 + m)));
-                    AddIfRoom(dest, ref count, closest - (normal * (Param1 + m)));
+                    AddIfRoom(dest, ref count, closest + (normal * radius));
+                    AddIfRoom(dest, ref count, closest - (normal * radius));
                 }
                 break;
             }
@@ -552,15 +711,44 @@ public readonly struct HazardPrimitive
                 var buf = PolygonVertices;
                 Span<Vector2> verts = stackalloc Vector2[vc];
                 for (var i = 0; i < vc; i++) verts[i] = buf[i];
+                if (IsInvertedSafeZone)
+                {
+                    AddIfRoom(dest, ref count, PolygonGeometry.ProjectInside(p, verts, m));
+                    AddIfRoom(dest, ref count, Origin);
+                    break;
+                }
                 AddIfRoom(dest, ref count, PolygonGeometry.ProjectOutside(p, verts, m));
                 break;
             }
             case HazardKind.KnockbackPreImage:
-                AddIfRoom(dest, ref count, ProjectIntoKnockbackSafePreImage(p, m));
+                count += EmitKnockbackEscapeCandidates(p, m, dest[count..]);
                 break;
             case HazardKind.LineOfSight:
                 count += EmitLineOfSightEscapeCandidates(p, m, dest[count..]);
                 break;
+            case HazardKind.ArcCapsule:
+            {
+                var rel = p - Origin;
+                var len = rel.Length();
+                var dir = len > 1e-5f ? rel / len : DirectionFromFacing(FacingRadians);
+                if (IsInvertedSafeZone)
+                {
+                    var angDiff = MechanicsMath.AngleDelta(FacingRadians, MechanicsMath.FacingFromDirection(dir));
+                    var clampedAng = FacingRadians + Math.Clamp(angDiff, -Param2, Param2);
+                    var clampedDir = DirectionFromFacing(clampedAng);
+                    var safeBand = MathF.Max(0f, Param3 - m);
+                    var clampedR = Math.Clamp(len, MathF.Max(0f, Param1 - safeBand), Param1 + safeBand);
+                    AddIfRoom(dest, ref count, Origin + (clampedDir * clampedR));
+                    AddIfRoom(dest, ref count, Origin + (clampedDir * Param1));
+                    break;
+                }
+                if (Param1 - Param3 > m)
+                    AddIfRoom(dest, ref count, Origin + (dir * MathF.Max(0f, Param1 - Param3 - m)));
+                AddIfRoom(dest, ref count, Origin + (dir * (Param1 + Param3 + m)));
+                AddIfRoom(dest, ref count, Origin + (DirectionFromFacing(FacingRadians + Param2 + 0.1f) * Param1));
+                AddIfRoom(dest, ref count, Origin + (DirectionFromFacing(FacingRadians - Param2 - 0.1f) * Param1));
+                break;
+            }
         }
         return count;
     }
@@ -622,7 +810,7 @@ public readonly struct HazardPrimitive
                 break;
             }
             case HazardKind.KnockbackPreImage:
-                AddIfRoom(dest, ref count, ProjectIntoKnockbackSafePreImage(referencePos, safetyMargin));
+                count += EmitKnockbackEscapeCandidates(referencePos, safetyMargin, dest[count..]);
                 break;
             case HazardKind.LineOfSight:
                 count += EmitLineOfSightEscapeCandidates(referencePos, safetyMargin, dest[count..]);
@@ -662,6 +850,7 @@ public readonly struct HazardPrimitive
             HazardKind.Capsule => (Vector2.Distance(Origin, SecondaryPoint) * 0.5f) + Param1,
             HazardKind.KnockbackPreImage => Param2 + MathF.Abs(Param1),
             HazardKind.LineOfSight => Param1,
+            HazardKind.ArcCapsule => Param1 + Param3,
             _ => 0f
         };
 
@@ -739,6 +928,13 @@ public readonly struct HazardPrimitive
                 max = Origin + new Vector2(r, r);
                 break;
             }
+            case HazardKind.ArcCapsule:
+            {
+                var r = Param1 + Param3 + expandMargin;
+                min = Origin - new Vector2(r, r);
+                max = Origin + new Vector2(r, r);
+                break;
+            }
             default:
                 min = Origin;
                 max = Origin;
@@ -811,11 +1007,12 @@ public readonly struct HazardPrimitive
             {
                 var toB = b.CenterXZ - Origin;
                 var distB = toB.Length();
-                if (distB <= b.RadiusYalms + 1e-3f)
+                if (distB <= 0.15f)
                     continue;
 
+                var effectiveRadius = MathF.Min(b.RadiusYalms, distB * 0.45f);
                 var angleToB = MechanicsMath.FacingFromDirection(toB);
-                var halfAngle = MathF.Asin(Math.Clamp(b.RadiusYalms / distB, 0f, 1f));
+                var halfAngle = MathF.Asin(Math.Clamp(effectiveRadius / distB, 0f, 0.95f));
                 var innerR = LoSSafeInsideHitbox ? MathF.Max(0f, distB - b.RadiusYalms) : (distB + 0.1f);
                 var outerR = MathF.Max(innerR + 0.1f, maxRange + 0.1f);
                 var shadowSector = new AoeDonutSector(o3, angleToB, innerR, outerR, halfAngle);
@@ -832,7 +1029,94 @@ public readonly struct HazardPrimitive
                 bestShadowSdf = shadowSdf;
         }
 
+        // 线段遮挡墙阴影评估（支持 CastLineOfSightAOEComplex 复杂墙体掩体）。
+        var segCount = Math.Min(LoSSegmentBlockerCount, (byte)LineOfSightShelterSpec.MaxSegmentBlockers);
+        var segs = LoSSegmentBlockers;
+        for (var i = 0; i < segCount; i++)
+        {
+            var seg = segs[i];
+            var ab = seg.B - seg.A;
+            if (ab.LengthSquared() < 1e-6f)
+                continue;
+
+            var shadowSdf = EvaluateSegmentBlockerShadowSdf(p, seg.A, seg.B, seg.HalfThicknessYalms, maxRange, rectDir);
+            if (shadowSdf > bestShadowSdf)
+                bestShadowSdf = shadowSdf;
+        }
+
         return MathF.Max(outsideSdf, bestShadowSdf);
+    }
+
+    private float EvaluateSegmentBlockerShadowSdf(
+        Vector2 p,
+        Vector2 segA,
+        Vector2 segB,
+        float halfThickness,
+        float maxRange,
+        Vector2 rectDir)
+    {
+        var ab = segB - segA;
+        var abLenSq = ab.LengthSquared();
+        var tSeg = Math.Clamp(Vector2.Dot(p - segA, ab) / abLenSq, 0f, 1f);
+        var closest = segA + (ab * tSeg);
+        var distToSeg = Vector2.Distance(p, closest);
+        if (LoSBlockersImpassable && distToSeg < halfThickness)
+            return distToSeg - halfThickness;
+
+        if (LoSMode == LineOfSightMode.Rect)
+        {
+            var sideAxis = new Vector2(rectDir.Y, -rectDir.X);
+            var aFwd = Vector2.Dot(segA - Origin, rectDir);
+            var bFwd = Vector2.Dot(segB - Origin, rectDir);
+            var aSide = Vector2.Dot(segA - Origin, sideAxis);
+            var bSide = Vector2.Dot(segB - Origin, sideAxis);
+            var pFwd = Vector2.Dot(p - Origin, rectDir);
+            var pSide = Vector2.Dot(p - Origin, sideAxis);
+            var minSide = MathF.Min(aSide, bSide);
+            var maxSide = MathF.Max(aSide, bSide);
+            var segSpan = maxSide - minSide;
+            if (segSpan <= 1e-4f)
+                return float.NegativeInfinity;
+            var u = Math.Clamp((pSide - minSide) / segSpan, 0f, 1f);
+            var wallFwd = aSide <= bSide
+                ? aFwd + ((bFwd - aFwd) * u)
+                : bFwd + ((aFwd - bFwd) * u);
+            var sideMargin = MathF.Min(pSide - minSide, maxSide - pSide);
+            var fwdMargin = pFwd - (wallFwd + halfThickness);
+            var backMargin = (maxRange + 0.1f) - pFwd;
+            return MathF.Min(sideMargin, MathF.Min(fwdMargin, backMargin));
+        }
+
+        // 径向模式：判定点是否位于 Origin->segA 与 Origin->segB 张成的扇区内，且位于线段外侧。
+        var toA = segA - Origin;
+        var toB = segB - Origin;
+        var toP = p - Origin;
+        var distP = toP.Length();
+        if (toA.LengthSquared() < 1e-4f || toB.LengthSquared() < 1e-4f || distP < 1e-4f)
+            return float.NegativeInfinity;
+
+        var cAB = (toA.X * toB.Y) - (toA.Y * toB.X);
+        var sign = cAB >= 0f ? 1f : -1f;
+        var cAP = ((toA.X * toP.Y) - (toA.Y * toP.X)) * sign;
+        var cPB = ((toP.X * toB.Y) - (toP.Y * toB.X)) * sign;
+        if (cAP < 0f || cPB < 0f)
+            return float.NegativeInfinity;
+
+        // 判定点是否在线段的背向侧（相对于 Origin）。
+        var mid = (segA + segB) * 0.5f;
+        var n = new Vector2(-ab.Y, ab.X);
+        if (Vector2.Dot(n, mid - Origin) < 0f)
+            n = -n;
+        var nLen = n.Length();
+        if (nLen < 1e-6f)
+            return float.NegativeInfinity;
+        n /= nLen;
+
+        var behindDist = Vector2.Dot(p - segA, n) - halfThickness;
+        var sideDistA = cAP / toA.Length();
+        var sideDistB = cPB / toB.Length();
+        var rangeDist = (maxRange + 0.1f) - distP;
+        return MathF.Min(MathF.Min(sideDistA, sideDistB), MathF.Min(behindDist, rangeDist));
     }
 
     private int EmitLineOfSightEscapeCandidates(Vector2 referencePos, float margin, Span<Vector2> dest)
@@ -879,7 +1163,7 @@ public readonly struct HazardPrimitive
             {
                 var toB = b.CenterXZ - Origin;
                 var dB = toB.Length();
-                if (dB <= b.RadiusYalms + 1e-3f)
+                if (dB <= 0.15f)
                     continue;
                 dir = toB / dB;
             }
@@ -923,8 +1207,61 @@ public readonly struct HazardPrimitive
         };
     }
 
+    /// <summary>将 <see cref="HazardKind.KnockbackPreImage"/> 原语还原为完整 <see cref="KnockbackPreImage"/>（保留安全墙/停墙/作用范围）。</summary>
+    internal KnockbackPreImage ToKnockbackPreImage()
+    {
+        var basePre = KnockbackMode switch
+        {
+            KnockbackPreImageMode.DirectionalInCircle or KnockbackPreImageMode.DirectionalInRect
+                => KnockbackPreImage.CreateDirectional(Origin, Param1, StartSec),
+            KnockbackPreImageMode.SplitLeftRight
+                => KnockbackPreImage.CreateSplitLeftRight(Origin, FacingRadians, Param1, StartSec),
+            _ => KnockbackPreImage.CreateRadial(Origin, Param1, StartSec)
+        };
+        if (!KnockbackExtras.HasAny)
+            return basePre;
+        return basePre with
+        {
+            SafeWalls = KnockbackExtras.SafeWalls,
+            SafeWallCount = Math.Min(KnockbackExtras.SafeWallCount, (byte)8),
+            StopAtWall = KnockbackExtras.StopAtWall,
+            StopAfterWall = KnockbackExtras.StopAfterWall,
+            MinDistanceYalms = MathF.Max(0f, KnockbackExtras.MinDistanceYalms),
+            ScopeShape = KnockbackExtras.ScopeShape
+        };
+    }
+
     private float SignedDistanceKnockbackPreImage(Vector2 p)
     {
+        var extras = KnockbackExtras;
+        if (extras.HasAny)
+        {
+            var arena = ResolvePreImageArena();
+            var preImage = ToKnockbackPreImage();
+            if (extras.ScopeShape is { } scope)
+            {
+                var scopeSdf = scope.ToPrimitive().SignedDistance(p);
+                if (scopeSdf > 0f)
+                {
+                    if (arena.IsUnbounded)
+                        return float.PositiveInfinity;
+                    var hypPreImage = preImage with { ScopeShape = null };
+                    var hypLanding = KnockbackPreImage.ComputeEffectiveLandingPoint(
+                        in hypPreImage, p, in arena, out _, out var hypWallClamped);
+                    var hypSdf = hypWallClamped ? MathF.Max(0f, arena.SignedDistanceInside(hypLanding, applyPlayerInset: false)) : arena.SignedDistanceInside(hypLanding, applyPlayerInset: false);
+                    return hypSdf < 0f ? scopeSdf : float.PositiveInfinity;
+                }
+            }
+
+            if (arena.IsUnbounded)
+                return float.PositiveInfinity;
+
+            var landing = KnockbackPreImage.ComputeEffectiveLandingPoint(
+                in preImage, p, in arena, out _, out var clampedByArenaWall);
+            var landingSdf = arena.SignedDistanceInside(landing, applyPlayerInset: false);
+            return clampedByArenaWall ? MathF.Max(0f, landingSdf) : landingSdf;
+        }
+
         if (KnockbackMode == KnockbackPreImageMode.SplitLeftRight)
         {
             var arena = ResolvePreImageArena();
@@ -952,6 +1289,67 @@ public readonly struct HazardPrimitive
                 p, Origin, Param1, ArenaBounds.CreateRect(SecondaryPoint, Param2, Param3, FacingRadians, playerEdgeInsetYalms: 0f)),
             _ => float.PositiveInfinity
         };
+    }
+
+    private int EmitKnockbackEscapeCandidates(Vector2 p, float margin, Span<Vector2> dest)
+    {
+        var count = 0;
+        var extras = KnockbackExtras;
+        if (extras.HasAny)
+        {
+            var arena = ResolvePreImageArena();
+            if (extras.ScopeShape is { } scope)
+            {
+                var scopePrim = scope.ToPrimitive();
+                if (scopePrim.SignedDistance(p) > 0f)
+                {
+                    AddIfRoom(dest, ref count, p);
+                    return count;
+                }
+                count += scopePrim.EmitEscapeProjections(p, MathF.Max(margin, 0.25f), dest[count..]);
+            }
+
+            if (extras.SafeWallCount > 0 && !arena.IsUnbounded)
+            {
+                var walls = extras.SafeWalls;
+                var wallCount = Math.Min(extras.SafeWallCount, (byte)8);
+                for (var i = 0; i < wallCount && count < dest.Length; i++)
+                {
+                    var seg = walls[i];
+                    var mid = (seg.A + seg.B) * 0.5f;
+                    var pushDir = KnockbackMode == KnockbackPreImageMode.SplitLeftRight
+                        ? KnockbackPreImage.ResolveSplitLeftRightDirection(Origin, FacingRadians, mid)
+                        : (KnockbackMode is KnockbackPreImageMode.DirectionalInCircle or KnockbackPreImageMode.DirectionalInRect
+                            ? Origin
+                            : Vector2.Normalize(mid - Origin));
+                    if (!float.IsFinite(pushDir.X) || !float.IsFinite(pushDir.Y) || pushDir.LengthSquared() < 1e-6f)
+                        continue;
+
+                    // 沿安全墙法线回退至墙前安全起跳带（取与当前位置最近的可达投影点）。
+                    var ab = seg.B - seg.A;
+                    var abLenSq = ab.LengthSquared();
+                    var projT = abLenSq > 1e-6f ? Math.Clamp(Vector2.Dot(p - seg.A, ab) / abLenSq, 0.1f, 0.9f) : 0.5f;
+                    var wallPt = seg.A + (ab * projT);
+                    var insetDist = MathF.Max(margin + 1.0f, 1.5f);
+                    var cand = arena.ClampInside(wallPt - (pushDir * insetDist), applyPlayerInset: false, extraMargin: margin);
+                    if (SignedDistanceKnockbackPreImage(cand) >= 0f)
+                        AddIfRoom(dest, ref count, cand);
+
+                    var midCand = arena.ClampInside(mid - (pushDir * insetDist), applyPlayerInset: false, extraMargin: margin);
+                    if (Vector2.DistanceSquared(midCand, cand) > 0.25f && SignedDistanceKnockbackPreImage(midCand) >= 0f)
+                        AddIfRoom(dest, ref count, midCand);
+                }
+            }
+
+            if (count > 0)
+            {
+                AddIfRoom(dest, ref count, ProjectIntoKnockbackSafePreImage(p, margin));
+                return count;
+            }
+        }
+
+        AddIfRoom(dest, ref count, ProjectIntoKnockbackSafePreImage(p, margin));
+        return count;
     }
 
     private Vector2 ProjectIntoKnockbackSafePreImage(Vector2 p, float margin)
@@ -987,6 +1385,8 @@ public readonly struct HazardPrimitive
                         : arena.ClampInside(SecondaryPoint, applyPlayerInset: false, extraMargin: margin);
                 }
                 var dir = len > 1e-5f ? delta / len : new Vector2(0f, 1f);
+                if (IsDisjointMultiPartArena(in arena))
+                    return ProjectDisjointMultiPartRadialKnockback(p, Origin, dir, Param1, in arena, margin);
                 var maxRayDist = ComputeRaycastMaxDistance(in arena, Origin, Param1);
                 if (!arena.TryRaycastExit(Origin, dir, maxRayDist, out var exitDist, out _, applyPlayerInset: false, extraMargin: margin))
                     return Origin;
@@ -996,6 +1396,57 @@ public readonly struct HazardPrimitive
             default:
                 return p;
         }
+    }
+
+    internal static bool IsDisjointMultiPartArena(in ArenaBounds arena) =>
+        arena.Kind == ArenaBoundsKind.ComplexPolygon
+        && arena.ComplexPolygon is { OuterPartCount: > 1 };
+
+    // 分离多外环场地（如带间隙的岛屿/荆棘格）上无停墙径向击退会越过间隙落向远端岛屿，
+    // 不能用首次射线出口截断；直接搜索距离当前点最近的合法起跳-落点对（零堆分配）。
+    internal static Vector2 ProjectDisjointMultiPartRadialKnockback(
+        Vector2 p,
+        Vector2 origin,
+        Vector2 currentDir,
+        float pushDist,
+        in ArenaBounds arena,
+        float margin)
+    {
+        if (arena.SignedDistanceInside(p, applyPlayerInset: false, extraMargin: margin) >= 0f
+            && arena.SignedDistanceInside(p + (currentDir * pushDist), applyPlayerInset: false, extraMargin: margin) >= 0f)
+            return p;
+
+        var bestPos = origin;
+        var bestDistSq = float.PositiveInfinity;
+        var found = false;
+        const int angleSteps = 32;
+        const int radialSteps = 8;
+
+        for (var ri = 0; ri < radialSteps; ri++)
+        {
+            var r = 1.5f + (ri * 1.4f);
+            for (var ai = 0; ai < angleSteps; ai++)
+            {
+                var ang = ai * ((MathF.PI * 2f) / angleSteps);
+                var (sin, cos) = MathF.SinCos(ang);
+                var dir = new Vector2(sin, cos);
+                var launch = origin + (dir * r);
+                if (arena.SignedDistanceInside(launch, applyPlayerInset: false, extraMargin: margin) < 0f)
+                    continue;
+                if (arena.SignedDistanceInside(launch + (dir * pushDist), applyPlayerInset: false, extraMargin: margin) < 0f)
+                    continue;
+
+                var dSq = Vector2.DistanceSquared(p, launch);
+                if (dSq < bestDistSq)
+                {
+                    bestDistSq = dSq;
+                    bestPos = launch;
+                    found = true;
+                }
+            }
+        }
+
+        return found ? bestPos : origin;
     }
 
     internal static float ComputeRaycastMaxDistance(in ArenaBounds arena, Vector2 sourceOrigin, float pushDist)
@@ -1023,20 +1474,31 @@ public readonly struct HazardPrimitive
                 : p - ((delta / distFromOrigin) * pullDist);
             return effectiveArena.SignedDistanceInside(landing, applyPlayerInset: false);
         }
-        var maxRayDist = ComputeRaycastMaxDistance(in effectiveArena, sourceOrigin, pushDist);
         if (distFromOrigin < 1e-5f)
         {
             var worst = float.PositiveInfinity;
             Span<Vector2> dirs = [new(1f, 0f), new(-1f, 0f), new(0f, 1f), new(0f, -1f)];
+            var isDisjoint = IsDisjointMultiPartArena(in effectiveArena);
+            var maxRayDistZero = isDisjoint ? 0f : ComputeRaycastMaxDistance(in effectiveArena, sourceOrigin, pushDist);
             for (var i = 0; i < dirs.Length; i++)
             {
-                if (effectiveArena.TryRaycastExit(sourceOrigin, dirs[i], maxRayDist, out var exitD, out _, applyPlayerInset: false))
+                if (isDisjoint)
+                {
+                    worst = MathF.Min(worst, effectiveArena.SignedDistanceInside(sourceOrigin + (dirs[i] * pushDist), applyPlayerInset: false));
+                }
+                else if (effectiveArena.TryRaycastExit(sourceOrigin, dirs[i], maxRayDistZero, out var exitD, out _, applyPlayerInset: false))
+                {
                     worst = MathF.Min(worst, exitD - pushDist);
+                }
             }
             return float.IsFinite(worst) ? worst : -pushDist;
         }
 
         var dir = delta / distFromOrigin;
+        if (IsDisjointMultiPartArena(in effectiveArena))
+            return effectiveArena.SignedDistanceInside(p + (dir * pushDist), applyPlayerInset: false);
+
+        var maxRayDist = ComputeRaycastMaxDistance(in effectiveArena, sourceOrigin, pushDist);
         if (!effectiveArena.TryRaycastExit(sourceOrigin, dir, maxRayDist, out var exitDist, out _, applyPlayerInset: false))
             return effectiveArena.SignedDistanceInside(p + (dir * pushDist), applyPlayerInset: false);
         return (exitDist - pushDist) - distFromOrigin;

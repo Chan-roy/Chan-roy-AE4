@@ -2,6 +2,9 @@
 
 这些脚本把 `acr/config/timelines/` 下的数据从 FFLogs 与国服游戏数据重新生成。**从仓库根目录执行**。
 
+> 运行时布局：副本轴与职业轴位于 `data/packs/_official/duties/<dutyKey>/timeline/{encounter.json,jobs/<acrId>/<dutyKey>.job.json}`（随官方内容包 Pack v2 发布）；
+> 离线作者资产位于 `acr/config/timelines/{plans,guides,reports,fights.*,tools}/`。
+
 ## 前置
 
 1. 构建校验器：`dotnet build acr/tools/AEAssist4.Timeline.Validator -c Release -p:Platform=x64`（产物 `Output/Tools/Timeline.Validator/`）。
@@ -34,7 +37,7 @@ python acr/config/timelines/tools/apply-sync-overrides.py --encounter <生成或
 python acr/config/timelines/tools/apply-sync-overrides.py --check
 ```
 
-`--encounter` 可重复指定，并使用各文件内的副本 ID 查找覆盖（覆盖表里没有的副本跳过）。省略该参数时默认处理基准 `_baseline/encounters` 中全部副本轴，也可用 `--encounters-dir` 指向另一个具有分类子目录的副本轴根。`--check` 在覆盖缺失或无法应用时以非零退出码报告。`regenerate.sh` 会在校验副本轴前对生成结果逐个应用覆盖，并在收尾以 `--check` 复查。应用后执行校验和独立回放。归档校验通过的副本轴后，先以 `sync-encounter --encounter <已归档副本轴> --dry-run` 验证职业轴绑定，再去掉 `--dry-run` 同步职业清单哈希。
+`--encounter` 可重复指定，并使用各文件内的副本 ID 查找覆盖（覆盖表里没有的副本跳过）。省略该参数时默认处理 `data/packs/_official/duties` 下全部 `*/timeline/encounter.json`，也可用 `--encounters-dir` 指向另一个 Pack v2 `duties/` 根。`--check` 在覆盖缺失或无法应用时以非零退出码报告。`regenerate.sh` 会在校验副本轴前对生成结果逐个应用覆盖，并在收尾以 `--check` 复查。应用后执行校验和独立回放。归档校验通过的副本轴后，先以 `sync-encounter --encounter <已归档副本轴> --dry-run` 验证职业轴绑定，再去掉 `--dry-run` 同步职业清单哈希。
 
 `specs/` 是作者输入，随仓库保存以便复核阶段划分依据；它不参与运行时加载。
 
@@ -56,7 +59,7 @@ python acr/config/timelines/tools/replay-baselines.py --cache-dir artifacts/time
 python acr/config/timelines/tools/replay-baselines.py --cache-dir artifacts/timeline-gen/migration --set holdout m9s m12s
 ```
 
-默认跑所有非空样本组，先原样回放，再逐个屏蔽主读条。`--normal-only` 只跑原样，`--joined-only` 只查 M12S 连续路径。M12S 将 104、105 分别回放以检查前半和检查点重开，再按组内顺序配对、重编号演员、串接两段真实读条以检查连续路径。拼接不是同场击杀，不计入实战样本；不推断中场时长。当前结果和局限见[汇总](../_baseline/reports/summary.md)。
+默认跑所有非空样本组，先原样回放，再逐个屏蔽主读条。`--normal-only` 只跑原样，`--joined-only` 只查 M12S 连续路径。M12S 将 104、105 分别回放以检查前半和检查点重开，再按组内顺序配对、重编号演员、串接两段真实读条以检查连续路径。拼接不是同场击杀，不计入实战样本；不推断中场时长。当前结果和局限见[汇总](../reports/summary.md)。
 
 #### 单本示例（UWU：7 个主阶段 + 3 个退场节点）
 
@@ -65,7 +68,7 @@ python acr/config/timelines/tools/replay-baselines.py --cache-dir artifacts/time
 ```powershell
 $cli = 'Output/Tools/Timeline.Validator/AEAssist4.Timeline.Validator.dll'
 $oracle = 'acr/config/timelines/tools/specs/ultimate/uwu.replay.json'
-$enc = 'acr/config/timelines/_baseline/encounters/ultimate/uwu.encounter.json'
+$enc = 'data/packs/_official/duties/uwu/timeline/encounter.json'
 dotnet $cli validate --level=all --encounter $enc
 if ($LASTEXITCODE) { throw 'validation failed' }
 foreach ($set in 'training','holdout','confirmation') {
@@ -114,7 +117,7 @@ foreach ($set in 'training','holdout','confirmation') {
 $tools = 'acr/config/timelines/tools'
 $out = 'artifacts/strategy'
 $cli = 'Output/Tools/Timeline.Validator/AEAssist4.Timeline.Validator.dll'
-$enc = 'acr/config/timelines/_baseline/encounters/savage/m10s.encounter.json'
+$enc = 'data/packs/_official/duties/m10s/timeline/encounter.json'
 # 可选：只统计本地导出，源数据与报告均不进仓库。默认七个场地，固定数据快照有预期计数。
 python -B "$tools/audit-legacy.py" --meta ../AEAssist3.CloudTriggerline.json --links ../AEAssist3.CloudTriggerlineLinkData.json --out "$out/legacy.json"
 python -B "$tools/test_audit_legacy.py"
@@ -167,7 +170,7 @@ foreach ($job in 'mch','bard') {
 
 ### M10S 回归与证据边界
 
-[机工](specs/savage/m10s.mch.strategy.json) / [诗人](specs/savage/m10s.bard.strategy.json)：P1 在 46520 结算前请求职业团减。P3 以 46570 附近的阶段窗、`delayPrison`、本人新超荷或军神歌确认、实体 19292 可选中共同决定是否延后爆发。机工至少等待 10 秒再检查所有匹配实体均明确不可选；缺失不是不可选。诗人等 P4 第六次 44487 的预计起点前 1.5 秒。两者最长抑制 56 秒；外层也有期限。这里只是试点，不是完整战斗排程。
+[机工](specs/savage/m10s.mch/m10s.job.json) / [诗人](specs/savage/m10s.bard/m10s.job.json)：P1 在 46520 结算前请求职业团减。P3 以 46570 附近的阶段窗、`delayPrison`、本人新超荷或军神歌确认、实体 19292 可选中共同决定是否延后爆发。机工至少等待 10 秒再检查所有匹配实体均明确不可选；缺失不是不可选。诗人等 P4 第六次 44487 的预计起点前 1.5 秒。两者最长抑制 56 秒；外层也有期限。这里只是试点，不是完整战斗排程。
 
 ```powershell
 # 仅在更新样本时重提取；先与已归档夹具比较，不从待测轴生成输入。
@@ -196,7 +199,7 @@ bash acr/config/timelines/tools/regenerate.sh
 | 2 | `finalize.py <out> <fights.json> <lumina.json> <slug> <draft>` | 剔除普攻、250ms 同技能去重、同名 1s 合并、中文名/读条补全；**结果平铺进 `phases[0]`** |
 | — | `merge-encounter-parts.py --part a.encounter.json --part b.encounter.json --link-action 46376 --restart-action 46376 --recovery-action 46296 --recovery-offset-ms 14569 --out m12s.encounter.json` | 合并 104/105。重编号阶段与事件，只有 `schedule.segments` 平移，阶段内偏移不变。连续、检查点重开均以 46376 起算；漏读时由 46296 恢复到后半 14.569 秒。合并后跑 `validate --level=all` 和两段回放。 |
 | — | `merge-m12s.py` | 合并旧流程产出的扁平草稿 `m12s.encounter.json` 与 `m12s-p2.encounter.json`（仅用于单阶段扁平稿；多阶段副本用上方 `merge-encounter-parts.py`）。 |
-| 3 | `stage.py` | 校验通过的副本轴归档到 `encounters/<分类>/` |
+| 3 | `stage.py` | 校验通过的副本轴归档到 `data/packs/_official/duties/<slug>/timeline/encounter.json` |
 | 4 | `genjobs.py <enc...>` | 按 `job-profiles/*.json` 调用 `generate-job` 生成精简 `.job.json` + `scripts/P*.cs` 并校验归档 |
 | 5 | `apply_guides.py` | 把 `guides/*.md` 的来源 URL 回填到各 `.job.json` 的 `evidence` |
 | 6 | `render_jobs.py` | 渲染每个副本的 `reports/<slug>.md` 可读报告 |

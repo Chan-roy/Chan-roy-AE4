@@ -59,7 +59,7 @@ public readonly record struct CombatFrame(
     public bool AoeDisabled { get; init; }
     /// <summary>框架当前关闭四人本道中残血留爆发（默认 false 表示开启留爆发）。</summary>
     public bool DungeonSaveBurstDisabled { get; init; }
-    /// <summary>宿主发布的自动带伤害目标突进技能最大距离（雅尔姆）；null 或 0 表示不限制。</summary>
+    /// <summary>宿主发布的自动带伤害目标突进技能最大距离（yalms）；null 或 0 表示不限制。</summary>
     public float? DamageDashMaxRangeYalms { get; init; }
 
     /// <summary>当前职业开启保留最后一层充能的突进动作，0 表示未开启。仅供宿主规划与提交使用。</summary>
@@ -76,4 +76,16 @@ public readonly record struct CombatFrame(
 
     /// <summary>全场是否存在可驱散状态的预聚合提示；null 表示未预聚合。</summary>
     public bool? HasAnyDispellableStatus { get; init; }
+
+    /// <summary>场地标点快照（A–D、1–4 共 8 槽，零堆分配）。</summary>
+    public FieldWaymarkSnapshot FieldWaymarks { get; init; }
+
+    /// <summary>目标头顶标记快照（17 槽，零堆分配）。</summary>
+    public TargetSignSnapshot TargetSigns { get; init; }
+
+    /// <summary>小队下一次团辅预计就绪的剩余毫秒；未知或队内无团辅时为 null。</summary>
+    public long? NextPartyRaidBuffInMs { get; init; }
+
+    /// <summary>小队内是否存在任意一名打断技能已就绪的存活成员。</summary>
+    public bool AnyPartyInterruptReady { get; init; }
 }

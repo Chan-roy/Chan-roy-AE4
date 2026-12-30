@@ -10,33 +10,43 @@ namespace AEAssist4.Timeline.Validator.Studio;
 /// </summary>
 internal sealed class StudioPathGuard
 {
-    public static readonly string[] AllowedTimelineExtensions = [".encounter.json", ".job.json"];
-    public static readonly string[] AllowedEncounterExtensions = [".encounter.json"];
+    public static readonly string[] AllowedTimelineExtensions = ["encounter.json", ".encounter.json", ".job.json"];
+    public static readonly string[] AllowedEncounterExtensions = ["encounter.json", ".encounter.json"];
     public static readonly string[] AllowedJobExtensions = [".job.json"];
     public static readonly string[] AllowedScriptExtensions = [".cs"];
 
-    private readonly string _timelinesDir;
+    private readonly string _packsDir;
     private readonly object _rootsLock = new();
     private readonly HashSet<string> _allowedRoots = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _readOnlyRoots = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>使用基准 <paramref name="timelinesDir"/> 初始化路径白名单守卫。</summary>
-    public StudioPathGuard(string timelinesDir, string? readOnlyBundledDir = null)
+    /// <summary>使用 <paramref name="packsDir"/>（只读）、可选 <paramref name="bundledPacksDir"/>（只读）与可选 <paramref name="workspaceDir"/>（可写）初始化路径守卫。</summary>
+    public StudioPathGuard(string packsDir, string? bundledPacksDir = null, string? workspaceDir = null)
     {
-        _timelinesDir = timelinesDir;
-        _allowedRoots.Add(EnsureTrailingSeparator(timelinesDir));
-        if (!string.IsNullOrWhiteSpace(readOnlyBundledDir))
+        _packsDir = packsDir;
+        var packsRoot = EnsureTrailingSeparator(packsDir);
+        _allowedRoots.Add(packsRoot);
+        // 所有内容包（_official、受管包、local 草稿与内置 Packs）均为只读；仅 StudioWorkspace 允许原位编辑与备份。
+        _readOnlyRoots.Add(packsRoot);
+        if (!string.IsNullOrWhiteSpace(bundledPacksDir))
         {
-            var bundledWithSep = EnsureTrailingSeparator(readOnlyBundledDir);
-            if (!string.Equals(bundledWithSep, EnsureTrailingSeparator(timelinesDir), StringComparison.OrdinalIgnoreCase))
+            var bundledWithSep = EnsureTrailingSeparator(bundledPacksDir);
+            if (!string.Equals(bundledWithSep, packsRoot, StringComparison.OrdinalIgnoreCase))
             {
                 _allowedRoots.Add(bundledWithSep);
                 _readOnlyRoots.Add(bundledWithSep);
             }
         }
+
+        if (!string.IsNullOrWhiteSpace(workspaceDir))
+        {
+            var workspaceWithSep = EnsureTrailingSeparator(workspaceDir);
+            _allowedRoots.Add(workspaceWithSep);
+            _readOnlyRoots.Remove(workspaceWithSep);
+        }
     }
 
-    /// <summary>判断目标路径是否位于只读内置基线目录内（允许加载，禁止原位覆写）。</summary>
+    /// <summary>判断目标路径是否位于只读内置 Packs 或用户 <c>_official</c> 包内（允许加载，禁止原位覆写）。</summary>
     public bool IsInReadOnlyRoot(string fullFilePath)
     {
         if (string.IsNullOrWhiteSpace(fullFilePath))
@@ -133,13 +143,23 @@ internal sealed class StudioPathGuard
         }
         else
         {
-            candidate = Path.GetFullPath(Path.Combine(_timelinesDir, trimmed));
+            candidate = Path.GetFullPath(Path.Combine(_packsDir, trimmed));
         }
 
+        var fileName = Path.GetFileName(candidate);
         var hasAllowedExt = false;
         for (var i = 0; i < allowedExtensions.Count; i++)
         {
-            if (candidate.EndsWith(allowedExtensions[i], StringComparison.OrdinalIgnoreCase))
+            var rule = allowedExtensions[i];
+            if (rule.StartsWith('.'))
+            {
+                if (fileName.EndsWith(rule, StringComparison.OrdinalIgnoreCase) && fileName.Length > rule.Length)
+                {
+                    hasAllowedExt = true;
+                    break;
+                }
+            }
+            else if (string.Equals(fileName, rule, StringComparison.OrdinalIgnoreCase))
             {
                 hasAllowedExt = true;
                 break;

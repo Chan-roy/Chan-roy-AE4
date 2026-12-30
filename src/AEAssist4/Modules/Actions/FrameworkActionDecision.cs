@@ -24,6 +24,7 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
     private const uint PelotonStatusId = 1199;
     internal const uint ArmsLengthId = 7548;
     internal const uint SurecastId = 7559;
+    internal const long DefaultKnockbackLeadMs = 3_000L;
     internal const float AntiKnockbackConfirmWindowSec = 1.2f;
     private const float AntiKnockbackInFlightCooldownFloorMs = 117_000f;
     private const long AntiKnockbackInFlightHistoryWindowMs = 2_000L;
@@ -103,9 +104,15 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
     public FrameworkActionChoice? Select(in CombatFrame frame, bool canUseOgcd, out bool holdFrame,
         bool holdCasts = false, long? knockbackAtMs = null, Func<uint, bool>? hasSubmittedAction = null,
         bool suppressInterrupt = false, bool suppressCleanse = false, bool urgentOnly = false,
-        bool acrUsesSwiftcast = false, ulong cleansePartyMask = 0)
+        bool acrUsesSwiftcast = false, ulong cleansePartyMask = 0,
+        RaiseSelectionMode raiseMode = RaiseSelectionMode.All,
+        long? raidwideAtMs = null, long? tankBusterAtMs = null, bool suppressRaise = false)
     {
         holdFrame = false;
+        // 忍者结印（496）或天地人（1186）激活期间，穿插任意宿主 oGCD（浴血/内丹/亲疏/插言等）均会直接断印出兔头（2272）或打断天地人。
+        if (canUseOgcd && IsNinjaMudraOrTenChiJinActive(in frame))
+            canUseOgcd = false;
+
         if (canUseOgcd)
         {
             var immediate = SelectAntiKnockback(frame, knockbackAtMs, hasSubmittedAction)
@@ -115,7 +122,8 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
             if (immediate is not null)
                 return immediate;
         }
-        var raise = _raise.Select(frame, canUseOgcd, out holdFrame, holdCasts, acrUsesSwiftcast);
+        var raise = _raise.Select(frame, canUseOgcd, out holdFrame, holdCasts, acrUsesSwiftcast,
+            raiseMode, raidwideAtMs, tankBusterAtMs, suppressNormalRaise: suppressRaise);
         if (raise is not null || holdFrame)
             return raise;
         if (!suppressCleanse && SelectCleanse(frame, holdCasts, cleansePartyMask) is { } cleanse)
@@ -124,18 +132,51 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
             ? null : SelectLucidDreaming(frame) ?? SelectPeloton(frame);
     }
 
+    public FrameworkActionChoice? SelectDeferredHardcastRaise(in CombatFrame frame, bool canUseOgcd, out bool holdFrame,
+        bool holdCasts = false, bool acrUsesSwiftcast = false, long? raidwideAtMs = null, long? tankBusterAtMs = null,
+        bool suppressRaise = false)
+        => _raise.Select(frame, canUseOgcd, out holdFrame, holdCasts, acrUsesSwiftcast,
+            RaiseSelectionMode.HardcastOnly, raidwideAtMs, tankBusterAtMs, suppressNormalRaise: suppressRaise);
+
     public FrameworkActionChoice? SelectDeferredUtility(in CombatFrame frame, bool canUseOgcd)
-        => !canUseOgcd ? null : SelectSecondWind(frame) ?? SelectBloodbath(frame) ?? SelectLucidDreaming(frame) ?? SelectPeloton(frame);
+        => !canUseOgcd || IsNinjaMudraOrTenChiJinActive(in frame)
+            ? null
+            : SelectSecondWind(frame) ?? SelectBloodbath(frame) ?? SelectLucidDreaming(frame) ?? SelectPeloton(frame);
+
+    private static bool IsNinjaMudraOrTenChiJinActive(in CombatFrame frame)
+    {
+        if (frame.Player.JobId != JobId.Ninja || frame.Player.ObjectId == 0UL)
+            return false;
+
+        var playerId = frame.Player.ObjectId;
+        var statuses = frame.Statuses.Span;
+        for (var i = 0; i < statuses.Length; i++)
+        {
+            ref readonly var status = ref statuses[i];
+            if (status.TargetObjectId == playerId
+                && status.StatusId is SprintJobGuardrails.NinjaMudraStatusId or SprintJobGuardrails.NinjaTenChiJinStatusId
+                && FrameQuery.IsStatusActive(in status))
+            {
+                return true;
+            }
+        }
+
+        return SprintJobGuardrails.HasRecentMovementCancellingChannelSubmission(in frame);
+    }
+
+    private const float TrueNorthApproachWeaveMaxDistanceYalms = 8.0f;
 
     public FrameworkActionChoice? SelectTrueNorth(in CombatFrame frame, byte desiredPositional,
-        Func<uint, bool>? hasSubmittedAction = null, bool emergencyWindow = false)
+        Func<uint, bool>? hasSubmittedAction = null, bool emergencyWindow = false, bool allowEarlyWeave = false,
+        bool trustPlannerDirective = false)
     {
         if (!settings.AutoTrueNorth
             || frame.Header.SampledAtMs < _trueNorthRetryAtMs
             || frame.Encounter.InCombat != true
             || frame.Encounter.IsPvp == true
             || frame.Player is not { Role: JobRole.MeleeDps, IsDead: false, Level: >= JobActionPositional.TrueNorthLevel }
-            || desiredPositional is not (JobActionPositional.Rear or JobActionPositional.Flank))
+            || IsNinjaMudraOrTenChiJinActive(in frame)
+            || (!trustPlannerDirective && desiredPositional is not (JobActionPositional.Rear or JobActionPositional.Flank)))
         {
             return null;
         }
@@ -145,13 +186,16 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
             || target.IsHostile == false
             || target.IsTargetable == false
             || target.IsDead == true
-            || target.IsOmnidirectional == true)
+            || target.IsInvincible
+            || JobActionPositional.IsTargetOmnidirectional(in frame, in target))
         {
             return null;
         }
 
+        // 真北为自身增益无施法距离限制；规划器已下发 WeaveNow/EarlyWeaveNow 时允许在 8y 趋近距离内提前穿插（对齐 ACR 侧 CanWeaveSelfBuffTrueNorthInRange）。
+        var maxDistance = trustPlannerDirective ? TrueNorthApproachWeaveMaxDistanceYalms : JobRangeFacts.MeleeAttackRange;
         if (FrameQuery.HitboxDistanceYalms(frame.Player, target) is not { } distance
-            || distance > JobRangeFacts.MeleeAttackRange)
+            || distance > maxDistance)
         {
             return null;
         }
@@ -175,15 +219,17 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
                 return null;
             }
         }
-        else if (window.RemainingWeaveCapacity < 1 || gcdRemainingMs > weaveWindowMs)
+        else if (window.RemainingWeaveCapacity < 1 || (!allowEarlyWeave && gcdRemainingMs > weaveWindowMs))
         {
             return null;
         }
 
         var worldHints = frame.WorldHints;
-        var needsTrueNorth = emergencyWindow
-            ? JobActionPositional.NeedsTrueNorth(frame.Player, in target, desiredPositional)
-            : JobActionPositional.NeedsTrueNorth(frame.Player, in target, desiredPositional, in worldHints, Math.Max(0L, gcdRemainingMs));
+        // 规划器已明确下发 WeaveNow/EarlyWeaveNow 时信任其落点/未来锁定判定（避免玩家当前暂处背面但落点时刻被未来 AoE 封锁或 Step[0] 非身位时被瞬时扇区校验拦截）。
+        var needsTrueNorth = trustPlannerDirective
+            || (emergencyWindow
+                ? JobActionPositional.NeedsTrueNorth(frame.Player, in target, desiredPositional)
+                : JobActionPositional.NeedsTrueNorth(frame.Player, in target, desiredPositional, in worldHints, Math.Max(0L, gcdRemainingMs)));
         if (FrameQuery.Status(in frame, frame.Player.ObjectId, JobActionPositional.TrueNorthStatusId) is { RemainingMs: null or > 0 }
             || hasSubmittedAction?.Invoke(JobActionPositional.TrueNorthActionId) == true
             || IsRecentActiveTrueNorth(in frame)
@@ -273,7 +319,7 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
     {
         foreach (ref readonly var entity in frame.Entities.Span)
         {
-            if (entity.IsHostile == true && entity.IsDead != true && entity.IsTargetable != false)
+            if (entity.IsHostile == true && entity.IsDead != true && entity.IsTargetable != false && !entity.IsInvincible)
                 return true;
         }
 
@@ -298,6 +344,7 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
     {
         if (!settings.AutoPeloton || frame.Header.SampledAtMs < _pelotonRetryAtMs
             || frame.Encounter is not { IsPvp: false, InCombat: false }
+            || !MatchesPelotonScene(frame.Encounter, settings.EffectivePelotonScope)
             || frame.Encounter.CountdownRemainingMs is >= 0
             || frame.Player is not { Role: JobRole.RangedDps, InCombat: false, IsDead: false, IsMoving: true }
             || FrameQuery.Status(frame, frame.Player.ObjectId, PelotonStatusId) is { RemainingMs: null or > 0 }
@@ -306,6 +353,20 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
 
         return SelfAbility(PelotonKey, PelotonId);
     }
+
+    internal static bool MatchesPelotonScene(EncounterSnapshot encounter, PelotonSceneScope scope) => scope switch
+    {
+        PelotonSceneScope.DutyOnly => IsInDutyScene(in encounter),
+        PelotonSceneScope.DungeonOnly => IsInDutyScene(in encounter)
+            && (encounter.IsDungeon == true || encounter.InDeepDungeon == true),
+        PelotonSceneScope.DutyAndFate => IsInDutyScene(in encounter) || encounter.ActiveFateId is > 0,
+        _ => true
+    };
+
+    private static bool IsInDutyScene(in EncounterSnapshot encounter) =>
+        encounter.DutyState is DutyState.InProgress or DutyState.Complete
+        || encounter.IsDutyStarted is not null
+        || encounter.InDeepDungeon == true;
 
     /// <summary>按职能解析本职业对应的防击退技能 ID（无防击退返回 0）。</summary>
     internal static uint GetAntiKnockbackActionId(JobRole? role) => role switch
@@ -332,9 +393,6 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
         {
             return false;
         }
-
-        if (settings.EffectiveBossModKnockbackLeadMs <= (long)MathF.Ceiling(AntiKnockbackConfirmWindowSec * 1000f))
-            return false;
 
         if (frame.Encounter is not { DutyState: DutyState.InProgress, InCombat: true, IsPvp: false }
             || frame.Player is not { InCombat: true, IsDead: false, Role: var role })
@@ -386,9 +444,16 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
         if (frame.WorldHints.AntiKnockbackPlan == AntiKnockbackPlanMode.PlanBIntentionalPosition)
             return null;
 
+        // 已进入 Plan B 回退走位（击退逆像已注入求解器）且玩家通过疾跑/位移/走位已处于击退安全起跳位时，不再浪费 120s 防击退冷却。
+        if (frame.WorldHints.AntiKnockbackPlan == AntiKnockbackPlanMode.PlanBFallbackPrePosition
+            && frame.WorldHints.IsPositionSafe == true)
+        {
+            return null;
+        }
+
         var now = frame.Header.SampledAtMs;
         var remainingMs = impactAtMs - now;
-        if (now < _antiKnockbackRetryAtMs || remainingMs <= AntiKnockbackApplicationMarginMs || remainingMs > settings.EffectiveBossModKnockbackLeadMs)
+        if (now < _antiKnockbackRetryAtMs || remainingMs <= AntiKnockbackApplicationMarginMs || remainingMs > DefaultKnockbackLeadMs)
             return null;
 
         if (frame.Encounter is not { DutyState: DutyState.InProgress, InCombat: true, IsPvp: false }
@@ -509,8 +574,23 @@ internal sealed class FrameworkActionDecision(CombatRoutineSettings settings, IM
     }
 
     private static bool CanCleanseSelf(in CombatFrame frame, ulong playerId, ulong cleansePartyMask)
-        => (cleansePartyMask == 0UL || (cleansePartyMask & 1UL) != 0)
-            && FrameQuery.HasDispellableDebuff(in frame, playerId);
+    {
+        if (!FrameQuery.HasDispellableDebuff(in frame, playerId))
+            return false;
+        if (cleansePartyMask == 0UL)
+            return true;
+
+        var party = frame.Party.Span;
+        for (var i = 0; i < party.Length; i++)
+        {
+            ref readonly var member = ref party[i];
+            if (member.ObjectId != playerId)
+                continue;
+            return member.Slot is >= 1 and <= 64 && ((cleansePartyMask >> (member.Slot - 1)) & 1UL) != 0UL;
+        }
+
+        return (cleansePartyMask & 1UL) != 0UL;
+    }
 
     private static bool CanCleanseMember(in CombatFrame frame, in PartyMemberSnapshot member, ulong playerId, ulong cleansePartyMask)
         => member.ObjectId != 0

@@ -22,14 +22,26 @@ public static class JobActionPositional
     public const byte Front = 3;
 
     private const float QuarterPi = MathF.PI * 0.25f;
-    private const float ThreeQuarterPi = MathF.PI * 0.75f;
+
+    /// <summary>背/侧身位交界角（弧度，精确 ±135° = 3π/4）。</summary>
+    public const float PositionalCornerAngleRad = 3f * MathF.PI / 4f;
+    /// <summary>身位角点贴缝内缩安全余量（弧度，约 8° → 背面目标 ±143° / 侧面目标 ±127°）。</summary>
+    public const float PositionalAngularInsetRad = 0.14f;
 
     /// <summary>近战共通技能“真北”的动作 ID。</summary>
     public const uint TrueNorthActionId = 7546;
     /// <summary>近战共通状态“真北”的状态 ID。</summary>
     public const uint TrueNorthStatusId = 1250;
+    /// <summary>目标临时全向免除身位状态（“免除方向要求”）的状态 ID。</summary>
+    public const uint OmnidirectionalStatusId = 3808;
     /// <summary>近战共通技能“真北”的习得等级。</summary>
     public const byte TrueNorthLevel = 50;
+    /// <summary>真北单层充能冷却时长（毫秒，45 秒）。</summary>
+    public const int TrueNorthRechargeMs = 45_000;
+    /// <summary>真北增益持续时长（毫秒，10 秒）。</summary>
+    public const int TrueNorthDurationMs = 10_000;
+    /// <summary>真北最大充能层数。</summary>
+    public const byte TrueNorthMaxCharges = 2;
     /// <summary>自动真北默认末段插槽窗口兜底值（毫秒）：仅在宿主未提供动画锁预算时回退使用。</summary>
     public const long DefaultTrueNorthWeaveWindowMs = 950;
     /// <summary>自动真北在宿主最晚可行插槽之上预留的缓冲余量（毫秒）。</summary>
@@ -38,11 +50,11 @@ public static class JobActionPositional
     public const long DefaultTrueNorthDebounceMs = 1_500;
     /// <summary>距离停手低于该阈值（毫秒）时不开启自动真北，避免浪费充能。</summary>
     public const long DefaultTrueNorthMinDowntimeMs = 1_500;
-    /// <summary>玩家常规奔跑移速（雅尔姆/秒），用于无状态身位外推。</summary>
+    /// <summary>玩家常规奔跑移速（yalms/s），用于无状态身位外推。</summary>
     public const float DefaultMovementSpeedYalmsPerSecond = 6.0f;
-    /// <summary>距离目标圆心低于该阈值（雅尔姆）时跳过跑位外推，避免穿心翻转误触发。</summary>
+    /// <summary>距离目标圆心低于该阈值（yalms）时跳过跑位外推，避免穿心翻转误触发。</summary>
     public const float MinExtrapolationCenterDistanceYalms = 1.0f;
-    /// <summary>使用速度向量外推时的最小水平速度阈值（雅尔姆/秒）。</summary>
+    /// <summary>使用速度向量外推时的最小水平速度阈值（yalms/s）。</summary>
     public const float MinVelocityExtrapolationSpeedYalmsPerSecond = 0.5f;
     /// <summary>紧急真北救场窗下限（毫秒）：允许最多微卡约 0.2s GCD 以保住 ≥50 威力身位。</summary>
     public const long EmergencyTrueNorthMinGcdRemainingMs = 550;
@@ -50,6 +62,60 @@ public static class JobActionPositional
     /// <summary>判断是否允许在 GCD 末段紧急救场窗（≤0.2s 微卡）补发真北：仅对单次漏身位惩罚 ≥50 威力的近战生效（排除龙骑 40 威力）。</summary>
     public static bool AllowsEmergencyTrueNorthClip(JobId? jobId) =>
         jobId is JobId.Monk or JobId.Ninja or JobId.Samurai or JobId.Reaper or JobId.Viper;
+
+    /// <summary>判断单字节身位常量是否为有效的背/侧身位要求。</summary>
+    public static bool IsPositionalSide(byte side) => side is Rear or Flank;
+
+    /// <summary>判断目标是否为真全向单位（<c>BNpcBase.IsOmnidirectional</c> 或正持有状态 3808“免除方向要求”）。</summary>
+    public static bool IsTargetOmnidirectional<TFrame>(in TFrame frame, in EntitySnapshot target) where TFrame : ICombatFrame =>
+        target.IsOmnidirectional == true
+        || (target.ObjectId != 0UL
+            && FrameQuery.HasStatus(in frame, target.ObjectId, OmnidirectionalStatusId));
+
+    /// <summary>返回给定背/侧身位的对立身位（背↔侧）；其余输入返回 <see cref="None"/>。</summary>
+    public static byte OppositePositionalSide(byte side) => side switch
+    {
+        Rear => Flank,
+        Flank => Rear,
+        _ => None,
+    };
+
+    /// <summary>将单字节身位常量（1=背, 2=侧, 3=正）映射为对应的 <see cref="PositionalSectorMask"/> 位掩码。</summary>
+    public static PositionalSectorMask SectorToMask(byte side) =>
+        PositionalSectorMaskExtensions.FromSide(side);
+
+    /// <summary>判断扇区安全掩码是否满足给定单字节身位要求（侧面仅需左翼或右翼任一安全即成立）。</summary>
+    public static bool ContainsSide(PositionalSectorMask mask, byte side) =>
+        mask.ContainsSide(side);
+
+    /// <summary>
+    /// 计算玩家相对目标面向所在的细粒度身位扇区掩码（区分左翼 <see cref="PositionalSectorMask.LeftFlank"/> 与右翼 <see cref="PositionalSectorMask.RightFlank"/>）；
+    /// 坐标或面向不可用、与圆心重合或含非有限值时返回 <see cref="PositionalSectorMask.None"/>。
+    /// </summary>
+    public static PositionalSectorMask EvaluatePlayerSectorMask(in PlayerSnapshot player, in EntitySnapshot target) =>
+        player.PositionYalms is { } playerPos ? EvaluateSectorMaskAt(playerPos, in target) : PositionalSectorMask.None;
+
+    /// <summary>
+    /// 计算指定世界坐标相对目标面向所在的细粒度身位扇区掩码（区分左右侧翼）；
+    /// 遵循游戏朝向约定 <c>(sin f, 0, cos f)</c>：正转角 (+45°..+135°) 为目标左翼，负转角 (-135°..-45°) 为目标右翼。
+    /// </summary>
+    public static PositionalSectorMask EvaluateSectorMaskAt(Vector3 playerPos, in EntitySnapshot target)
+    {
+        if (target.PositionYalms is not { } targetPos
+            || target.FacingRadians is not { } targetFacing
+            || !Geometry.TryBearing(targetPos, playerPos, out var bearingFromTarget)
+            || !Geometry.TryShortestTurn(targetFacing, bearingFromTarget, out var delta))
+        {
+            return PositionalSectorMask.None;
+        }
+
+        var absDelta = MathF.Abs(delta);
+        if (absDelta >= PositionalCornerAngleRad)
+            return PositionalSectorMask.Rear;
+        if (absDelta <= QuarterPi)
+            return PositionalSectorMask.Front;
+        return delta > 0f ? PositionalSectorMask.LeftFlank : PositionalSectorMask.RightFlank;
+    }
 
     /// <summary>
     /// 计算玩家相对目标面向所在的 FF14 身位扇区：
@@ -72,7 +138,7 @@ public static class JobActionPositional
         }
 
         var absDelta = MathF.Abs(delta);
-        if (absDelta >= ThreeQuarterPi)
+        if (absDelta >= PositionalCornerAngleRad)
             return Rear;
         if (absDelta <= QuarterPi)
             return Front;

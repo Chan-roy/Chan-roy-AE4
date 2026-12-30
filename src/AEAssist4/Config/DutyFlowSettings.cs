@@ -3,6 +3,16 @@ using AEAssist4.Framework.MemApi;
 
 namespace AEAssist4.Config;
 
+/// <summary>副本流程宏观移动方式。</summary>
+public enum DutyFlowMovementMode : byte
+{
+    /// <summary>默认使用 Navex 导航寻路与原生步行。</summary>
+    Navex = 0,
+
+    /// <summary>在副本内使用直接坐标传送（SetPos）跳至目标路点。</summary>
+    SetPos = 1
+}
+
 /// <summary>Level-band rule mapping player level ranges to a target duty.</summary>
 [Serializable]
 public sealed class LevelBandDutyRule
@@ -32,6 +42,36 @@ public sealed class LevelBandDutyRule
         MaxLevel = Math.Clamp(MaxLevel, MinLevel, 100);
         DutyKey ??= string.Empty;
     }
+}
+
+/// <summary>用户自选的自动升级候选副本持久化项。</summary>
+[Serializable]
+public sealed class DutyFlowAutoLevelCandidate
+{
+    /// <summary>配置来源标识（如 <c>builtin</c>、<c>repo:...</c>、<c>pkg:...</c>、<c>pack:...</c>、<c>custom</c>，空串表示默认分层）。</summary>
+    public string SourceId { get; set; } = string.Empty;
+
+    /// <summary>目标副本地图 TerritoryId。</summary>
+    public uint TerritoryId { get; set; }
+
+    /// <summary>目标任务搜索器 ContentFinderConditionId（0 时使用流程文档默认值）。</summary>
+    public uint ContentFinderConditionId { get; set; }
+
+    /// <summary>目标副本键（DutyKey）。</summary>
+    public string DutyKey { get; set; } = string.Empty;
+
+    /// <summary>是否参与自动升级筛选。</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>归一化字段字符串。</summary>
+    public void Normalize()
+    {
+        SourceId = string.IsNullOrWhiteSpace(SourceId) ? string.Empty : SourceId.Trim();
+        DutyKey = string.IsNullOrWhiteSpace(DutyKey) ? string.Empty : DutyKey.Trim();
+    }
+
+    /// <summary>转换为纯库 <see cref="DutyFlowCandidateSpec"/>。</summary>
+    public DutyFlowCandidateSpec ToSpec() => new(SourceId, TerritoryId, ContentFinderConditionId, DutyKey, Enabled);
 }
 
 /// <summary>User duty-flow run plan (entry mode, roster, preparation, looting, and exit policies).</summary>
@@ -64,6 +104,15 @@ public sealed class DutyRunPlan
 
     /// <summary>Target DutyKey when SelectionMode is SpecificDuty.</summary>
     public string TargetDutyKey { get; set; } = string.Empty;
+
+    /// <summary>Target source identifier when SelectionMode is SpecificDuty (empty uses default layered precedence).</summary>
+    public string TargetSourceId { get; set; } = string.Empty;
+
+    /// <summary>Target level cap for auto-leveling (0 means no cap; 1..100 stops when player level reaches this value).</summary>
+    public int AutoLevelTargetLevel { get; set; }
+
+    /// <summary>User-curated candidate list for AutoLevelCandidates mode.</summary>
+    public List<DutyFlowAutoLevelCandidate> AutoLevelCandidates { get; set; } = [];
 
     /// <summary>Fixed NPC member IDs (used only when RosterStrategy is FixedRoster).</summary>
     public List<byte> FixedTrustMemberIds { get; set; } = [];
@@ -147,6 +196,27 @@ public sealed class DutyRunPlan
         if (!Enum.IsDefined(RepairMode))
             RepairMode = DutyRepairMode.SelfThenNpc;
         TargetDutyKey ??= string.Empty;
+        TargetSourceId = string.IsNullOrWhiteSpace(TargetSourceId) ? string.Empty : TargetSourceId.Trim();
+        AutoLevelTargetLevel = Math.Clamp(AutoLevelTargetLevel, 0, 100);
+        AutoLevelCandidates ??= [];
+        var seenCandidates = new HashSet<(string SourceId, uint TerritoryId, string DutyKey)>();
+        var uniqueCandidates = new List<DutyFlowAutoLevelCandidate>(AutoLevelCandidates.Count);
+        for (var i = 0; i < AutoLevelCandidates.Count; i++)
+        {
+            var candidate = AutoLevelCandidates[i];
+            if (candidate is null)
+                continue;
+            candidate.Normalize();
+            if (candidate.TerritoryId == 0u && candidate.DutyKey.Length == 0)
+                continue;
+            var dedupKey = (
+                candidate.SourceId.ToLowerInvariant(),
+                candidate.TerritoryId,
+                candidate.TerritoryId != 0u ? string.Empty : candidate.DutyKey.ToLowerInvariant());
+            if (seenCandidates.Add(dedupKey))
+                uniqueCandidates.Add(candidate);
+        }
+        AutoLevelCandidates = uniqueCandidates;
         FixedTrustMemberIds ??= [];
         LevelBandRules ??= [];
         for (var i = 0; i < LevelBandRules.Count; i++)
@@ -174,8 +244,26 @@ public sealed class DutyRunPlan
 [Serializable]
 public sealed class DutyFlowSettings
 {
+    /// <summary>SetPos 模式默认连续传送最小冷却秒数。</summary>
+    public const float DefaultSetPosCooldownSec = 0.25f;
+
+    /// <summary>SetPos 模式允许配置的最小冷却秒数。</summary>
+    public const float MinSetPosCooldownSec = 0.10f;
+
+    /// <summary>SetPos 模式允许配置的最大冷却秒数。</summary>
+    public const float MaxSetPosCooldownSec = 2.0f;
+
     /// <summary>Whether automated duty flow is running; always reset to false on startup.</summary>
     public bool Enabled { get; set; }
+
+    /// <summary>宏观移动方式（默认 Navex 寻路；可选副本内 SetPos 直接传送）。</summary>
+    public DutyFlowMovementMode MovementMode { get; set; } = DutyFlowMovementMode.Navex;
+
+    /// <summary>SetPos 模式下两次坐标传送之间的最小间隔秒数（0.10..2.00）。</summary>
+    public float SetPosCooldownSec { get; set; } = DefaultSetPosCooldownSec;
+
+    /// <summary>SetPos 模式下在落向战斗或远距离路点前先高空悬停拉取滞后的亲信 NPC（默认开启）。</summary>
+    public bool SetPosPullNpc { get; set; } = true;
 
     /// <summary>Active run plan identifier.</summary>
     public string ActiveRunPlanId { get; set; } = DutyRunPlan.DefaultPlanId;
@@ -194,6 +282,12 @@ public sealed class DutyFlowSettings
 
     /// <summary>Whether to enable automatic in-combat positioning and engagement during 4-man non-boss dungeon pulls (and out-of-range boss arenas) while DutyFlow is running.</summary>
     public bool EnableNonBossCombatMovement { get; set; } = true;
+
+    /// <summary>User-configured third-party Trust/DutyFlow configuration repository sources.</summary>
+    public List<DutyFlowRepositorySourceEntry> RepositorySources { get; set; } = [];
+
+    /// <summary>Installed third-party Trust/DutyFlow repository package IDs explicitly disabled by the user.</summary>
+    public List<string> DisabledRepositoryPackages { get; set; } = [];
 
     /// <summary>Normalizes nullable collections and bounds.</summary>
     public DutyFlowSettings Normalize()
@@ -220,6 +314,42 @@ public sealed class DutyFlowSettings
             ActiveRunPlanId = RunPlans[0].PlanId;
 
         CustomFlowsDirectory ??= string.Empty;
+        if (!Enum.IsDefined(MovementMode))
+            MovementMode = DutyFlowMovementMode.Navex;
+        SetPosCooldownSec = float.IsFinite(SetPosCooldownSec)
+            ? Math.Clamp(SetPosCooldownSec, MinSetPosCooldownSec, MaxSetPosCooldownSec)
+            : DefaultSetPosCooldownSec;
+
+        RepositorySources ??= [];
+        var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var uniqueSources = new List<DutyFlowRepositorySourceEntry>(RepositorySources.Count);
+        for (var i = 0; i < RepositorySources.Count; i++)
+        {
+            var src = RepositorySources[i];
+            if (src is null)
+                continue;
+            src.Normalize();
+            if (src.Url.Length == 0)
+                continue;
+            if (seenUrls.Add(src.Url))
+                uniqueSources.Add(src);
+        }
+        RepositorySources = uniqueSources;
+
+        DisabledRepositoryPackages ??= [];
+        var seenDisabled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var uniqueDisabled = new List<string>(DisabledRepositoryPackages.Count);
+        for (var i = 0; i < DisabledRepositoryPackages.Count; i++)
+        {
+            var rawId = DisabledRepositoryPackages[i];
+            if (string.IsNullOrWhiteSpace(rawId))
+                continue;
+            var trimmedId = rawId.Trim();
+            if (seenDisabled.Add(trimmedId))
+                uniqueDisabled.Add(trimmedId);
+        }
+        DisabledRepositoryPackages = uniqueDisabled;
+
         return this;
     }
 

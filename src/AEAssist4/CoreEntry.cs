@@ -49,7 +49,8 @@ public class CoreEntry : IDisposable
                 layout.CoreDirectory,
                 layout.ResourcesDirectory,
                 layout.TimelineSkillsDirectory,
-                layout.TimelinesDirectory);
+                layout.PacksDirectory,
+                layout.OfficialPackDirectory);
             _appInitialized = true;
 
             // 模块统一从容器收集（各 IModuleStartup / [Module] 已注册自身为 IModule）。
@@ -141,7 +142,7 @@ public class CoreEntry : IDisposable
         }
     }
 
-    // Dalamud 插件入口路径：由 Plugin 构造函数转发 20 项 Dalamud 服务，组装 IDalamudHost 并构建完整容器。
+    // Dalamud 插件入口路径：由 Plugin 构造函数转发 22 项 Dalamud 服务，组装 IDalamudHost 并构建完整容器。
     public static IDisposable Initialize(
         IDalamudPluginInterface pluginInterface,
         ICommandManager commandManager,
@@ -162,12 +163,14 @@ public class CoreEntry : IDisposable
         IKeyState keyState,
         IGameInteropProvider gameInteropProvider,
         IDutyState dutyState,
-        IDtrBar dtrBar)
+        IDtrBar dtrBar,
+        IGameConfig gameConfig,
+        ISigScanner sigScanner)
     {
         var host = new DalamudServiceHost(pluginInterface, commandManager, framework,
             clientState, playerState, dataManager, textureProvider, log,
             objectTable, partyList, targetManager, condition, jobGauges,
-            chatGui, toastGui, buddyList, keyState, gameInteropProvider, dutyState, dtrBar);
+            chatGui, toastGui, buddyList, keyState, gameInteropProvider, dutyState, dtrBar, gameConfig, sigScanner);
         var provider = ServiceRegistrar.Build(host);
         return new CoreEntry(provider, startOnlineData: true);
     }

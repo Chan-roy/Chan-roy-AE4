@@ -20,8 +20,36 @@ using FlowQueueState = AEAssist4.DutyFlow.DutyQueueState;
 namespace AEAssist4.CombatRoutine.Tests.DutyFlow;
 
 /// <summary>DutyFlow 审计缺陷、T1208 转场修复、首领回退、团灭恢复与宿主集成行为测试。</summary>
+[Collection(AEAssist4.CombatRoutine.Tests.Content.ContentPackLocatorCollection.Name)]
 public sealed class DutyFlowAuditFixesTests
 {
+    [Fact]
+    public void DutySupport_OnlyRecoversOnceForUnacknowledgedSubmission()
+    {
+        var retry = new MemApiDutyControl.StoryQueueRetry();
+        Assert.False(retry.TryRecover(42));
+        retry.Submitted(42);
+        retry.Observe(AEAssist4.Framework.MemApi.DutyQueueState.Idle);
+        Assert.False(retry.TryRecover(43));
+        Assert.True(retry.TryRecover(42));
+        retry.Submitted(42);
+        Assert.False(retry.TryRecover(42));
+        retry.Observe(AEAssist4.Framework.MemApi.DutyQueueState.Entering);
+        Assert.False(retry.TryRecover(42));
+        retry.Submitted(42);
+        Assert.True(retry.TryRecover(42));
+    }
+
+    [Fact]
+    public void DutySupport_AcceptedQueueDoesNotReopenOnNextRun()
+    {
+        var retry = new MemApiDutyControl.StoryQueueRetry();
+        retry.Submitted(42);
+        retry.Observe(AEAssist4.Framework.MemApi.DutyQueueState.Queued);
+        retry.Observe(AEAssist4.Framework.MemApi.DutyQueueState.Idle);
+        Assert.False(retry.TryRecover(42));
+    }
+
     private sealed class StubFlowPort : IDutyFlowPort
     {
         public List<(ulong ObjectId, uint DataId, DutyInteractableKind Kind)> InteractCalls { get; } = [];
@@ -68,6 +96,8 @@ public sealed class DutyFlowAuditFixesTests
 
     private sealed class StubCyclePort : IDutyCyclePort
     {
+        public HashSet<uint> LevelingDungeons { get; } = [];
+        public bool IsLevelingDungeon(uint contentFinderConditionId) => LevelingDungeons.Contains(contentFinderConditionId);
         public int ConfirmCalls { get; private set; }
         public int QueueCalls { get; private set; }
         public FlowQueueState QueueState { get; set; } = FlowQueueState.Idle;
@@ -109,24 +139,24 @@ public sealed class DutyFlowAuditFixesTests
         return engine;
     }
 
-    private static string FindRepoFlowsDirectory()
+    private static string FindRepoDutiesDirectory()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null)
         {
-            var candidate = Path.Combine(dir.FullName, "data", "duties", "flows");
+            var candidate = Path.Combine(dir.FullName, "data", "packs", "_official", "duties");
             if (Directory.Exists(candidate))
                 return candidate;
             dir = dir.Parent;
         }
 
-        throw new DirectoryNotFoundException("Could not locate data/duties/flows directory.");
+        throw new DirectoryNotFoundException("Could not locate data/packs/_official/duties directory.");
     }
 
     [Fact]
     public void T1208FlowHasValidWarp7WaypointFloorTriggerAndBoss1DataId()
     {
-        var flowPath = Path.Combine(FindRepoFlowsDirectory(), "1208.flow.json");
+        var flowPath = Path.Combine(FindRepoDutiesDirectory(), "d05origenics", "flow.json");
         var doc = JsonSerializer.Deserialize(File.ReadAllBytes(flowPath), DutyFlowJsonContext.Default.DutyFlowDocument);
         Assert.NotNull(doc);
 
@@ -777,28 +807,173 @@ public sealed class DutyFlowAuditFixesTests
         Assert.Equal(DutyPrepFailureReason.MateriaExtractFailed, materiaTimeout.FailureReason);
     }
 
+    private static DutyFlowCatalog LoadDutySubset(params int[] territories)
+    {
+        var packDir = Path.GetDirectoryName(FindRepoDutiesDirectory())!;
+        Assert.True(AEAssist4.ContentPacks.ContentPackLocator.TryCreate(packDir, out var resolver));
+        var dir = Directory.CreateTempSubdirectory("ae4-leveling-");
+        try
+        {
+            foreach (var territory in territories)
+            {
+                Assert.True(
+                    resolver.TryResolveFlowByTerritory((uint)territory, out var resolved)
+                    && !string.IsNullOrWhiteSpace(resolved.AbsolutePath),
+                    $"Official pack flow missing for territory {territory}");
+                File.Copy(resolved.AbsolutePath!, Path.Combine(dir.FullName, $"{territory}.flow.json"));
+            }
+
+            var catalog = new DutyFlowCatalog();
+            Assert.Equal(territories.Length, catalog.LoadFromDirectory(dir.FullName));
+            return catalog;
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AutoByLevelAllowsHalataliAtLevelTwenty()
+    {
+        // 日影地尚无随包流程，仅用真实副本信息和一个占位节点验证选本。
+        var dir = Directory.CreateTempSubdirectory("ae4-halatali-");
+        try
+        {
+            File.WriteAllText(Path.Combine(dir.FullName, "1245.flow.json"), """
+                {
+                  "schemaVersion": 1, "territoryId": 1245, "contentFinderConditionId": 7,
+                  "dutyKey": "d_w1d2_1245", "minLevel": 20, "supportsDutyFinder": true,
+                  "nodes": [{ "id": "start", "kind": "PullAnchor", "position": { "x": 0, "y": 1, "z": 0 } }]
+                }
+                """);
+            var catalog = new DutyFlowCatalog();
+            Assert.Equal(1, catalog.LoadFromDirectory(dir.FullName));
+            var port = new StubCyclePort();
+            var orch = new DutyCycleOrchestrator(catalog, port,
+                new PrepAndRecoveryPlanner(new StubPrepPort()), new DutyFlowEngine(new StubFlowPort()));
+            var plan = new DutyCyclePlan { EntryMode = DutyEntryMode.DutyFinder };
+            Assert.False(orch.TrySelectDutyForLevel(plan, 20, out _, out _));
+            port.LevelingDungeons.Add(7);
+            Assert.True(orch.TrySelectDutyForLevel(plan, 20, out _, out var conditionId));
+            Assert.Equal(7u, conditionId);
+        }
+        finally
+        {
+            dir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AutoByLevelFiltersLevelingDutiesButKeepsPortaDecumanaAndManualSelection()
+    {
+        var catalog = LoadDutySubset(1042, 1047, 1048, 1062, 1367, 1144, 822, 884, 1193, 1195);
+        var orch = new DutyCycleOrchestrator(catalog, new StubCyclePort { LevelingDungeons = { 11, 235, 241, 659, 824 } },
+            new PrepAndRecoveryPlanner(new StubPrepPort()), new DutyFlowEngine(new StubFlowPort()));
+        var plan = new DutyCyclePlan { EntryMode = DutyEntryMode.DutySupport };
+        uint Select(byte level)
+        {
+            Assert.True(orch.TrySelectDutyForLevel(plan, level, out var doc, out _));
+            return doc.TerritoryId;
+        }
+
+        Assert.Equal(1042u, Select(44)); // 跳过迦楼罗讨伐战。
+        Assert.Equal(1048u, Select(50)); // 保留究极神兵，跳过披雪大冰壁。
+        Assert.Equal(1048u, Select(66)); // 跳过紫水宫。
+        Assert.Equal(1144u, Select(67)); // 多玛王城恢复可选。
+        Assert.Equal(822u, Select(80)); // 跳过宇宙宫。
+        // 等级段指定艳翼蛇鸟歼灭战时，自动模式仍回退到同级沃刻佐莫山。
+        plan.LevelBandRules.Add(new DutyLevelBandRule { MinLevel = 93, MaxLevel = 100, TerritoryId = 1195 });
+        Assert.Equal(1193u, Select(93));
+        Assert.False(orch.TrySelectDutyForLevel(plan, 100, 0, null, out _, out _, out var detail));
+        Assert.NotEmpty(detail);
+        plan.SelectionMode = DutySelectionMode.SpecificDuty;
+        plan.TargetTerritoryId = 1195;
+        Assert.Equal(1195u, Select(100));
+    }
+
+    [Fact]
+    public void AutoByLevelFinishesAtCapWithoutQueueing()
+    {
+        var port = new StubCyclePort();
+        var orch = new DutyCycleOrchestrator(new DutyFlowCatalog(), port,
+            new PrepAndRecoveryPlanner(new StubPrepPort()), new DutyFlowEngine(new StubFlowPort()));
+        var plan = new DutyCyclePlan { TargetRunCount = 0 };
+        orch.Start(plan, 0f);
+        var capped = new DutyCycleContext { PlayerLevel = 100, FlowContext = new DutyFlowContext { NowSec = 1f } };
+        Assert.Equal(DutyCycleState.Finished, orch.Tick(capped).State);
+        Assert.Equal(0, orch.CompletedRuns);
+        Assert.Equal(0, port.QueueCalls);
+    }
+
+    [Fact]
+    public void ReachingCapInsideDutyFinishesUnlimitedCycleAfterExit()
+    {
+        var catalog = LoadDutySubset(1208);
+        Assert.True(catalog.TryGetByTerritory(1208u, out var doc));
+        var orch = new DutyCycleOrchestrator(catalog, new StubCyclePort(),
+            new PrepAndRecoveryPlanner(new StubPrepPort()), new DutyFlowEngine(new StubFlowPort()));
+        var inside = new DutyFlowContext { TerritoryId = 1208u, InDuty = true, IsDutyStarted = true };
+        orch.Start(new DutyCyclePlan { TargetRunCount = 0 }, 0f);
+        Assert.True(orch.StartInDutyAtNode(doc, 0, in inside).IsValid);
+        var capped = new DutyCycleContext { PlayerLevel = 100, FlowContext = inside with { NowSec = 1f } };
+        Assert.Equal(DutyCycleState.RunningDuty, orch.Tick(capped).State);
+        Assert.Equal(DutyCycleState.PostDutyLooting, orch.Tick(capped with
+        {
+            FlowContext = inside with { NowSec = 2f, IsDutyOver = true }
+        }).State);
+        var exited = orch.Tick(capped with { FlowContext = new DutyFlowContext { NowSec = 3f } });
+        Assert.Equal(1, exited.CompletedRuns);
+        Assert.Equal(0, exited.TargetRuns);
+        Assert.Equal(DutyCycleState.Finished, exited.State);
+    }
+
+    [Fact]
+    public void AutoByLevelSkipsDutiesAbovePlayerItemLevel()
+    {
+        var catalog = LoadDutySubset(978, 1208);
+        var orch = new DutyCycleOrchestrator(catalog, new StubCyclePort { LevelingDungeons = { 786, 825 } },
+            new PrepAndRecoveryPlanner(new StubPrepPort()), new DutyFlowEngine(new StubFlowPort()));
+        var plan = new DutyCyclePlan { EntryMode = DutyEntryMode.DutySupport };
+        // ContentFinderCondition.ItemLevelRequired：寻因星晶镜 520，创生设施 650。
+        static int Required(uint cfc) => cfc switch { 786 => 520, 825 => 650, _ => throw new ArgumentOutOfRangeException(nameof(cfc)) };
+
+        Assert.True(orch.TrySelectDutyForLevel(plan, 99, 649, Required, out var selected, out _));
+        Assert.Equal(978u, selected.TerritoryId);
+        Assert.True(orch.TrySelectDutyForLevel(plan, 99, 650, Required, out selected, out _));
+        Assert.Equal(1208u, selected.TerritoryId);
+        Assert.True(orch.TrySelectDutyForLevel(plan, 99, 0, Required, out selected, out _));
+        Assert.Equal(1208u, selected.TerritoryId);
+        Assert.False(orch.TrySelectDutyForLevel(plan, 99, 519, Required, out _, out _));
+    }
+
     [Fact]
     public void OrchestratorThrottlesConfirmHandlesWithdrawalResetsOnStopAndTieBreaksDeterministically()
     {
         var tempDir = Directory.CreateTempSubdirectory("ae4-df-orch-").FullName;
         try
         {
-            // 文件名 "995.flow.json" 字典序排在 "1367.flow.json" 之后，同 MinLevel=90 应按 TerritoryId 确定性选 1367。
-            var doc995 = new DutyFlowDocument { TerritoryId = 995u, ContentFinderConditionId = 995u, DutyKey = "d995", MinLevel = 90, Nodes = [new DutyFlowNode { Id = "n1", Position = new DutyFlowVector3(0f, 1f, 0f) }] };
-            var doc1367 = new DutyFlowDocument { TerritoryId = 1367u, ContentFinderConditionId = 1367u, DutyKey = "d1367", MinLevel = 90, Nodes = [new DutyFlowNode { Id = "n1", Position = new DutyFlowVector3(0f, 1f, 0f) }] };
-            File.WriteAllText(Path.Combine(tempDir, "995.flow.json"), JsonSerializer.Serialize(doc995, DutyFlowJsonContext.Default.DutyFlowDocument));
-            File.WriteAllText(Path.Combine(tempDir, "1367.flow.json"), JsonSerializer.Serialize(doc1367, DutyFlowJsonContext.Default.DutyFlowDocument));
+            // 仅用合成编号验证同级排序：文件名字典序与区域编号大小相反。
+            foreach (var id in new[] { 90001u, 100001u })
+            {
+                var doc = new DutyFlowDocument
+                {
+                    TerritoryId = id, ContentFinderConditionId = id, DutyKey = $"sort_{id}", MinLevel = 89,
+                    Nodes = [new DutyFlowNode { Id = "n1", Position = new DutyFlowVector3(0f, 1f, 0f) }]
+                };
+                File.WriteAllText(Path.Combine(tempDir, $"{id}.flow.json"), JsonSerializer.Serialize(doc, DutyFlowJsonContext.Default.DutyFlowDocument));
+            }
 
             var catalog = new DutyFlowCatalog();
             Assert.Equal(2, catalog.LoadFromDirectory(tempDir));
 
-            var cyclePort = new StubCyclePort { QueueState = FlowQueueState.ConfirmOpen };
+            var cyclePort = new StubCyclePort { QueueState = FlowQueueState.ConfirmOpen, LevelingDungeons = { 90001, 100001 } };
             var prepPlanner = new PrepAndRecoveryPlanner(new StubPrepPort { Durability = new DutyDurabilitySnapshot(12, 100, 0, false) });
             var orch = new DutyCycleOrchestrator(catalog, cyclePort, prepPlanner, new DutyFlowEngine(new StubFlowPort()));
 
             var plan = new DutyCyclePlan { EntryMode = DutyEntryMode.DutySupport, TargetRunCount = 2, PrepOptions = new DutyPrepOptions { RepairMode = DutyRepairMode.Disabled } };
             Assert.True(orch.TrySelectDutyForLevel(plan, playerLevel: 90, out var selected, out _));
-            Assert.Equal(1367u, selected.TerritoryId);
+            Assert.Equal(100001u, selected.TerritoryId);
 
             // ConfirmDutyEntry 0.5s 节流：连续多帧在 0.1s 内只调用 1 次。
             orch.Start(plan, nowSec: 0f);
@@ -1129,22 +1304,9 @@ public sealed class DutyFlowAuditFixesTests
     [Fact]
     public void Shipped49FlowsHavePopulatedBossDataIdsConcreteBoundsAndFixedAuditTargets()
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        string? flowsDir = null;
-        while (dir is not null)
-        {
-            var candidate = Path.Combine(dir.FullName, "data", "duties", "flows");
-            if (Directory.Exists(candidate))
-            {
-                flowsDir = candidate;
-                break;
-            }
-            dir = dir.Parent;
-        }
-        Assert.NotNull(flowsDir);
-
-        var files = Directory.GetFiles(flowsDir!, "*.flow.json");
-        Assert.Equal(49, files.Length);
+        var dutiesDir = FindRepoDutiesDirectory();
+        var files = Directory.GetFiles(dutiesDir, "flow.json", SearchOption.AllDirectories);
+        Assert.Equal(76, files.Length);
 
         var docs = new Dictionary<uint, DutyFlowDocument>();
         var populatedBossCount = 0;
@@ -1165,8 +1327,8 @@ public sealed class DutyFlowAuditFixesTests
             }
         }
 
-        // 131 BossArenas total: 128 populated (only 1039 b1/b2 & 1200 multi-phase remain 0).
-        Assert.True(populatedBossCount >= 128, $"Expected >=128 populated BossArena primaryBossDataIds, got {populatedBossCount}.");
+        // 214 BossArenas total across all 76 DawnContent flows: 211 populated (only 1039 b1/b2 & 1200 multi-phase remain 0).
+        Assert.True(populatedBossCount >= 211, $"Expected >=211 populated BossArena primaryBossDataIds, got {populatedBossCount}.");
 
         // 关键回归点核验：T1208 全部 3 个 Boss 与高差修复、T884 3 Boss 重建、T1038 升降梯与 2001531、T1167 3 段梯子、T1292 路线1->2传送。
         var d1208 = docs[1208u];
@@ -1185,5 +1347,334 @@ public sealed class DutyFlowAuditFixesTests
             Assert.Contains(docs[1037u].Nodes, n => n.Kind == DutyFlowNodeKind.Interactable && n.DataId == sealObjId);
         Assert.True(docs[1167u].Nodes.Count(n => n.Kind == DutyFlowNodeKind.Transition) >= 3);
         Assert.True(docs[1292u].Nodes.Count(n => n.Kind == DutyFlowNodeKind.Transition) >= 3);
+    }
+
+    [Fact]
+    public void WalkThroughTransitionNudgeUsesDirectWalkNearAnchorAndNavexWhenFar()
+    {
+        var port = new StubFlowPort();
+        var warp = new DutyFlowNode
+        {
+            Id = "portal_regular",
+            Kind = DutyFlowNodeKind.Transition,
+            Position = new DutyFlowVector3(-299.852f, -175f, 16.5f),
+            ToleranceYalms = 2.5f,
+            Waypoints = [new DutyFlowVector3(-299.982f, -175f, 33.615f)],
+            DataId = 0u,
+            BypassNavmesh = false,
+            ExpectedDestination = new DutyFlowVector3(399.827f, 0.002f, -175.718f),
+            TransitionMinDisplacementYalms = 12f,
+            TransitionTimeoutSec = 20f
+        };
+        var next = new DutyFlowNode
+        {
+            Id = "after_portal",
+            Position = new DutyFlowVector3(400f, 0.1f, -177.5f)
+        };
+
+        var engine = StartEngine(port, new Vector3(-299.982f, -175f, 33.615f), warp, next);
+        var arrivedPos = warp.Position.ToVector3();
+        var waitStart = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 1f, TerritoryId = 969u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = arrivedPos
+        });
+        Assert.Equal(DutyFlowState.WaitingTransition, waitStart.State);
+        Assert.False(waitStart.MoveRequest.IsActive);
+
+        // 锚点近距（<= 1.7y）轻推必须走 BypassNavmesh + DirectMoveDirectionXZ 直行穿透门框。
+        var nearNudge = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 4.5f, TerritoryId = 969u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = arrivedPos
+        });
+        Assert.Equal(DutyFlowState.WaitingTransition, nearNudge.State);
+        Assert.True(nearNudge.MoveRequest.IsActive);
+        Assert.True(nearNudge.MoveRequest.BypassNavmesh);
+        Assert.True(nearNudge.MoveRequest.DirectMoveDirectionXZ.LengthSquared() > 0.5f);
+        Assert.True(nearNudge.MoveRequest.DirectMoveDirectionXZ.Y < -0.9f);
+
+        // 玩家意外远离锚点（> 1.7y）时必须回退 Navex 寻路带回锚点。
+        var farPos = new Vector3(arrivedPos.X, arrivedPos.Y, arrivedPos.Z + 5f);
+        var farRecover = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 5.0f, TerritoryId = 969u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = farPos
+        });
+        Assert.Equal(DutyFlowState.WaitingTransition, farRecover.State);
+        Assert.True(farRecover.MoveRequest.IsActive);
+        Assert.Equal(arrivedPos, farRecover.MoveRequest.TargetPosition);
+        Assert.False(farRecover.MoveRequest.BypassNavmesh);
+        Assert.Equal(Vector2.Zero, farRecover.MoveRequest.DirectMoveDirectionXZ);
+    }
+
+    [Fact]
+    public void TowerOfBabilTransitionsReachBlueLinesAndAdvanceFromBoss1LogPosition()
+    {
+        var flowPath = Path.Combine(FindRepoDutiesDirectory(), "d02tower_of_babil", "flow.json");
+        var doc = JsonSerializer.Deserialize(File.ReadAllText(flowPath), DutyFlowJsonContext.Default.DutyFlowDocument);
+        Assert.NotNull(doc);
+        var validation = DutyFlowValidator.Validate(doc!);
+        Assert.Empty(validation.Issues);
+
+        var trans10 = doc!.Nodes.Single(n => n.Id == "trans_10");
+        Assert.NotEmpty(trans10.Waypoints);
+        Assert.InRange(trans10.Position.Z, 2.31f, 23.05f);
+        Assert.Equal(-175f, trans10.Position.Y, 2);
+
+        var trans21 = doc.Nodes.Single(n => n.Id == "trans_21");
+        Assert.NotEmpty(trans21.Waypoints);
+        Assert.InRange(trans21.Position.Z, -153.0f, -151.67f);
+        Assert.Equal(0f, trans21.Position.Y, 2);
+
+        // 以附件日志老一战后真实玩家坐标驱动 trans_10 -> lever_control_terminal_11。
+        var port = new StubFlowPort();
+        var engine = new DutyFlowEngine(port);
+        var logPos = new Vector3(-296.89f, -175f, 62.727f);
+        var startResult = engine.Start(doc, DutyFlowRoleCategory.Melee, logPos, nowSec: 0f);
+        Assert.True(startResult.IsValid, string.Join("; ", startResult.Issues.Select(i => i.Message)));
+        var trans10Index = doc.Nodes.FindIndex(n => n.Id == "trans_10");
+        Assert.True(trans10Index >= 0);
+        Assert.True(engine.JumpToNode(trans10Index, logPos, nowSec: 0f));
+
+        var toCorridor = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 1f, TerritoryId = 969u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = logPos
+        });
+        Assert.True(toCorridor.MoveRequest.IsActive);
+        Assert.Equal(new Vector3(-299.982f, -175f, 33.615f), toCorridor.MoveRequest.TargetPosition);
+
+        // 通过走廊路点后朝触发盒内部 trans_10.position 推进。
+        engine.Tick(new DutyFlowContext
+        {
+            NowSec = 2f, TerritoryId = 969u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = new Vector3(-299.982f, -175f, 33.615f)
+        });
+        var toBlueLine = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 2.5f, TerritoryId = 969u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = new Vector3(-299.9f, -175f, 28f)
+        });
+        Assert.True(toBlueLine.MoveRequest.IsActive);
+        Assert.Equal(trans10.Position.ToVector3(), toBlueLine.MoveRequest.TargetPosition);
+
+        // 穿过蓝线 (z=23.10) 后瞬移至电梯平台，状态机应自动推进至 lever_control_terminal_11。
+        var afterWarp = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 4f, TerritoryId = 969u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = trans10.ExpectedDestination!.Value.ToVector3()
+        });
+        Assert.Equal("lever_control_terminal_11", afterWarp.NodeId);
+    }
+
+    [Fact]
+    public void DohnMhegCorridorEventRangeWaypointsPreventSetPosSkip()
+    {
+        var flowPath = Path.Combine(FindRepoDutiesDirectory(), "d02dohn_mheg", "flow.json");
+        var doc = JsonSerializer.Deserialize(File.ReadAllText(flowPath), DutyFlowJsonContext.Default.DutyFlowDocument);
+        Assert.NotNull(doc);
+        var validation = DutyFlowValidator.Validate(doc!);
+        Assert.Empty(validation.Issues);
+
+        var pull8 = doc!.Nodes.Single(n => n.Id == "pull_8");
+        var pull10 = doc.Nodes.Single(n => n.Id == "pull_10");
+        var pull11 = doc.Nodes.Single(n => n.Id == "pull_11");
+        var wp13 = doc.Nodes.Single(n => n.Id == "wp_13");
+
+        Assert.Contains(pull8.Waypoints, wp =>
+            MathF.Abs(wp.X - (-31.09f)) < 0.01f && MathF.Abs(wp.Y - 1.917f) < 0.01f && MathF.Abs(wp.Z - (-83.63f)) < 0.01f);
+        Assert.True(pull10.Waypoints.Count >= 2);
+        Assert.Equal(new Vector3(-76.1f, 15.368f, -155.1f), pull10.Waypoints[0].ToVector3());
+        Assert.Equal(new Vector3(-71.235f, 16.183f, -168.812f), pull10.Waypoints[1].ToVector3());
+        Assert.Equal(new Vector3(-26.48f, 13.797f, -216.79f), pull11.Waypoints[^1].ToVector3());
+        Assert.Contains(wp13.Waypoints, wp =>
+            MathF.Abs(wp.X - 7.79f) < 0.01f && MathF.Abs(wp.Y - 22.751f) < 0.01f && MathF.Abs(wp.Z - (-306.66f)) < 0.01f);
+
+        // 模拟 SetPos 从 chest_9 推进到 pull_10：首跳必须先踩入 EventRange id=7878184 贴地路点，绝不直接跨到 (-71.235, 16.183, -168.812)。
+        var chest9Pos = new Vector3(-54.491f, 1.747f, -105.262f);
+        var port = new StubFlowPort();
+        var engine = new DutyFlowEngine(port);
+        var startResult = engine.Start(doc, DutyFlowRoleCategory.Caster, chest9Pos, nowSec: 0f);
+        Assert.True(startResult.IsValid, string.Join("; ", startResult.Issues.Select(i => i.Message)));
+        var pull10Index = doc.Nodes.FindIndex(n => n.Id == "pull_10");
+        Assert.True(pull10Index >= 0);
+        Assert.True(engine.JumpToNode(pull10Index, chest9Pos, nowSec: 0f));
+
+        var step1 = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 1f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = chest9Pos
+        });
+        Assert.True(step1.MoveRequest.IsActive);
+        Assert.Equal(new Vector3(-76.1f, 15.368f, -155.1f), step1.MoveRequest.TargetPosition);
+
+        var step2 = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 1.5f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = new Vector3(-76.1f, 15.368f, -155.1f)
+        });
+        Assert.True(step2.MoveRequest.IsActive);
+        Assert.Equal(new Vector3(-71.235f, 16.183f, -168.812f), step2.MoveRequest.TargetPosition);
+
+        var step3 = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 2f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = new Vector3(-71.235f, 16.183f, -168.812f)
+        });
+        Assert.True(step3.MoveRequest.IsActive);
+        Assert.Equal(pull10.Position.ToVector3(), step3.MoveRequest.TargetPosition);
+    }
+
+    [Fact]
+    public void DohnMhegShellCrown_NoEffectAtOuterInteractRangeStepsCloserAndSucceeds()
+    {
+        var flowPath = Path.Combine(FindRepoDutiesDirectory(), "d02dohn_mheg", "flow.json");
+        var doc = JsonSerializer.Deserialize(File.ReadAllText(flowPath), DutyFlowJsonContext.Default.DutyFlowDocument);
+        Assert.NotNull(doc);
+        var crownNode = doc!.Nodes.Single(n => n.Id == "generic_18");
+        var crownPos = crownNode.Position.ToVector3();
+        var outerPos = crownPos + new Vector3(0f, 0f, 4.5f);
+        var closePos = crownPos + new Vector3(0f, 0f, 2.0f);
+        var playerPos = outerPos;
+        var crownActive = true;
+
+        var port = new StubFlowPort
+        {
+            OnInteract = (_, _, _) =>
+            {
+                if (Vector3.Distance(playerPos, crownPos) <= 2.5f)
+                    crownActive = false;
+                return DutyFlowPortResult.Succeeded;
+            }
+        };
+        var engine = new DutyFlowEngine(port);
+        var startResult = engine.Start(doc, DutyFlowRoleCategory.Caster, outerPos, nowSec: 0f);
+        Assert.True(startResult.IsValid, string.Join("; ", startResult.Issues.Select(i => i.Message)));
+        var crownIndex = doc.Nodes.FindIndex(n => n.Id == "generic_18");
+        Assert.True(crownIndex >= 0);
+        Assert.True(engine.JumpToNode(crownIndex, outerPos, nowSec: 0f));
+
+        DutyFlowActor MakeCrown() => new()
+        {
+            GameObjectId = 1073770437UL,
+            DataId = 2009760u,
+            Kind = DutyFlowActorKind.Interactable,
+            Position = crownPos,
+            HitboxRadiusYalms = 1.5f,
+            IsInteractable = crownActive
+        };
+
+        // 1. 停在 Hitbox 膨胀后的外沿 4.5y 处首次交互无效果。
+        var first = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 1.0f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = playerPos, NearbyActors = new[] { MakeCrown() }
+        });
+        Assert.Equal(DutyFlowState.Interacting, first.State);
+        Assert.Single(port.InteractCalls);
+        Assert.True(crownActive);
+
+        // 2. 超过 SubmittedInteractRetryIntervalSec (3s) 仍无反应：引擎自动切换至 RunningNode 递进贴近贝壳王冠，不原地干等 15s。
+        var stepIn = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 4.1f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = playerPos, NearbyActors = new[] { MakeCrown() }
+        });
+        Assert.Equal(DutyFlowState.RunningNode, stepIn.State);
+        Assert.True(stepIn.MoveRequest.IsActive);
+        Assert.Equal(crownPos, stepIn.MoveRequest.TargetPosition);
+        Assert.Single(port.InteractCalls);
+
+        // 3. 玩家移动到 2.0y，静置 0.25s 后再次交互成功并推进至 pull_19。
+        playerPos = closePos;
+        var settle = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 4.5f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = playerPos, NearbyActors = new[] { MakeCrown() }
+        });
+        Assert.Equal(DutyFlowState.Interacting, settle.State);
+        Assert.Single(port.InteractCalls);
+
+        engine.Tick(new DutyFlowContext
+        {
+            NowSec = 4.8f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = playerPos, NearbyActors = new[] { MakeCrown() }
+        });
+        Assert.Equal(2, port.InteractCalls.Count);
+        Assert.False(crownActive);
+
+        var done = engine.Tick(new DutyFlowContext
+        {
+            NowSec = 4.9f, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+            PlayerPosition = playerPos, NearbyActors = new[] { MakeCrown() }
+        });
+        Assert.Equal("pull_19", done.NodeId);
+    }
+
+    [Fact]
+    public void InteractStepIn_WhenPhysicallyBlockedByCollision_LocksLimitAndRetriesUntilTimeout()
+    {
+        var gatePos = new Vector3(10f, 0f, 0f);
+        var blockedPos = new Vector3(10f, 0f, 3.8f);
+        var port = new StubFlowPort();
+        var doc = new DutyFlowDocument
+        {
+            TerritoryId = 821u,
+            DutyKey = "blocked_gate_test",
+            Nodes =
+            [
+                new DutyFlowNode
+                {
+                    Id = "big_gate",
+                    Kind = DutyFlowNodeKind.Interactable,
+                    InteractableKind = DutyInteractableKind.Door,
+                    DataId = 2001000u,
+                    Position = DutyFlowVector3.FromVector3(gatePos),
+                    MaxInteractDistanceYalms = 3.5f,
+                    InteractTimeoutSec = 10f
+                },
+                new DutyFlowNode
+                {
+                    Id = "after",
+                    Position = new DutyFlowVector3(20f, 0f, 0f)
+                }
+            ]
+        };
+        var gateActor = new DutyFlowActor
+        {
+            GameObjectId = 9001UL,
+            DataId = 2001000u,
+            Kind = DutyFlowActorKind.Interactable,
+            Position = gatePos,
+            HitboxRadiusYalms = 3.0f,
+            IsInteractable = true
+        };
+        var engine = new DutyFlowEngine(port);
+        Assert.True(engine.Start(doc, DutyFlowRoleCategory.Melee, blockedPos, nowSec: 0f).IsValid);
+
+        DutyFlowStepResult last = default;
+        var sawStepInMove = false;
+        var sawStoppedRetryingAfterBlock = false;
+        for (var now = 1.0f; now <= 12.0f; now += 0.25f)
+        {
+            last = engine.Tick(new DutyFlowContext
+            {
+                NowSec = now, TerritoryId = 821u, InDuty = true, IsDutyStarted = true,
+                PlayerPosition = blockedPos, NearbyActors = new[] { gateActor }
+            });
+            if (last.State == DutyFlowState.RunningNode && last.MoveRequest.IsActive)
+                sawStepInMove = true;
+            if (sawStepInMove && last.State == DutyFlowState.Interacting && port.InteractCalls.Count >= 2)
+                sawStoppedRetryingAfterBlock = true;
+            if (last.State == DutyFlowState.Failed)
+                break;
+        }
+
+        Assert.True(sawStepInMove);
+        Assert.True(sawStoppedRetryingAfterBlock);
+        Assert.Equal(DutyFlowState.Failed, last.State);
+        Assert.Equal(DutyFlowFailureReason.InteractTimeout, last.FailureReason);
+        Assert.True(port.InteractCalls.Count >= 2);
     }
 }

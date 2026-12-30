@@ -18,8 +18,15 @@ public static class BlueMageActionTable
         [
             // ── 基础与填充 GCD ───────────────────────────────────────────
             Spell(WaterCannon, 2000, 100, AttackRange, potency: 200),
+            Spell(FlyingFrenzy, 1000, 200, 20f, potency: 150) with
+            {
+                AoeRadiusYalms = 6f,
+                AoeSecondaryPotencyMultiplier = HalfSplash,
+                AnimationLockMs = 800f
+            },
             Spell(SonicBoom, 1000, 200, AttackRange, potency: 210),
             Spell(SharpenedKnife, 1000, 200, MeleeRange, potency: 220),
+            Spell(Loom, 1000, 200, 15f),
             Spell(GoblinPunch, 0, 200, MeleeRange, potency: 120),
             LineSpell(ConvictionMarcato, 2000, 200, AttackRange, potency: 220),
             LineSpell(WingedReprobation, 1000, 200, AttackRange, potency: 300, recastMs: WingedReprobationRecastMs, group: 13),
@@ -143,7 +150,7 @@ public static class BlueMageActionTable
             },
             Ability(JKick, QuasarRecastMs, 300, AttackRange, potency: 300, group: 7) with
             {
-                AnimationLockMs = 800f,
+                AnimationLockMs = 900f,
                 AoeRadiusYalms = JKickRadius,
                 AoeSecondaryPotencyMultiplier = HalfSplash
             },

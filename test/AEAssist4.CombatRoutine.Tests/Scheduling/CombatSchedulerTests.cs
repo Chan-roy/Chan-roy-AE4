@@ -1,8 +1,10 @@
 using AEAssist4.CombatRoutine.Contracts;
+using AEAssist4.Config;
 using Xunit;
 using ContractErrorCode = AEAssist4.CombatRoutine.Contracts.ErrorCode;
 using static AEAssist4.CombatRoutine.Tests.SchedulerScaffold;
 // 逐类型别名：不引入整个 MemApi 命名空间，否则其 ActionKind 会与契约侧同名枚举打架。
+using IMemApiAction = AEAssist4.Framework.MemApi.IMemApiAction;
 using ResolvedActionTarget = AEAssist4.Framework.MemApi.ResolvedActionTarget;
 using ResolvedActionTargetKind = AEAssist4.Framework.MemApi.ResolvedActionTargetKind;
 
@@ -65,6 +67,58 @@ public sealed partial class CombatSchedulerTests
         Assert.Equal(ActionAttemptState.Confirmed, scheduler.Attempts[0].State);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InvincibilityBlocksRotationAttacksButAllowsUtilityOnTheSameTarget(bool dungeonTrash)
+    {
+        var harness = new HeadlessCombatHarness();
+        harness.Entities[0] = harness.Entities[0] with { IsHostile = true, IsInvincible = true };
+        var scheduler = new CombatScheduler();
+        var host = new HarnessExecutionHost();
+        var intent = Intent(10) with { Target = ActionTarget.ForObjectId(7), DungeonTrash = dungeonTrash };
+        using var rotation = new TestRotation(intent);
+
+        var blocked = harness.Execute(scheduler, host, rotation, harness.OpenState() with { ActorId = 1 });
+        Assert.Equal(ContractErrorCode.TargetUnavailable, blocked.ErrorCode);
+        Assert.Equal(0, host.Requests);
+        Assert.Empty(scheduler.Attempts);
+
+        harness.NowMs += 50;
+        Assert.True(scheduler.RequestUtility(intent).Succeeded);
+        harness.Execute(scheduler, host, rotation, harness.OpenState() with { ActorId = 1 });
+        Assert.Equal(1, host.Requests);
+        Assert.Equal(7UL, host.Target.ObjectId);
+    }
+
+    [Theory]
+    [InlineData(CombatEntityCategory.Friendly, ActionTargetCompatibility.Hostile, false, false)]
+    [InlineData(CombatEntityCategory.Friendly, ActionTargetCompatibility.Friendly, false, true)]
+    [InlineData(CombatEntityCategory.PartyMember, ActionTargetCompatibility.Friendly, false, true)]
+    [InlineData(CombatEntityCategory.Hostile, ActionTargetCompatibility.Hostile, true, true)]
+    public void InvincibilityRespectsTargetCompatibilityAndExplicitUtility(
+        CombatEntityCategory category, ActionTargetCompatibility compatibility, bool allowInvincible, bool submits)
+    {
+        var harness = new HeadlessCombatHarness();
+        harness.Entities[0] = harness.Entities[0] with
+        {
+            Category = category, BattleNpcNameId = 1804, IsHostile = category == CombatEntityCategory.Hostile, IsInvincible = true
+        };
+        var scheduler = new CombatScheduler();
+        var host = new HarnessExecutionHost();
+        var intent = Intent(10) with
+        {
+            Target = ActionTarget.ForObjectId(7), DungeonTrash = category == CombatEntityCategory.Hostile,
+            AllowInvincibleTarget = allowInvincible
+        };
+        var catalog = new ActionCatalog([new(intent.ActionKey, intent.Kind, 10, compatibility, false)]);
+        using var rotation = new SettlementAreaRotation(intent, catalog);
+
+        var result = harness.Execute(scheduler, host, rotation, harness.OpenState() with { ActorId = 1 });
+        Assert.Equal(submits ? ContractErrorCode.None : ContractErrorCode.TargetUnavailable, result.ErrorCode);
+        Assert.Equal(submits ? 1 : 0, host.Requests);
+    }
+
     [Fact]
     public void HostReceivesFrozenLocationTarget()
     {
@@ -79,7 +133,7 @@ public sealed partial class CombatSchedulerTests
     [Theory]
     [InlineData(true, null)]
     [InlineData(false, 1_499L)]
-    public void BossModCastRestrictionSkipsACastAndLetsTheNextInstantResolverRun(bool moving, long? maxCastTime)
+    public void WorldCastRestrictionSkipsACastAndLetsTheNextInstantResolverRun(bool moving, long? maxCastTime)
     {
         var hardcast = Intent(10, ActionLane.Gcd);
         var instant = Intent(11, ActionLane.Gcd);
@@ -110,7 +164,7 @@ public sealed partial class CombatSchedulerTests
     [Theory]
     [InlineData(true, null)]
     [InlineData(false, 0L)]
-    public void BossModCastRestrictionAllowsTheSameSpellWhenItsCurrentCastTimeIsZero(bool moving, long? maxCastTime)
+    public void WorldCastRestrictionAllowsTheSameSpellWhenItsCurrentCastTimeIsZero(bool moving, long? maxCastTime)
     {
         var spell = Intent(10, ActionLane.Gcd);
         var scheduler = new CombatScheduler();
@@ -132,7 +186,7 @@ public sealed partial class CombatSchedulerTests
     }
 
     [Fact]
-    public void ANewBossModCastLimitDoesNotCancelASubmittedSpell()
+    public void ANewWorldCastLimitDoesNotCancelASubmittedSpell()
     {
         var spell = Intent(10, ActionLane.Gcd);
         var scheduler = new CombatScheduler();
@@ -154,7 +208,7 @@ public sealed partial class CombatSchedulerTests
     }
 
     [Fact]
-    public void BossModForceCancelCastBlocksNewCastsWhileAllowingInstants()
+    public void WorldForceCancelCastBlocksNewCastsWhileAllowingInstants()
     {
         var hardcast = Intent(10, ActionLane.Gcd);
         var instant = Intent(11, ActionLane.Gcd);
@@ -193,6 +247,74 @@ public sealed partial class CombatSchedulerTests
         Assert.Equal(ActionAttemptState.Submitted, scheduler.Attempts[1].State);
         Assert.Single(scheduler.Diagnostics, x => x.StartsWith("Confirmed:", StringComparison.Ordinal));
     }
+
+    [Theory]
+    [InlineData(1, false, true, null)]
+    [InlineData(2, false, false, null)]
+    [InlineData(1, true, false, null)]
+    [InlineData(1, false, false, 209)]
+    [InlineData(1, false, false, 210)]
+    [InlineData(1, false, false, null, 0L)]
+    [InlineData(1, false, false, null, 1_000L)]
+    [InlineData(1, false, false, null, 3_000L)]
+    [InlineData(1, false, true, null, 3_001L)]
+    [InlineData(1, false, false, null, long.MaxValue)]
+    public void OnlyUndispatchedSingleChargeOgcdIsSupersededOnReadyResubmission(
+        int charges, bool dispatched, bool superseded, int? utilityCycle, long durationMs = 15_000)
+    {
+        var scheduler = new CombatScheduler();
+        var host = new Host();
+        var arrow = Intent(3558) with { ConfirmPolicy = ConfirmPolicy.AwaitServer };
+        ActionStateSnapshot[] ready = [ReadyArrow(arrow, charges, durationMs)];
+        // 两种调度来源提交相同的意图，连诊断用的来源文本也相同。
+        void Submit(long now, int gcd, int cycle)
+        {
+            if (cycle == utilityCycle)
+                Assert.True(scheduler.RequestUtility(arrow).Succeeded);
+            WithFrame(frame => scheduler.ExecuteFrame(frame with { ActionStates = ready },
+                State(now, gcd: gcd, cycle: cycle), host, cycle == utilityCycle ? null : new TestRotation(arrow), true, false), nowMs: now);
+        }
+
+        Submit(100, 1198, 209);
+        if (dispatched)
+            WithFrame(frame => scheduler.ExecuteFrame(frame, State(120, cycle: 209), host, null, true, false),
+                [new CombatEvent(CombatEventKind.RequestAccepted, 7, 3558, 120, 2, 1, 7)], 120);
+        Submit(1922, 1886, 210);
+        Assert.Equal(2, scheduler.Attempts.Count);
+        WithFrame(frame => scheduler.ExecuteFrame(frame, State(2067, cycle: 210), host, null, true, false),
+            [new CombatEvent(CombatEventKind.ActionEffect, 7, 3558, 2067, 2, 2, 7)], 2067);
+        Assert.Equal(superseded ? ActionAttemptState.Cancelled : ActionAttemptState.Confirmed, scheduler.Attempts[0].State);
+        Assert.Equal(superseded ? ActionAttemptState.Confirmed : ActionAttemptState.Submitted, scheduler.Attempts[1].State);
+    }
+
+    [Theory]
+    [InlineData(209, 1_100, false)]
+    [InlineData(210, 999, false)]
+    [InlineData(210, 1_000, true)]
+    public void ReadyOgcdRetryRequiresANewCycleAndTheFullAckWindow(int retryCycle, int delayMs, bool superseded)
+    {
+        // 关闭回执屏障，直接验证重试本身的时间与周期限制。
+        var scheduler = new CombatScheduler(diagnosticsEnabled: true, actions: null, serverActionEffectAvailable: false);
+        var host = new Host();
+        var arrow = Intent(3558) with { ConfirmPolicy = ConfirmPolicy.AwaitServer };
+        var rotation = new TestRotation(arrow);
+        ActionStateSnapshot[] ready = [ReadyArrow(arrow, 1, 15_000)];
+        WithFrame(frame => scheduler.ExecuteFrame(frame with { ActionStates = ready },
+            State(100, gcd: 2_400, cycle: 209), host, rotation, true, false), nowMs: 100);
+        WithFrame(frame => scheduler.ExecuteFrame(frame with { ActionStates = ready },
+            State(100 + delayMs, gcd: 1_300, cycle: retryCycle), host, rotation, true, false), nowMs: 100 + delayMs);
+
+        Assert.Equal(2, scheduler.Attempts.Count);
+        Assert.Equal(superseded ? ActionAttemptState.Cancelled : ActionAttemptState.Submitted, scheduler.Attempts[0].State);
+        Assert.Equal(ActionAttemptState.Submitted, scheduler.Attempts[1].State);
+    }
+
+    private static ActionStateSnapshot ReadyArrow(ActionIntent arrow, int charges, long durationMs) =>
+        ItemState(arrow.ActionKey, 0) with
+        {
+            ResolvedId = 3558, CanonicalId = 3558, CooldownDurationMs = durationMs,
+            MaximumCharges = (byte)charges, IsOffCooldown = true, CastTimeMs = 0
+        };
 
     [Fact]
     public void WindowsRespectQueueCastingAnimationLockAndReservations()
@@ -1027,6 +1149,115 @@ public sealed partial class CombatSchedulerTests
         var nextSession = ScopeFrame(470, territoryId: 101, runtimeSessionId: 2, JobId.Machinist);
         scheduler.ExecuteFrame(nextSession, State(470, gcd: 0, cycle: 4, casting: true), new Host(), null, true, false);
         Assert.Null(scheduler.PendingScheduledMechanicAction);
+    }
+
+    /// <summary>
+    /// B03 反例转目标行为：暂停/无 ACR 时机关技与必要疾跑同时到期（硬截止相同），
+    /// 同一次 Update 只能发一次游戏动作请求，且明确选择优先机关技（不依赖“疾跑先到”的生产调用顺序）。
+    /// 任一直发入口的返回结果都不允许本次再发另一项；直发不创建包侧 attempt。
+    /// </summary>
+    [Fact]
+    public void PausedMechanicAndSprintDueTogetherInOneUpdate_RequestsOnlyMechanic()
+    {
+        var usedActionIds = new List<uint>();
+        AEAssist4.Framework.MemApi.ActionUseResult RecordUse(uint actionId)
+        {
+            usedActionIds.Add(actionId);
+            return AEAssist4.Framework.MemApi.ActionUseResult.Success;
+        }
+
+        var actions = DispatchProxyStub.Create<IMemApiAction>((method, args) => method.Name switch
+        {
+            nameof(IMemApiAction.TryUseAction) => RecordUse((uint)args![0]!),
+            nameof(IMemApiAction.IsActionOffCooldown) => true,
+            nameof(IMemApiAction.GetCooldownMs) => 0f,
+            _ => DispatchProxyStub.Default(method.ReturnType),
+        });
+        using var fixture = new CombatRoutineServiceFixture(dataId: 100, action: actions);
+        var service = fixture.Service;
+        service.IsPaused = true;
+        fixture.NowMs = 1_000;
+
+        var sprint = new SprintScheduleRequest(
+            EarliestMs: 1_000L,
+            PonrMs: 1_000L,
+            DeadlineMs: 3_000L,
+            Priority: SprintSchedulePriority.MandatoryHard,
+            Source: "mechanics.sprint");
+        var mechanic = new MechanicActionScheduleRequest(
+            ActionId: 29732u,
+            DutyActionSlot: 0,
+            EarliestMs: 1_000L,
+            PonrMs: 1_000L,
+            DeadlineMs: 3_000L,
+            Priority: SprintSchedulePriority.MandatoryHard);
+
+        // 同一 Update：两项都已登记为待直发候选。按生产顺序先疾跑后机关技，选择逻辑仍只放行机关技。
+        using (var update = FrameworkUpdateScope.EnterPipeline())
+        {
+            Assert.True(service.RequestSprintScheduled(in sprint).Succeeded);
+            Assert.True(service.RequestMechanicActionScheduled(in mechanic).Succeeded);
+            Assert.False(service.TryExecutePausedSprintDirect(in sprint, actionsSuppressed: false, imminentSpecialBlocksAction: false));
+            Assert.True(service.TryExecutePausedMechanicActionDirect(in mechanic, actionsSuppressed: false, imminentSpecialBlocksAction: false));
+        }
+
+        Assert.Equal([29732u], usedActionIds);
+        Assert.Empty(service.Snapshot.Attempts);
+    }
+
+    [Fact]
+    public void HardPonrSprint_RespectsSlidecastWindowAndDoesNotCancelNearFinishedCast()
+    {
+        var cancelCount = 0;
+        var actionsStub = DispatchProxyStub.Create<IMemApiAction>((method, _) =>
+        {
+            if (method.Name == nameof(IMemApiAction.TryCancelCast))
+            {
+                cancelCount++;
+                return true;
+            }
+            return method.Name switch
+            {
+                nameof(IMemApiAction.IsActionOffCooldown) => true,
+                nameof(IMemApiAction.GetCooldownMs) => 0f,
+                _ => DispatchProxyStub.Default(method.ReturnType)
+            };
+        });
+
+        var scheduler = new CombatScheduler(
+            new CombatRoutineSettings { IsEnabled = true },
+            aoeActions: null,
+            diagnosticsEnabled: true,
+            actions: actionsStub);
+
+        Assert.True(scheduler.RequestSprintScheduled(new SprintScheduleRequest(
+            EarliestMs: 1_000L,
+            PonrMs: 1_000L,
+            DeadlineMs: 3_000L,
+            Priority: SprintSchedulePriority.MandatoryHard,
+            Source: "mechanics.sprint")).Succeeded);
+
+        // 1. 读条进入滑步末窗（CastRemainingMs = 300 <= 450）：Hard PONR 冲刺不得强断读条。
+        var slidecastFrame = new CombatFrame
+        {
+            Header = new(1_000L, 100u, 1UL),
+            Player = new(7, JobId.BlackMage, 100, System.Numerics.Vector3.Zero, 0, 100, 100, 10_000, 10_000,
+                IsMoving: false, IsDead: false, InCombat: true, IsCasting: true, CastActionId: 36989u, CastRemainingMs: 300L),
+            Encounter = new() { InCombat = true, IsPvp = false }
+        };
+        Assert.False(scheduler.RequiresHardPonrCastCancel(in slidecastFrame));
+        scheduler.ExecuteFrame(in slidecastFrame, State(1_000L, gcd: 300, cycle: 1, casting: true), new Host(), null, true, false);
+        Assert.Equal(0, cancelCount);
+
+        // 2. 读条尚早（CastRemainingMs = 1200 > 450）：Hard PONR 冲刺正常请求强断。
+        var midCastFrame = slidecastFrame with
+        {
+            Header = new(1_050L, 100u, 1UL),
+            Player = slidecastFrame.Player with { CastRemainingMs = 1_200L }
+        };
+        Assert.True(scheduler.RequiresHardPonrCastCancel(in midCastFrame));
+        scheduler.ExecuteFrame(in midCastFrame, State(1_050L, gcd: 1_200, cycle: 1, casting: true), new Host(), null, true, false);
+        Assert.Equal(1, cancelCount);
     }
 
     private sealed class SwiftcastDeclaringRotation : IRotationCallbackHost

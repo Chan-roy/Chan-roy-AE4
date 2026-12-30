@@ -20,13 +20,14 @@ using AEAssist4.ImGuiEx.Safety;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Plugin;
 
 namespace AEAssist4.CombatRoutine;
 
 // 战斗浮层的渲染器：统一绘制三大独立浮窗（Popup 1 热键浮层 / Popup 2 胶囊开关浮层 / Popup 3 ACR 总览窗）
 // 与已弹出的 IAcrStandalonePanel 独立工具窗口。
 [Service(typeof(IUiOverlayRenderer))]
-public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRenderer
+public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRenderer, IDisposable
 {
     public const long LayoutFlushThrottleMs = 500;
     private const long HotkeyActiveMs = 600;
@@ -45,10 +46,12 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
     private readonly IMemApiAction _action;
     private readonly IMemApiData? _data;
     private readonly IMemApiAura? _aura;
+    private readonly IMemApiDuty? _duty;
     private readonly IMemApiTargetOutline? _targetOutline;
     private readonly RotationManager? _rotationManager;
     private readonly RuntimePathLayout? _pathLayout;
     private readonly Configuration? _configuration;
+    private readonly IDalamudPluginInterface? _pluginInterface;
     private readonly HostWindowSwitchboard? _hostWindows;
     private readonly HudEditModeService? _hudEditMode;
     private readonly HotkeyIconSkin _skin;
@@ -57,6 +60,7 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
     private readonly SettingsDrawer _drawer;
     private readonly HostCombatControlsFacade _poppedOutHostControls;
     private readonly AcrPanelContext _poppedOutPanelContext;
+    private readonly Func<OverlayLayout, bool> _applyHubLayout;
 
     private readonly Dictionary<string, long> _hotkeyActiveUntilMs = new(StringComparer.Ordinal);
     private readonly List<PaneState> _panes = [];
@@ -95,7 +99,9 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
         IMemApiData? data = null,
         ILocalization? localization = null,
         HudEditModeService? hudEditMode = null,
-        IMemApiAura? aura = null)
+        IMemApiAura? aura = null,
+        IMemApiDuty? duty = null,
+        IDalamudPluginInterface? pluginInterface = null)
     {
         _ui = ui;
         _dispatcher = dispatcher;
@@ -105,10 +111,12 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
         _action = action;
         _data = data;
         _aura = aura;
+        _duty = duty;
         _targetOutline = targetOutline;
         _rotationManager = rotationManager;
         _pathLayout = pathLayout;
         _configuration = configuration;
+        _pluginInterface = pluginInterface;
         _hostWindows = hostWindows;
         _hudEditMode = hudEditMode;
         _skin = new HotkeyIconSkin(icons);
@@ -123,27 +131,85 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
             combatRoutine,
             ui);
         Func<OverlayLayout, bool> applyLayout = mutated => _ui.Current is { } session && ApplyImmediateLayout(session, mutated);
+        _applyHubLayout = mutated => _ui.Current is { } session
+            && (ImGui.IsMouseDown(ImGuiMouseButton.Left)
+                ? ApplyThrottledLayout(session, mutated)
+                : ApplyImmediateLayout(session, mutated));
         _drawer = new SettingsDrawer(dispatcher, clock, BuildLayout, applyLayout, _hubWindow, hostWindows);
         _capsule = new StatusCapsule(combatRoutine, _drawer, BuildLayout, applyLayout, localization, hostWindows, hudEditMode);
         if (_hudEditMode is not null)
             _hudEditMode.ResetAllRequested += OnHudEditResetAll;
     }
 
-    private void OnHudEditResetAll()
+    /// <summary>注销 HUD 布局编辑器的重置事件订阅。</summary>
+    public void Dispose()
     {
-        if (_ui.Current is not { } session)
-            return;
-        var current = OverlayLayoutEdit.SetCapsulePosition(session.OverlayLayout, float.NaN, float.NaN);
-        var viewport = ImGui.GetMainViewport();
+        if (_hudEditMode is not null)
+            _hudEditMode.ResetAllRequested -= OnHudEditResetAll;
+    }
+
+    internal static OverlayLayout BuildResetAllLayout(OverlayLayout layout, Vector2 viewportPos, Vector2 viewportSize)
+    {
+        var current = OverlayLayoutEdit.SetCapsulePosition(layout, float.NaN, float.NaN);
         var placed = new List<OverlayPaneLayout>(current.Panes.Count);
         for (var i = 0; i < current.Panes.Count; i++)
         {
             var pane = current.Panes[i];
-            var pos = OverlayGrid.NextPanePosition(placed, viewport.Pos, viewport.Size);
+            var pos = OverlayGrid.NextPanePosition(placed, viewportPos, viewportSize);
             placed.Add(pane with { X = pos.X, Y = pos.Y });
             current = OverlayLayoutEdit.Recentre(current, pane.PaneKey, pos);
         }
-        ApplyImmediateLayout(session, current);
+
+        for (var i = 0; i < current.StandalonePanels.Count; i++)
+        {
+            var panel = current.StandalonePanels[i];
+            var panelX = viewportPos.X + OverlayLayoutLimits.DefaultOriginX + 360f + i * 24f;
+            var panelY = viewportPos.Y + OverlayLayoutLimits.DefaultOriginY + i * 24f;
+            current = OverlayLayoutEdit.UpdateStandalonePanel(current, panel.PanelKey, p => p with { X = panelX, Y = panelY });
+        }
+
+        return current;
+    }
+
+    internal static bool ResetHostOverlayPositions(Configuration configuration)
+    {
+        var changed = false;
+        if (configuration.SharedOverlay is { } shared)
+        {
+            var resetShared = shared.WithResetPositions();
+            if (!ReferenceEquals(resetShared, shared))
+            {
+                configuration.SharedOverlay = resetShared;
+                changed = true;
+            }
+        }
+
+        if (configuration.StatusCapsule is { } capsule && (capsule.X is not null || capsule.Y is not null))
+        {
+            configuration.StatusCapsule = capsule with { X = null, Y = null };
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    private void OnHudEditResetAll()
+    {
+        if (_ui.Current is not { } session)
+        {
+            if (_configuration is not null && ResetHostOverlayPositions(_configuration) && _pluginInterface is not null)
+                _configuration.Save(_pluginInterface);
+            return;
+        }
+
+        var viewport = ImGui.GetMainViewport();
+        var reset = BuildResetAllLayout(session.OverlayLayout, viewport.Pos, viewport.Size);
+        for (var i = 0; i < _panes.Count; i++)
+            _panes[i].PushGeometry = true;
+        foreach (var state in _panelStates.Values)
+            state.PushGeometry = true;
+        ApplyImmediateLayout(session, reset);
+        _ui.FlushHostOverlaySettings();
     }
 
     public int Priority => UpdatePriorities.OverlayLayoutFlush;
@@ -178,10 +244,16 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
             return;
 
         SyncGateFeedback();
-        var suppressOverlays = ShouldSuppressOverlays(layout);
-        var hasVisibleHotkeysPane = !suppressOverlays && HasVisibleHotkeysPane();
         if (hideInPvp)
             return;
+
+        var inCombat = _aura?.IsInCombat() == true;
+        var visibility = ResolveVisibility(layout, _configuration?.OverlayVisibility,
+            inCombat, _duty?.IsInDutyCondition() == true, _hudEditMode?.IsActive == true,
+            _configuration?.OverlayVisibility.HideDuringQuestEvent != false
+            && _hudEditMode?.IsActive != true
+            && _aura?.IsInQuestEventOrCutscene() == true);
+        var hasVisibleHotkeysPane = visibility.Hotkeys && HasVisibleHotkeysPane();
         // 全局强调色跟着当前 ACR 布局里选的主色走：主窗口、设置窗口等其余界面读的是同一个。
         UiColors.SetAccent(OverlayItemHelper.ToVector4(layout.AccentColor));
 
@@ -191,28 +263,26 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
             var pane = _panes[index];
             if (pane.Layout is not { } windowLayout)
                 continue;
-            var paneVisible = windowLayout.Visible && !suppressOverlays;
+            var paneVisible = windowLayout.Visible && (pane.Kind == OverlayPaneKind.Hotkeys ? visibility.Hotkeys : visibility.Controls);
             var shown = UiAnim.Towards(pane.FadeId, paneVisible ? 1f : 0f, UiAnim.StateSeconds, 0f);
             if (shown <= 0f)
                 continue;
-            DrawPane(session, layout, pane, windowLayout, hasVisibleHotkeysPane, shown, paneVisible);
+            DrawPane(session, layout, pane, windowLayout, hasVisibleHotkeysPane, visibility.Capsule, shown, paneVisible);
         }
 
-        // 状态胶囊：常驻的状态与暂停/停止入口
         var currentRotation = ResolveLoadedRotation(session);
-        _capsule.Draw(session, layout, currentRotation?.DisplayName ?? App.Loc("combat.none")); // 无
-        _drawer.Draw(session, layout, currentRotation);
+        _capsule.Draw(session, layout, visibility.Capsule, currentRotation?.DisplayName ?? App.Loc("combat.none")); // 无
+        _drawer.Draw(session, layout, visibility.Capsule, currentRotation);
 
-        // Popup 3（ACR 总览）
-        _hubWindow.Draw(session, currentRotation, mutated =>
-            ImGui.IsMouseDown(ImGuiMouseButton.Left)
-                ? ApplyThrottledLayout(session, mutated)
-                : ApplyImmediateLayout(session, mutated));
+        // Popup 3（ACR 总览）：关闭且无搜索定位时跳过调用，避免每帧分配委托。
+        if (layout.HubOpen || SettingSearch.Seeking)
+            _hubWindow.Draw(session, currentRotation, _applyHubLayout);
 
-        DrawControlsOnboardingIfNeeded(session, currentRotation, layout, hideInPvp);
+        if (visibility.Controls)
+            DrawControlsOnboardingIfNeeded(session, currentRotation, layout, inCombat);
 
         // 已弹出的 ACR 独立工具面板
-        if (currentRotation is not null && !suppressOverlays)
+        if (currentRotation is not null && visibility.Standalone)
             DrawPoppedOutStandalonePanels(session, currentRotation, session.OverlayLayout);
     }
 
@@ -434,7 +504,8 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
 
     private const uint PaneFadeIdBase = 0xAE550000u;
 
-    private void DrawPane(IRotationUiSession session, OverlayLayout layout, PaneState pane, OverlayPaneLayout windowLayout, bool hasVisibleHotkeysPane, float shown, bool effectiveVisible)
+    private void DrawPane(IRotationUiSession session, OverlayLayout layout, PaneState pane, OverlayPaneLayout windowLayout,
+        bool hasVisibleHotkeysPane, bool capsuleVisible, float shown, bool effectiveVisible)
     {
         // 浮岛面板：窗口本身不画标题、背景和描边，内容后面的半透明垫底由 IslandPanel 画。
         // 浮层出现时不抢焦点：它只是屏幕上的一块显示，不该打断正在操作的窗口。
@@ -498,11 +569,11 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
             }
 
             if (pane.Kind == OverlayPaneKind.Controls)
-                DrawControlsAlerts(layout.CapsuleVisible);
+                DrawControlsAlerts(capsuleVisible);
 
             DrawItems(session, pane, layout, currentLayout);
 
-            if ((pane.Kind == OverlayPaneKind.Hotkeys || (pane.Kind == OverlayPaneKind.Controls && !hasVisibleHotkeysPane))
+            if (effectiveVisible && (isHotkeys || !hasVisibleHotkeysPane)
                 && TryGetActiveGateFeedback(out var gateText))
             {
                 StatusBadge.Warning(gateText);
@@ -520,6 +591,20 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
     // 不改写各窗格自身的 Visible 存档，展开后精确还原原有偏好。
     internal static bool ShouldSuppressOverlays(OverlayLayout layout)
         => layout.CapsuleVisible && layout.CapsuleCompact && layout.CapsuleCompactHidesOverlays;
+
+    internal static (bool Controls, bool Hotkeys, bool Capsule, bool Standalone) ResolveVisibility(
+        OverlayLayout layout, OverlayVisibilitySettings? settings, bool inCombat, bool inDuty, bool hudEditing,
+        bool inQuestEvent = false)
+    {
+        // Compact mode applies independently of temporary capsule visibility.
+        var hide = !hudEditing && inQuestEvent && settings?.HideDuringQuestEvent != false;
+        var expanded = !hide && !ShouldSuppressOverlays(layout);
+        return (
+            expanded && settings?.Controls.Allows(inCombat, inDuty, hudEditing, hide) != false,
+            expanded && settings?.Hotkeys.Allows(inCombat, inDuty, hudEditing, hide) != false,
+            !hide && layout.CapsuleVisible && settings?.Capsule.Allows(inCombat, inDuty, hudEditing, hide) != false,
+            expanded);
+    }
 
     private bool HasVisibleHotkeysPane()
     {
@@ -668,7 +753,7 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
         IRotationUiSession session,
         LoadedRotation? currentRotation,
         OverlayLayout layout,
-        bool hideInPvp)
+        bool inCombat)
     {
         if (!_ui.IsOverlayControlsOnboardingPending)
             return;
@@ -676,7 +761,7 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
         OverlayPaneLayout? controlsLayout = null;
         for (var i = 0; i < _panes.Count; i++)
         {
-            if (_panes[i].Kind == OverlayPaneKind.Controls && _panes[i].Layout is { } candidate)
+            if (_panes[i].Kind == OverlayPaneKind.Controls && _panes[i].Layout is { Visible: true } candidate)
             {
                 controlsLayout = candidate;
                 break;
@@ -685,8 +770,8 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
 
         if (!OverlayControlsOnboardingPopup.ShouldShow(
                 _ui.IsOverlayControlsOnboardingPending,
-                _aura?.IsInCombat() == true,
-                hideInPvp,
+                inCombat,
+                hideInPvp: false,
                 _hudEditMode?.IsActive == true,
                 controlsLayout))
         {
@@ -1024,25 +1109,45 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
         var active = IsHotkeyActive(item.Key);
         // 置灰取"现在能不能按"（多充能还有层时不灰）；CD 数字另取"下一层倒计时"，维持原有显示语义。
         // 两条读数都先扣掉 GCD，避免公共复唱让整排技能在每次 GCD 中误灰。
-        var cooldownMs = item.ActionId == 0
-            ? 0f
-            : NormalizeRemainingCooldownMs(_action.GetCooldownMs(item.ActionId), remainingGcdMs);
-        var coolingDown = IsCoolingDown(cooldownMs);
-        // 除独立冷却外，动作未解锁、等级不足或使用条件不满足也压暗；动作 0 的纯文字/物品图标不参与该判定。
-        // 已处于冷却或用户停用该热键时跳过原生动作状态查询；等级不足时先短路，不再查动作使用条件。
-        var actionUnavailable = !coolingDown && enabled && item.ActionId != 0
-            && IsHotkeyActionUnavailable(_action, item.ActionId, item.TargetCompatibility, item.CustomTargetKind);
+        // 通过单次批采样复用同一次 ActionManager 指针与调整后 ID。
+        float cooldownMs;
+        float displayMs;
+        bool coolingDown;
+        bool actionUnavailable;
+        if (item.ActionId == 0)
+        {
+            cooldownMs = 0f;
+            displayMs = 0f;
+            coolingDown = false;
+            actionUnavailable = false;
+        }
+        else
+        {
+            var checkKind = ConditionCheckFor(item.TargetCompatibility, item.CustomTargetKind);
+            var sampled = _action.SampleHotkeyUiState(
+                item.ActionId,
+                checkActionChange: false,
+                includeConditionChecks: enabled,
+                targetSelfForConditions: checkKind == HotkeyConditionCheck.SelfTarget);
+            cooldownMs = NormalizeRemainingCooldownMs(sampled.CooldownMs, remainingGcdMs);
+            coolingDown = IsCoolingDown(cooldownMs);
+            actionUnavailable = !coolingDown && enabled && (
+                !sampled.IsLevelEnough
+                || checkKind switch
+                {
+                    HotkeyConditionCheck.TargetAgnostic => !(sampled.IsUnlocked && sampled.IsResourceSufficient),
+                    _ => !sampled.AreConditionsMet,
+                });
+            displayMs = float.IsFinite(sampled.NextChargeMs) && sampled.NextChargeMs > 0f
+                ? NormalizeRemainingCooldownMs(sampled.NextChargeMs, remainingGcdMs)
+                : cooldownMs;
+        }
         var unavailable = IsHotkeyIconUnavailable(coolingDown, actionUnavailable);
         var result = _skin.Draw(item.ButtonId, cell, icon, label, HotkeyFormatter.FormatCompact(chord), enabled, active,
             troubled: false, unavailable: unavailable, clickBlocked: IsClickBlockedByCooldown(cooldownMs),
             allowFrameOverflow: true);
         if (icon is not null)
-        {
-            var displayMs = item.ActionId == 0
-                ? 0f
-                : ReadDisplayCooldownMs(item.ActionId, cooldownMs, remainingGcdMs);
             DrawHotkeyStatus(item, result.IconMin, result.IconMax, iconSize, displayMs);
-        }
 
         if (result.Pressed)
             TryInvokeHotkey(session, item);
@@ -1062,15 +1167,6 @@ public sealed class RotationOverlayRenderer : IFrameworkUpdate, IUiOverlayRender
     // 冷却中点击：短冷却保留预输入（命令可进 3 秒窗口排队），长冷却阻断避免误触；不可读（+∞）与已就绪不阻断。
     internal static bool IsClickBlockedByCooldown(float cooldownMs)
         => float.IsFinite(cooldownMs) && cooldownMs > CooldownClickQueueMs;
-
-    // CD 数字沿用旧语义：先问"再攒一层要多久"，读不到才回退到"现在能不能按"。
-    private float ReadDisplayCooldownMs(uint actionId, float normalizedCooldownMs, float remainingGcdMs)
-    {
-        var nextChargeMs = _action.GetNextChargeMs(actionId);
-        if (!float.IsFinite(nextChargeMs) || nextChargeMs <= 0f)
-            return normalizedCooldownMs;
-        return NormalizeRemainingCooldownMs(nextChargeMs, remainingGcdMs);
-    }
 
     // 与 GCD 剩余重合的读数只是公共复唱，不算技能独立冷却；不可读（+∞）保持原值由 IsCoolingDown 过滤。
     internal static float NormalizeRemainingCooldownMs(float remainingMs, float remainingGcdMs)

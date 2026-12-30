@@ -4,6 +4,7 @@ using System.Runtime.Loader;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.CombatRoutine.Ui;
 using AEAssist4.Config;
+using AEAssist4.ContentPacks;
 using AEAssist4.Jobs;
 using AEAssist4.Jobs.BlackMage;
 using AEAssist4.Simulation;
@@ -71,19 +72,18 @@ public sealed class BlackMageTurretAndTimelineP2Tests
         using var core = CoreEntry.Initialize(services, overrides =>
         {
             SimulatorEnvironment.Apply(overrides, world);
+            overrides.AddSingleton(TimelinePackTestFixture.CreateLayout(directory.Path));
             overrides.AddSingleton<ICombatHotkeyInput>(new HeadlessHotkeyInput());
         });
 
-        string? encountersDir = null;
+        string? encounterPath = null;
         string? jobDir = null;
-        string? scriptsDir = null;
         try
         {
-            encountersDir = Path.Combine(App.TimelinesDirectory, "encounters", "default");
-            jobDir = Path.Combine(App.TimelinesDirectory, "jobs", "default", "ai.blm");
-            scriptsDir = Path.Combine(jobDir, "scripts");
-            Directory.CreateDirectory(encountersDir);
-            Directory.CreateDirectory(scriptsDir);
+            encounterPath = TimelinePackTestFixture.DutyEncounterPath(directory.Path, "blm-p2-e2e");
+            jobDir = TimelinePackTestFixture.DutyJobDirectory(directory.Path, "blm-p2-e2e", "ai.blm");
+            Directory.CreateDirectory(Path.GetDirectoryName(encounterPath)!);
+            Directory.CreateDirectory(jobDir);
 
             const string scriptSource = """
                 using AEAssist4.CombatRoutine.Contracts;
@@ -182,7 +182,7 @@ public sealed class BlackMageTurretAndTimelineP2Tests
                 }
                 """;
 
-            File.WriteAllText(Path.Combine(scriptsDir, "BlmP2CommandsAndFactsHook.cs"), scriptSource);
+            File.WriteAllText(Path.Combine(jobDir, "BlmP2CommandsAndFactsHook.cs"), scriptSource);
 
             var encSchedule = new TimelineSchedule(
                 60_000,
@@ -194,7 +194,7 @@ public sealed class BlackMageTurretAndTimelineP2Tests
                 new TimelinePhaseGraph("p1", [new TimelinePhase("p1", "Phase 1", null, [], [], [], [])]));
             var encJson = MultiLogPhaseAnalyzer.SerializeEncounterJson(
                 new EncounterGenerationResult("blm-p2-e2e", "blm-p2-e2e", 1, 1, 1, 1, "7.5", encSchedule, [], []));
-            File.WriteAllText(Path.Combine(encountersDir, "blm-p2-e2e.encounter.json"), encJson);
+            File.WriteAllText(encounterPath, encJson);
 
             var jobDoc = new JobTimelineDocument
             {
@@ -205,9 +205,11 @@ public sealed class BlackMageTurretAndTimelineP2Tests
                 Title = "BLM P2 E2E",
                 EncounterId = "blm-p2-e2e",
                 EncounterHash = TimelineScheduleHash.Of(encSchedule),
-                Scripts = ["scripts/BlmP2CommandsAndFactsHook.cs"],
+                Scripts = ["BlmP2CommandsAndFactsHook.cs"],
             };
             File.WriteAllText(Path.Combine(jobDir, "blm-p2-e2e.job.json"), JobTimelineSerializer.Serialize(jobDoc));
+            TimelinePackTestFixture.EnsureIndex(directory.Path);
+            App.Resolve<IContentPackRuntime>().Refresh();
 
             var config = App.Resolve<Configuration>();
             config.Probe.Enabled = false;
@@ -219,7 +221,7 @@ public sealed class BlackMageTurretAndTimelineP2Tests
             Assert.True(manager.SelectRotationByKey(RotationKey));
 
             var combat = App.Resolve<ICombatRoutineService>();
-            combat.SelectTimeline("blm-p2-e2e.job");
+            combat.SelectTimeline("blm-p2-e2e");
             world.SetEncounter(world.Encounter with { InCombat = true, CombatElapsedMs = 0 });
             combat.IsEnabled = true;
 
@@ -237,12 +239,13 @@ public sealed class BlackMageTurretAndTimelineP2Tests
         }
         finally
         {
-            if (encountersDir is not null)
-                TryDeleteFile(Path.Combine(encountersDir, "blm-p2-e2e.encounter.json"));
+            if (encounterPath is not null)
+                TryDeleteFile(encounterPath);
             if (jobDir is not null)
+            {
                 TryDeleteFile(Path.Combine(jobDir, "blm-p2-e2e.job.json"));
-            if (scriptsDir is not null)
-                TryDeleteFile(Path.Combine(scriptsDir, "BlmP2CommandsAndFactsHook.cs"));
+                TryDeleteFile(Path.Combine(jobDir, "BlmP2CommandsAndFactsHook.cs"));
+            }
             core.Dispose();
         }
     }
@@ -658,8 +661,7 @@ public sealed class BlackMageTurretAndTimelineP2Tests
             false, false, null, null, true, false, false, true, 100_000, 100_000, 10_000, 10_000, null));
         harness.Statuses.Clear();
         harness.Statuses.AddRange(statuses);
-        harness.ConfigureActions(BlackMageActions.Catalog.Entries.Select(static e =>
-            new ActionSamplerEntry(e.Key, e.CanonicalId, (byte)e.Kind, (byte)e.TargetCompatibility, e.RequiresReplacementResolution)).ToArray());
+        harness.ConfigureActions(BlackMageActions.Catalog.Entries.Select(ActionSamplerEntry.FromCatalogEntry).ToArray());
 
         CombatFrame captured = default;
         Assert.True(harness.Publish(frame => captured = frame));

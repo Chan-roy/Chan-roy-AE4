@@ -7,7 +7,8 @@ import re
 
 
 TOOLS = Path(__file__).resolve().parent
-BASE = TOOLS.parent / '_baseline' / 'encounters'
+REPO_ROOT = TOOLS.parents[3]
+BASE = REPO_ROOT / 'data' / 'packs' / '_official' / 'duties'
 DECODER = json.JSONDecoder()
 SPACE = re.compile(r'[ \t\r\n]*')
 
@@ -214,7 +215,7 @@ def main():
         overrides = json.loads(args.overrides.read_bytes())
         paths = args.encounter
         if paths is None:
-            paths = sorted(args.encounters_dir.glob('*/*.encounter.json'))
+            paths = sorted(args.encounters_dir.glob('*/timeline/encounter.json'))
         loaded = set()
         for path in paths:
             raw = path.read_bytes()

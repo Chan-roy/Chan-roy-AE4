@@ -6,7 +6,8 @@ param(
     [string]$AcrDir = "",
     [switch]$Zip,
     [switch]$SkipCapabilityExport,
-    [switch]$SkipSmoke
+    [switch]$SkipSmoke,
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -37,20 +38,63 @@ if (-not (Test-Path (Join-Path $ValidatorOut "AEAssist4.Timeline.Validator.dll")
     throw "Timeline.Validator output not found: $ValidatorOut. Build acr/AEAssist.ACR.sln first."
 }
 
-if (Test-Path $OutDir) {
+if ($Force -and (Test-Path -LiteralPath $OutDir)) {
     Remove-Item -Recurse -Force $OutDir
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+$OutDirFull = (Resolve-Path -LiteralPath $OutDir).Path.TrimEnd('\', '/')
+$ExpectedRelPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+function Copy-FileIfChanged {
+    param(
+        [Parameter(Mandatory)][System.IO.FileInfo]$Source,
+        [Parameter(Mandatory)][string]$DestinationPath
+    )
+    if (Test-Path -LiteralPath $DestinationPath) {
+        $dstInfo = [System.IO.FileInfo]::new($DestinationPath)
+        if ($dstInfo.Length -eq $Source.Length -and $dstInfo.LastWriteTimeUtc -eq $Source.LastWriteTimeUtc) {
+            return
+        }
+    } else {
+        $targetDir = Split-Path -Parent $DestinationPath
+        if (-not (Test-Path -LiteralPath $targetDir)) {
+            [void][System.IO.Directory]::CreateDirectory($targetDir)
+        }
+    }
+    [System.IO.File]::Copy($Source.FullName, $DestinationPath, $true)
+}
+
+function Copy-DirIfChanged {
+    param(
+        [Parameter(Mandatory)][string]$SourceDir,
+        [Parameter(Mandatory)][string]$DestDir
+    )
+    $srcFull = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\', '/')
+    Get-ChildItem -LiteralPath $srcFull -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring($srcFull.Length).TrimStart('\', '/')
+        $targetPath = Join-Path $DestDir $rel
+        $outRel = $targetPath.Substring($OutDirFull.Length).TrimStart('\', '/') -replace '\\', '/'
+        [void]$ExpectedRelPaths.Add($outRel)
+        Copy-FileIfChanged -Source $_ -DestinationPath $targetPath
+    }
+}
+
 # 1. Copy user-facing skills, installer scripts, & Python visualization scripts.
 Get-ChildItem -Path $SkillsSrc -Directory -Filter "aeassist4-*" | ForEach-Object {
-    Copy-Item -Path $_.FullName -Destination $OutDir -Recurse -Force
+    Copy-DirIfChanged -SourceDir $_.FullName -DestDir (Join-Path $OutDir $_.Name)
 }
-Copy-Item -Path (Join-Path $SkillsSrc "scripts") -Destination $OutDir -Recurse -Force
-Copy-Item -Path (Join-Path $SkillsSrc "timeline-bundle.README.md") -Destination (Join-Path $OutDir "README.md") -Force
-Copy-Item -Path (Join-Path $SkillsSrc "install-skills.ps1") -Destination (Join-Path $OutDir "install-skills.ps1") -Force
-Copy-Item -Path (Join-Path $SkillsSrc "install-skills.bat") -Destination (Join-Path $OutDir "install-skills.bat") -Force
-Copy-Item -Path (Join-Path $SkillsSrc "open-studio.bat") -Destination (Join-Path $OutDir "open-studio.bat") -Force
+Copy-DirIfChanged -SourceDir (Join-Path $SkillsSrc "scripts") -DestDir (Join-Path $OutDir "scripts")
+foreach ($docMap in @(
+    @{ Src = "timeline-bundle.README.md"; Dst = "README.md" },
+    @{ Src = "install-skills.ps1"; Dst = "install-skills.ps1" },
+    @{ Src = "install-skills.bat"; Dst = "install-skills.bat" },
+    @{ Src = "open-studio.bat"; Dst = "open-studio.bat" }
+)) {
+    $srcFile = Get-Item -LiteralPath (Join-Path $SkillsSrc $docMap.Src)
+    [void]$ExpectedRelPaths.Add($docMap.Dst)
+    Copy-FileIfChanged -Source $srcFile -DestinationPath (Join-Path $OutDir $docMap.Dst)
+}
 
 # 2. Copy runtime Timeline.Validator CLI into cli/ (runtime files + whitelisted data dirs only).
 #    下面这些程序集在宿主 csproj 里是 Private=false 的「游戏内由 Dalamud 共享加载」引用，
@@ -85,13 +129,18 @@ $CliDest = Join-Path $OutDir "cli"
 New-Item -ItemType Directory -Force -Path $CliDest | Out-Null
 Get-ChildItem -Path $ValidatorOut -File |
     Where-Object { $_.Extension -notin @(".pdb", ".xml") -and $_.Name -notin $CliDroppedAssemblies } |
-    Copy-Item -Destination $CliDest -Force
+    ForEach-Object {
+        $targetPath = Join-Path $CliDest $_.Name
+        $outRel = $targetPath.Substring($OutDirFull.Length).TrimStart('\', '/') -replace '\\', '/'
+        [void]$ExpectedRelPaths.Add($outRel)
+        Copy-FileIfChanged -Source $_ -DestinationPath $targetPath
+    }
 # 只带走运行期真正读取的数据目录：job-profiles 由 generate-job 从 cli/ 或 bundle 根读取；
 # zh-Hans/（Roslyn 卫星资源，Roslyn 已共享）不复制。
 foreach ($cliDataDir in @("job-profiles")) {
     $src = Join-Path $ValidatorOut $cliDataDir
     if (Test-Path $src) {
-        Copy-Item -Path $src -Destination $CliDest -Recurse -Force
+        Copy-DirIfChanged -SourceDir $src -DestDir (Join-Path $CliDest $cliDataDir)
     }
 }
 
@@ -99,17 +148,58 @@ foreach ($cliDataDir in @("job-profiles")) {
 $ProfilesDest = Join-Path $OutDir "job-profiles"
 New-Item -ItemType Directory -Force -Path $ProfilesDest | Out-Null
 if (Test-Path $ProfilesSrc) {
-    Copy-Item -Path (Join-Path $ProfilesSrc "*.json") -Destination $ProfilesDest -Force
+    Get-ChildItem -Path $ProfilesSrc -File -Filter "*.json" | ForEach-Object {
+        $targetPath = Join-Path $ProfilesDest $_.Name
+        $outRel = $targetPath.Substring($OutDirFull.Length).TrimStart('\', '/') -replace '\\', '/'
+        [void]$ExpectedRelPaths.Add($outRel)
+        Copy-FileIfChanged -Source $_ -DestinationPath $targetPath
+    }
 }
 
-# 4. Export ACR capability manifests into capabilities/.
+# Prune stale files outside capabilities/ when running incrementally.
+if (-not $Force) {
+    Get-ChildItem -LiteralPath $OutDirFull -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+        $outRel = $_.FullName.Substring($OutDirFull.Length).TrimStart('\', '/') -replace '\\', '/'
+        if ($outRel.StartsWith("capabilities/", [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        if (-not $ExpectedRelPaths.Contains($outRel)) {
+            Remove-Item -LiteralPath $_.FullName -Force
+        }
+    }
+}
+
+# 4. Export ACR capability manifests into capabilities/ (skip when inputs match cached stamp).
 $CapsDest = Join-Path $OutDir "capabilities"
 New-Item -ItemType Directory -Force -Path $CapsDest | Out-Null
 if (-not $SkipCapabilityExport -and (Test-Path $AcrDir)) {
     $CliDll = Join-Path $CliDest "AEAssist4.Timeline.Validator.dll"
-    & dotnet $CliDll export-capabilities --acr-dir $AcrDir --out-dir $CapsDest
-    if ($LASTEXITCODE -ne 0) {
-        throw "export-capabilities failed with exit code $LASTEXITCODE"
+    $CapsStampPath = Join-Path $CapsDest ".stamp"
+    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $sb = New-Object System.Text.StringBuilder
+        Get-ChildItem -LiteralPath $CliDest -File -Filter "*.dll" | Sort-Object Name | ForEach-Object {
+            [void]$sb.AppendLine("cli/$($_.Name)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)")
+        }
+        Get-ChildItem -LiteralPath $AcrDir -Directory | Sort-Object Name | ForEach-Object {
+            $acrDll = Join-Path $_.FullName "$($_.Name).dll"
+            if (Test-Path -LiteralPath $acrDll) {
+                $acrInfo = Get-Item -LiteralPath $acrDll
+                [void]$sb.AppendLine("$($_.Name)|$($acrInfo.Length)|$($acrInfo.LastWriteTimeUtc.Ticks)")
+            }
+        }
+        $capsHash = ([System.BitConverter]::ToString($Sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($sb.ToString()))) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $Sha256.Dispose()
+    }
+    $existingCapsStamp = if (Test-Path -LiteralPath $CapsStampPath) { (Get-Content -LiteralPath $CapsStampPath -Raw -Encoding UTF8).Trim() } else { "" }
+    $existingCapsCount = @(Get-ChildItem -LiteralPath $CapsDest -File -Filter "*.json" -ErrorAction SilentlyContinue).Count
+    if (-not $Force -and $existingCapsStamp -eq $capsHash -and $existingCapsCount -gt 0) {
+        Write-Host "OK   capabilities unchanged (skipped export-capabilities)"
+    } else {
+        & dotnet $CliDll export-capabilities --acr-dir $AcrDir --out-dir $CapsDest
+        if ($LASTEXITCODE -ne 0) {
+            throw "export-capabilities failed with exit code $LASTEXITCODE"
+        }
+        [System.IO.File]::WriteAllText($CapsStampPath, $capsHash + "`n", [System.Text.UTF8Encoding]::new($false))
     }
 }
 
@@ -127,10 +217,10 @@ function Invoke-CliBundleSmoke {
     )
 
     $CliDll = Join-Path $CliDir "AEAssist4.Timeline.Validator.dll"
-    $UwuEnc = Join-Path $RepoRoot "acr\config\timelines\_baseline\encounters\ultimate\uwu.encounter.json"
-    $UwuJob = Join-Path $RepoRoot "acr\config\timelines\_baseline\jobs\ultimate\ai.bard\uwu.job.json"
-    $M10sEnc = Join-Path $RepoRoot "acr\config\timelines\_baseline\encounters\savage\m10s.encounter.json"
-    $M10sJob = Join-Path $RepoRoot "acr\config\timelines\_baseline\jobs\savage\ai.mch\m10s.job.json"
+    $UwuEnc = Join-Path $RepoRoot "data\packs\_official\duties\uwu\timeline\encounter.json"
+    $UwuJob = Join-Path $RepoRoot "data\packs\_official\duties\uwu\timeline\jobs\ai.bard\uwu.job.json"
+    $M10sEnc = Join-Path $RepoRoot "data\packs\_official\duties\m10s\timeline\encounter.json"
+    $M10sJob = Join-Path $RepoRoot "data\packs\_official\duties\m10s\timeline\jobs\ai.mch\m10s.job.json"
 
     $Encounter = $null
     $Job = $null
@@ -154,21 +244,32 @@ function Invoke-CliBundleSmoke {
     }
 
     try {
+        # 基准文件缺失必须硬失败：旧 v4 作者产物（encounter/job 轴）是打包 smoke 的回读样本，
+        # 缺失时不能仅告警跳过而让打包误判通过。
         if ($null -eq $Encounter -or $null -eq $Job) {
-            Write-Warning "SKIP CLI smoke: baseline encounter/job not found under acr\config\timelines\_baseline."
-        } else {
-            & dotnet $CliDll parse-job --encounter $Encounter --job $Job --capabilities $CapabilitiesDir --acr-dir $AcrDir | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                throw "CLI smoke failed: parse-job exited with $LASTEXITCODE"
-            }
+            throw "CLI smoke failed: baseline encounter/job not found under data\packs\_official\duties (expected uwu or m10s timeline encounter/job axis). Packaging smoke cannot pass unverified."
+        }
+        & dotnet $CliDll parse-job --encounter $Encounter --job $Job --capabilities $CapabilitiesDir --acr-dir $AcrDir | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "CLI smoke failed: parse-job exited with $LASTEXITCODE"
+        }
 
-            # L1-L5 with --acr-dir: only this path activates the ACR and the L5 simulation, which is what
-            # implicitly pulls Dalamud/FFXIVClientStructs. Without --acr-dir L5 silently skips and a broken
-            # bundle would still pass.
-            & dotnet $CliDll validate --level=all --encounter $Encounter --job $Job --capabilities $CapabilitiesDir --acr-dir $AcrDir
-            if ($LASTEXITCODE -ne 0) {
-                throw "CLI smoke failed: validate L1-L5 exited with $LASTEXITCODE"
-            }
+        # L1-L5 with --acr-dir: only this path activates the ACR and the L5 simulation, which is what
+        # implicitly pulls Dalamud/FFXIVClientStructs. Without --acr-dir L5 silently skips and a broken
+        # bundle would still pass.
+        & dotnet $CliDll validate --level=all --encounter $Encounter --job $Job --capabilities $CapabilitiesDir --acr-dir $AcrDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "CLI smoke failed: validate L1-L5 exited with $LASTEXITCODE"
+        }
+
+        # 内容包索引 smoke（只读）：校验 pack.json 的 bundle 索引/预报/轴分层绑定；索引缺失必须硬失败。
+        $PackDir = Join-Path $RepoRoot "data\packs\_official"
+        if (-not (Test-Path -LiteralPath (Join-Path $PackDir "pack.json"))) {
+            throw "CLI smoke failed: content pack index not found at '$PackDir\pack.json'. Index/forecast/old-axis binding smoke cannot be skipped."
+        }
+        & dotnet $CliDll validate --level=all --pack $PackDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "CLI smoke failed: validate --level=all --pack exited with $LASTEXITCODE"
         }
 
         $AcrPackage = Get-ChildItem -Path $AcrDir -Directory |
@@ -182,10 +283,14 @@ function Invoke-CliBundleSmoke {
         }
 
         # Studio is the GUI entry users launch from the plugin; if its dependencies are missing the
-        # HTTP listener never comes up.
+        # HTTP listener never comes up. Full migration: Timeline Studio discovers/saves packs via
+        # --packs-dir (user writable Packs root) + --bundled-packs-dir (bundled/read-only Packs root).
         $Port = Get-Random -Minimum 53100 -Maximum 53900
+        $SmokePacksRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ae4-skills-packs-" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $SmokePacksRoot | Out-Null
+        $BundledPacksRoot = Join-Path $RepoRoot "data\packs"
         $StudioProcess = Start-Process -FilePath "dotnet" `
-            -ArgumentList @("`"$CliDll`"", "studio", "--no-open", "--port", "$Port") `
+            -ArgumentList @("`"$CliDll`"", "studio", "--no-open", "--port", "$Port", "--packs-dir", "`"$SmokePacksRoot`"", "--bundled-packs-dir", "`"$BundledPacksRoot`"") `
             -PassThru -WindowStyle Hidden
         try {
             $Ready = $false
@@ -208,9 +313,12 @@ function Invoke-CliBundleSmoke {
             if (-not $StudioProcess.HasExited) {
                 Stop-Process -Id $StudioProcess.Id -Force -ErrorAction SilentlyContinue
             }
+            if (Test-Path -LiteralPath $SmokePacksRoot) {
+                Remove-Item -LiteralPath $SmokePacksRoot -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
 
-        Write-Host "OK   CLI smoke: parse-job + L1-L5 + verify-acr + studio"
+        Write-Host "OK   CLI smoke: parse-job + L1-L5 (pack timeline baseline) + validate --pack (bundle index/forecast/axes) + verify-acr + studio"
     } finally {
         if ($null -ne $TempSmokeDir -and (Test-Path $TempSmokeDir)) {
             Remove-Item -Recurse -Force $TempSmokeDir -ErrorAction SilentlyContinue

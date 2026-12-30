@@ -14,7 +14,7 @@ public readonly struct EncounterActor
     public uint BattleNpcNameId { get; init; }
     /// <summary>阵营分类。</summary>
     public CombatEntityCategory Category { get; init; }
-    /// <summary>三维世界坐标（雅尔姆）。</summary>
+    /// <summary>三维世界坐标（yalms）。</summary>
     public Vector3 PositionYalms { get; init; }
     /// <summary>XZ 平面二维坐标。</summary>
     public Vector2 PosXZ => new(PositionYalms.X, PositionYalms.Z);
@@ -56,6 +56,8 @@ public readonly struct EncounterActor
     public bool IsCastInterruptible { get; init; }
     /// <summary>是否为玩家角色。</summary>
     public bool IsPlayer { get; init; }
+    /// <summary>是否为本地玩家本人（区别于同队/同区其他玩家角色）。</summary>
+    public bool IsLocalPlayer { get; init; }
     /// <summary>是否为亲信/辅助 NPC。</summary>
     public bool IsNpcBuddy { get; init; }
     /// <summary>职业职能。</summary>
@@ -164,6 +166,7 @@ public readonly struct EncounterActor
             CastLocationXZ = new Vector2(pos.X, pos.Z),
             CastRotationRad = player.FacingRadians ?? 0f,
             IsPlayer = true,
+            IsLocalPlayer = player.ObjectId != 0,
             Role = player.Role ?? JobRole.None,
             PartyPosition = player.PartyPosition,
             PartySlot = partySlot

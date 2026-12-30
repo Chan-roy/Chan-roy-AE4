@@ -20,7 +20,7 @@ public readonly struct TacticalSolveFrameOutput
     public int FutureHazardCount { get; init; }
     /// <summary>最终合并了求解器/实时护栏定向弹跳垫锁向后的有效锁向弧度。</summary>
     public float? EffectiveLockedFacingRad { get; init; }
-    /// <summary>本帧求解器收敛后实际体现的有效额外安全余量（雅尔姆，供诊断与回归观测）。</summary>
+    /// <summary>本帧求解器收敛后实际体现的有效额外安全余量（yalms，供诊断与回归观测）。</summary>
     public float EffectiveExtraClearanceYalms { get; init; }
 }
 
@@ -103,7 +103,7 @@ public sealed class TacticalPlannerRuntime : IDisposable
     /// <summary>最近一帧实时护栏决策快照。</summary>
     public RealtimeGuardDecision LastGuardDecision => _solveDispatcher.LastGuardDecision;
 
-    /// <summary>最近一帧动态收敛后体现的有效额外安全余量（雅尔姆）。</summary>
+    /// <summary>最近一帧动态收敛后体现的有效额外安全余量（yalms）。</summary>
     public float LastEffectiveExtraClearanceYalms { get; private set; }
 
     /// <summary>累计观测到的非计划吃伤次数。</summary>
@@ -139,7 +139,8 @@ public sealed class TacticalPlannerRuntime : IDisposable
         EncounterPerceptionPipeline perceptionPipeline,
         in PerceptionFrameSnapshot perception,
         CombatObjectiveBuilder objectiveBuilder,
-        in CombatObjectiveFrameOutput objective)
+        in CombatObjectiveFrameOutput objective,
+        bool controlMovement = true)
     {
         var settings = _configuration.Mechanics;
         var sink = perceptionPipeline.Sink;
@@ -167,7 +168,9 @@ public sealed class TacticalPlannerRuntime : IDisposable
             activeHazards,
             playerXZ,
             nowSec,
-            settings.Coop.SafetyMarginYalms);
+            settings.Coop.SafetyMarginYalms,
+            horizonSec: settings.Coop.ToSolverConfig().L0HorizonSafeSec,
+            snapshotCushionSec: settings.Coop.SnapshotCushionSec);
 
         var useChoreographyBranches = sink.ActiveBranchMask == 0 && objective.HasChoreographyBranchRegions;
         var activeBranchMask = useChoreographyBranches ? objective.ChoreographyBranchMask : sink.ActiveBranchMask;
@@ -212,7 +215,9 @@ public sealed class TacticalPlannerRuntime : IDisposable
             affordances: sink.Affordances,
             hardConstraints: objective.HardConstraints,
             combatValue: objective.SolverCombatValue,
-            mobilityOptions: objective.MobilityOptions);
+            mobilityOptions: objective.MobilityOptions,
+            controlMovement: controlMovement,
+            allowDungeonExitIdle: objective.AllowDungeonExitIdle);
 
         // M-08: 无界走廊 L0 解析落点按需经 RollingPatchSampler.ValidateL0LandingPoint 兜底校验（每帧至多 3 次）。
         if (arena.IsUnbounded && _patchSampler is not null && _patchSampler.Patch.HasAnchor)
@@ -231,7 +236,7 @@ public sealed class TacticalPlannerRuntime : IDisposable
                 if (blockedVec.LengthSquared() > 1e-4f)
                     _patchSampler.RecordBlockedDirection(playerXZ, blockedVec, nowSec);
 
-                domain = new WalkableDomain(arena, _patchSampler.Patch, perception.Domain.FloorGrid);
+                domain = new WalkableDomain(arena, _patchSampler.Patch, perception.Domain.FloorGrid, perception.LearnedDeathwall);
                 perceptionPipeline.UpdateLastDomain(in domain);
                 _solveDispatcher.ResetTransientAndInvalidateEpoch();
                 result = _solveDispatcher.SolveFrame(
@@ -374,7 +379,13 @@ public sealed class TacticalPlannerRuntime : IDisposable
             Arena = perception.Arena,
             ActiveHazards = activeHazards,
             ActiveHazardMeta = mergedMeta,
+            ActiveGazes = sink.Gazes,
             EngineOwnedActionIds = sink.EngineOwnedActionIds,
+            KnownRaidwideActionIds = sink.KnownRaidwideActionIds,
+            KnownSpreadActionIds = sink.KnownSpreadActionIds,
+            KnownSpreadOwnerIds = sink.KnownSpreadOwnerIds,
+            RecentAvoidableHazardActionIds = sink.RecentAvoidableHazardActionIds,
+            ExpectedSoakActive = sink.IsExpectedSoakActive(perception.NowSec),
         };
         _unplannedHits.ObserveFrame(in frame, in hitCtx);
 
@@ -390,6 +401,7 @@ public sealed class TacticalPlannerRuntime : IDisposable
                 objective.Choreography,
                 perception.PlayerPos3D,
                 in arena,
+                perception.LearnedDeathwall,
                 perception.Domain.FloorGrid,
                 rawHazards,
                 activeHazards,
@@ -400,7 +412,8 @@ public sealed class TacticalPlannerRuntime : IDisposable
                 perception.NowSec,
                 perception.SafetyMarginYalms,
                 controlMove,
-                perception.HasEncounterEngine);
+                perception.HasEncounterEngine,
+                populateBlockedTiles: settings.Radar.Enabled);
         }
         else
         {
@@ -469,14 +482,13 @@ public sealed class TacticalPlannerRuntime : IDisposable
         for (var i = 0; i < existing.Length; i++)
         {
             ref readonly var e = ref existing[i];
-            if (e.Kind != candidate.Kind)
+            if (MathF.Abs(e.StartSec - candidate.StartSec) > 0.15f || !e.HasSameForecastOrientation(in candidate))
                 continue;
-            if (e.Id != 0u && e.Id == candidate.Id && MathF.Abs(e.StartSec - candidate.StartSec) <= 0.15f)
+            if (e.Id != 0u && e.Id == candidate.Id)
                 return true;
             if (Vector2.DistanceSquared(e.Origin, candidate.Origin) <= 0.0225f
                 && MathF.Abs(e.Param1 - candidate.Param1) <= 0.15f
                 && MathF.Abs(e.Param2 - candidate.Param2) <= 0.15f
-                && MathF.Abs(e.StartSec - candidate.StartSec) <= 0.15f
                 && MathF.Abs(e.EndSec - candidate.EndSec) <= 0.15f)
             {
                 return true;
@@ -494,11 +506,19 @@ public sealed class TacticalPlannerRuntime : IDisposable
             _unplannedHits.Reset();
     }
 
+    /// <summary>清空双缓冲雷达快照与可见标记，防止死亡/过场/丢帧期间残留旧 AoE 画面。</summary>
+    public void ClearVisualSnapshot()
+    {
+        _hasRadarSnapshot = false;
+        for (var i = 0; i < _radarBuffers.Length; i++)
+            _radarBuffers[i].Clear();
+    }
+
     /// <summary>停机并释放求解工作区与后台线程。</summary>
     public void StopAndRelease()
     {
         _futureHazardCount = 0;
-        _hasRadarSnapshot = false;
+        ClearVisualSnapshot();
         LastPlayerThoughtSafe = true;
         LastEffectiveExtraClearanceYalms = 0f;
         _unplannedHits.Reset();
@@ -523,6 +543,7 @@ public sealed class TacticalPlannerRuntime : IDisposable
         in PhaseChoreographyEvaluation choreography,
         Vector3 playerPos3D,
         in ArenaBounds arena,
+        in ArenaBounds learnedDeathwall,
         DynamicFloorGrid? floorGrid,
         ReadOnlySpan<HazardPrimitive> rawHazards,
         ReadOnlySpan<HazardPrimitive> resolvedHazards,
@@ -533,17 +554,19 @@ public sealed class TacticalPlannerRuntime : IDisposable
         float nowSec,
         float safetyMargin,
         bool controlMove,
-        bool hasEncounterEngine)
+        bool hasEncounterEngine,
+        bool populateBlockedTiles)
     {
         var playerXZ = new Vector2(playerPos3D.X, playerPos3D.Z);
         var writeIdx = 1 - _readRadarIndex;
         var snap = _radarBuffers[writeIdx];
-        snap.Clear();
+        snap.ClearForReuse();
         snap.NowSec = nowSec;
         snap.SelfPosition = playerXZ;
         snap.SelfY = playerPos3D.Y;
         snap.SelfFacingRad = frame.Player.FacingRadians ?? 0f;
         snap.Arena = arena;
+        snap.LearnedDeathwall = learnedDeathwall;
         snap.NeedsMove = result.NeedsMove;
         snap.PlanNeedsMove = result.PlanNeedsMove;
         snap.MovePermittedNow = result.MovePermittedNow;
@@ -570,6 +593,7 @@ public sealed class TacticalPlannerRuntime : IDisposable
         snap.WaitDurationSec = result.WaitDurationSec;
         snap.IsControlMovementActive = controlMove;
         snap.HasEncounterEngine = hasEncounterEngine;
+        snap.InCombat = frame.Player.InCombat ?? (frame.Encounter.InCombat == true);
         snap.ChoreographyStage = choreography.Stage;
         snap.ChoreographyAnchorXZ = choreography.ResolvedAnchorXZ;
         snap.ChoreographyToleranceYalms = choreography.ToleranceYalms;
@@ -578,13 +602,19 @@ public sealed class TacticalPlannerRuntime : IDisposable
         var writtenHazards = 0;
         for (var i = 0; i < rawHazards.Length && writtenHazards < RadarRenderSnapshot.MaxHazards; i++)
         {
-            if (rawHazards[i].Kind == HazardKind.KnockbackPreImage)
+            ref readonly var raw = ref rawHazards[i];
+            if (raw.Kind == HazardKind.KnockbackPreImage
+                || raw.DangerWeight <= 0f
+                || !float.IsFinite(raw.EndSec)
+                || raw.EndSec <= nowSec)
+            {
                 continue;
+            }
 
             var meta = i < hazardMeta.Length ? hazardMeta[i] : default;
             snap.Hazards[writtenHazards++] = new RadarHazardItem(
-                rawHazards[i],
-                MathF.Max(0f, rawHazards[i].EndSec - nowSec),
+                raw,
+                MathF.Max(0f, raw.EndSec - nowSec),
                 meta.ActionId,
                 meta.RuleId,
                 meta.Source,
@@ -657,7 +687,8 @@ public sealed class TacticalPlannerRuntime : IDisposable
         }
 
         var ec = 0;
-        snap.Entities[ec++] = new RadarEntityItem(playerXZ, snap.SelfFacingRad, 0.5f, false, true, true);
+        // 0 弧度表示正南，朝向缺失时只让雷达图标省略箭头，保留快照原有的默认值。
+        snap.Entities[ec++] = new RadarEntityItem(playerXZ, frame.Player.FacingRadians ?? float.NaN, 0.5f, false, true, true);
         var entities = frame.Entities.Span;
         for (var i = 0; i < entities.Length && ec < RadarRenderSnapshot.MaxEntities; i++)
         {
@@ -678,10 +709,17 @@ public sealed class TacticalPlannerRuntime : IDisposable
         }
 
         snap.EntityCount = ec;
-        if (floorGrid is { HasData: true })
+        if (!populateBlockedTiles || floorGrid is not { HasData: true })
+        {
+            snap.DynamicBlockedCellCount = 0;
+            snap.DynamicFloorCellSizeYalms = DynamicFloorGrid.CellSizeYalms;
+            snap.CachedDynamicFloorTopologyVersion = -1;
+        }
+        else if ((long)snap.CachedDynamicFloorTopologyVersion != floorGrid.TopologyVersion)
         {
             snap.DynamicBlockedCellCount = floorGrid.CopyBlockedCellCenters(snap.DynamicBlockedCells);
             snap.DynamicFloorCellSizeYalms = DynamicFloorGrid.CellSizeYalms;
+            snap.CachedDynamicFloorTopologyVersion = unchecked((int)floorGrid.TopologyVersion);
         }
         _readRadarIndex = writeIdx;
         _hasRadarSnapshot = true;
@@ -706,6 +744,8 @@ public sealed class TacticalPlannerRuntime : IDisposable
         for (var i = 0; i < sourceKnockbacks.Length && filtered < cap; i++)
         {
             ref readonly var kb = ref sourceKnockbacks[i];
+            if (!float.IsFinite(kb.EndSec) || kb.EndSec <= nowSec)
+                continue;
             if (!kb.TargetPartyMask.IsEmpty && !kb.TargetPartyMask.Has(localPlayerSlot))
                 continue;
 

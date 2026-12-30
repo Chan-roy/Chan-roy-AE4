@@ -1,4 +1,5 @@
 using System.Numerics;
+using AEAssist4.Jobs;
 
 namespace AEAssist4.Mechanics;
 
@@ -51,9 +52,9 @@ public readonly struct CombatValueBreakdown
 /// </summary>
 public readonly struct CombatValueField
 {
-    /// <summary>标准近战延伸射程（雅尔姆）。</summary>
+    /// <summary>标准近战延伸射程（yalms）。</summary>
     public const float DefaultMeleeReachYalms = 3.0f;
-    /// <summary>标准远程最大射程（雅尔姆）。</summary>
+    /// <summary>标准远程最大射程（yalms）。</summary>
     public const float DefaultRangedMaxRangeYalms = 25.0f;
     /// <summary>默认近战出环瞬时断档惩罚（远大于软余量上限，严守零 DPS 损失原则）。</summary>
     public const float DefaultMeleeOutOfRangeCliff = 14.0f;
@@ -65,6 +66,20 @@ public readonly struct CombatValueField
     public const float DefaultMaxSoftMarginPenalty = 1.5f;
     /// <summary>默认软预站位最大代价上限（严格低于远程超距 10、近战超距 14 与断读条 22）。</summary>
     public const float DefaultMaxSoftPrePositionCost = 9.0f;
+    /// <summary>默认近战主身位基础权重（足以驱动超大目标圈走位，同时严格受制于近战攻击环与硬约束）。</summary>
+    public const float DefaultMeleePositionalWeight = 6.0f;
+    /// <summary>背/侧身位交界角（弧度，精确 ±135°）。</summary>
+    public const float PositionalCornerAngleRad = JobActionPositional.PositionalCornerAngleRad;
+    /// <summary>身位角点安全内缩余量（弧度，约 8° → 背面 ±143° / 侧面 ±127°）。</summary>
+    public const float PositionalAngularInsetRad = JobActionPositional.PositionalAngularInsetRad;
+    /// <summary>危险区避险期间的身位保持迟滞内缩角（弧度，约 3°）：已在合法身位内时禁止因 8° 内缩边缘引发微抖与无谓绕障。</summary>
+    public const float PositionalStayInsetRad = 0.0523599f;
+    /// <summary>平静帧主动跨缝到位后的角空间停步满意内缩角（弧度，约 4.5°）：介于 3° 触发线与 8° 瞄准线之间，到达即稳停。</summary>
+    public const float PositionalSatisfiedHoldInsetRad = 0.0785398f;
+    /// <summary>身位候选角点在安全内缩之上的额外目标冗余（弧度，约 1.7° → 背面 ±144.7° / 侧面 ±125.3°，吸收到达死区）。</summary>
+    public const float PositionalCornerTargetExtraRad = 0.03f;
+    /// <summary>左右 ±135° 拐角切换迟滞角（弧度，约 ±10°），防止背↔侧切换时在 180°/0° 轴线上左右横跳。</summary>
+    public const float PositionalCornerHysteresisRad = 0.17453292f;
 
     /// <summary>未启用的空价值场（保持零初始化向后兼容）。</summary>
     public static CombatValueField None => default;
@@ -80,13 +95,13 @@ public readonly struct CombatValueField
     public Vector2 TargetPositionXZ { get; init; }
     /// <summary>攻击目标朝向弧度（游戏约定 <c>(sin f, cos f)</c>）。</summary>
     public float TargetFacingRad { get; init; }
-    /// <summary>攻击目标目标圈半径（雅尔姆）。</summary>
+    /// <summary>攻击目标目标圈半径（yalms）。</summary>
     public float TargetHitboxRadiusYalms { get; init; }
-    /// <summary>近战额外延伸距离（雅尔姆；&lt;= 0 时取默认 3.0y）。</summary>
+    /// <summary>近战额外延伸距离（yalms；&lt;= 0 时取默认 3.0y）。</summary>
     public float MeleeReachYalms { get; init; }
-    /// <summary>远程/法系最大攻击距离（雅尔姆；&lt;= 0 时取默认 25.0y）。</summary>
+    /// <summary>远程/法系最大攻击距离（yalms；&lt;= 0 时取默认 25.0y）。</summary>
     public float RangedMaxRangeYalms { get; init; }
-    /// <summary>期望最小攻击半径（雅尔姆；避免完全重合目标圆心导致身位抖动）。</summary>
+    /// <summary>期望最小攻击半径（yalms；避免完全重合目标圆心导致身位抖动）。</summary>
     public float MinPreferredRangeYalms { get; init; }
 
     /// <summary>最小移动距离代价权重。</summary>
@@ -102,14 +117,26 @@ public readonly struct CombatValueField
     public bool TargetIsOmnidirectional { get; init; }
     /// <summary>基础身位权重。</summary>
     public float BasePositionalWeight { get; init; }
-    /// <summary>真北可用权重 [0..1]（0 = 无真北充能，强化走身位权重；1 = 真北充能充裕/已激活，大幅降低硬走身位权重）。</summary>
+    /// <summary>主身位代价上限（&gt; 0 时直接封顶，如活跃危险期压至 1.2y 仅作安全落点弱平局偏置）。</summary>
+    public float MaxPositionalCostCap { get; init; }
+    /// <summary>真北可用权重 [0..1]（仅 &gt;= 0.99 兼容旧调用方表示真北已激活；持仓层数不再禁用身位走位）。</summary>
     public float TrueNorthAvailableWeight { get; init; }
+    /// <summary>是否由活跃真北状态或全局真北规划器已承诺开启真北显式抑制身位走位。</summary>
+    public bool TrueNorthSuppressed { get; init; }
+    /// <summary>下一手（Slot[1]）前瞻身位方向（仅当 <see cref="DesiredPositional"/> 为 <see cref="PositionalSide.Any"/> 时用于柔和预站位）。</summary>
+    public PositionalSide SecondaryPositional { get; init; }
+    /// <summary>下一手（Slot[1]）柔和预站位权重（0 表示不启用；自动让位于读条与硬约束）。</summary>
+    public float SecondaryPositionalWeight { get; init; }
+    /// <summary>
+    /// 偏好的 ±135° 身位拐角侧（-1 = 目标左翼 LeftFlank `+127°/+143°` 侧，+1 = 目标右翼 RightFlank `-127°/-143°` 侧，0 = 自动）。
+    /// </summary>
+    public int PreferredCornerSign { get; init; }
 
     /// <summary>玩家当前是否正在硬读条。</summary>
     public bool IsCasting { get; init; }
     /// <summary>当前读条剩余时间（秒）。</summary>
     public float RemainingCastSec { get; init; }
-    /// <summary>不打断读条可滑步覆盖的距离上限（雅尔姆）。</summary>
+    /// <summary>不打断读条可滑步覆盖的距离上限（yalms）。</summary>
     public float SlidecastReachYalms { get; init; }
     /// <summary>被迫打断当前读条的惩罚权重。</summary>
     public float CastInterruptPenalty { get; init; }
@@ -131,7 +158,7 @@ public readonly struct CombatValueField
     /// <summary>Stage +1/+2 Cost-to-Go 前瞻代价权重。</summary>
     public float Stage1CostToGoWeight { get; init; }
 
-    /// <summary>软边缘安全余量阈值（雅尔姆）。</summary>
+    /// <summary>软边缘安全余量阈值（yalms）。</summary>
     public float SoftMarginYalms { get; init; }
     /// <summary>软边缘余量惩罚权重。</summary>
     public float SoftMarginWeight { get; init; }
@@ -154,7 +181,15 @@ public readonly struct CombatValueField
         }
     }
 
-    /// <summary>构造近战战斗输出价值场（自动配置 <c>hitbox + 3y</c> 攻击环与真北耦合身位权重）。</summary>
+    /// <summary>将单字节身位常量（0=无, 1=背, 2=侧）转换为 <see cref="PositionalSide"/>。</summary>
+    public static PositionalSide PositionalSideFromByte(byte side) => side switch
+    {
+        JobActionPositional.Rear => PositionalSide.Rear,
+        JobActionPositional.Flank => PositionalSide.Flank,
+        _ => PositionalSide.Any
+    };
+
+    /// <summary>构造近战战斗输出价值场（自动配置 <c>hitbox + 3y</c> 攻击环、±135° 拐角贴缝身位与 Slot[1] 柔和预站位）。</summary>
     public static CombatValueField CreateMelee(
         Vector2 targetPosXZ,
         float targetHitboxRadiusYalms,
@@ -164,7 +199,11 @@ public readonly struct CombatValueField
         float meleeReachYalms = DefaultMeleeReachYalms,
         bool targetIsOmnidirectional = false,
         float softMarginYalms = 0.75f,
-        SpatialValueZoneSet valueZones = default) => new()
+        SpatialValueZoneSet valueZones = default,
+        bool trueNorthSuppressed = false,
+        PositionalSide secondaryPositional = PositionalSide.Any,
+        float secondaryPositionalWeight = 0f,
+        int preferredCornerSign = 0) => new()
     {
         IsActive = true,
         RangeProfile = CombatRangeProfile.Melee,
@@ -173,14 +212,18 @@ public readonly struct CombatValueField
         TargetFacingRad = targetFacingRad,
         TargetHitboxRadiusYalms = MathF.Max(0f, targetHitboxRadiusYalms),
         MeleeReachYalms = meleeReachYalms > 0f ? meleeReachYalms : DefaultMeleeReachYalms,
-        MinPreferredRangeYalms = desiredPositional == PositionalSide.Any || targetIsOmnidirectional ? 0f : 0.35f,
+        MinPreferredRangeYalms = (desiredPositional == PositionalSide.Any && secondaryPositional == PositionalSide.Any) || targetIsOmnidirectional ? 0f : 0.35f,
         MoveDistanceWeight = 1.0f,
         OutOfRangeSlopeWeight = 4.5f,
         OutOfRangeCliffPenalty = DefaultMeleeOutOfRangeCliff,
         DesiredPositional = desiredPositional,
         TargetIsOmnidirectional = targetIsOmnidirectional,
-        BasePositionalWeight = 2.5f,
+        BasePositionalWeight = DefaultMeleePositionalWeight,
         TrueNorthAvailableWeight = Math.Clamp(trueNorthAvailableWeight, 0f, 1f),
+        TrueNorthSuppressed = trueNorthSuppressed,
+        SecondaryPositional = secondaryPositional,
+        SecondaryPositionalWeight = MathF.Max(0f, secondaryPositionalWeight),
+        PreferredCornerSign = preferredCornerSign < 0 ? -1 : (preferredCornerSign > 0 ? 1 : 0),
         ValueZones = valueZones,
         Stage1CostToGoWeight = 0.85f,
         SoftMarginYalms = MathF.Max(0f, softMarginYalms),
@@ -289,7 +332,10 @@ public readonly struct CombatValueField
         return WithValueZone(in zone);
     }
 
-    /// <summary>计算耦合真北可用状态后的有效身位权重（无真北时增强，有真北充能时显著降低）。</summary>
+    /// <summary>
+    /// 计算有效主身位权重：仅当真北状态已激活或规划器已承诺交出真北（<see cref="TrueNorthSuppressed"/> 或 <see cref="TrueNorthAvailableWeight"/> &gt;= 0.99）时置零，
+    /// 不再因持有真北充能层数而压低走身位权重。
+    /// </summary>
     public float ComputeEffectivePositionalWeight()
     {
         if (!IsActive || !HasCombatTarget || RangeProfile != CombatRangeProfile.Melee
@@ -298,8 +344,29 @@ public readonly struct CombatValueField
             return 0f;
         }
 
+        if (TrueNorthSuppressed)
+            return 0f;
+
         var tn = Math.Clamp(TrueNorthAvailableWeight, 0f, 1f);
-        return BasePositionalWeight * (1.35f - (1.20f * tn));
+        if (tn >= 0.99f)
+            return 0f;
+
+        return BasePositionalWeight * (1.0f - (0.15f * tn));
+    }
+
+    /// <summary>计算 Slot[1] 下一手身位柔和预站位的有效权重（读条或真北抑制时自动置零）。</summary>
+    public float ComputeEffectiveSecondaryPositionalWeight()
+    {
+        if (!IsActive || !HasCombatTarget || RangeProfile != CombatRangeProfile.Melee
+            || TargetIsOmnidirectional || DesiredPositional != PositionalSide.Any
+            || SecondaryPositional == PositionalSide.Any || SecondaryPositionalWeight <= 0f
+            || TrueNorthSuppressed || TrueNorthAvailableWeight >= 0.99f
+            || IsCasting)
+        {
+            return 0f;
+        }
+
+        return Math.Clamp(SecondaryPositionalWeight, 0f, 3.0f);
     }
 
     /// <summary>判断候选点是否处于当前攻击环内。</summary>
@@ -314,9 +381,50 @@ public readonly struct CombatValueField
     public bool DidLeavePrimarySelfAnchor(Vector2 startPos, Vector2 candidate, float nowSec = 0f) =>
         IsActive && ValueZones.DidLeaveAnyPrimarySelfAnchor(startPos, candidate, nowSec);
 
-    /// <summary>判断候选点是否处于期望身位扇区内（无身位要求或全向目标返回 true）。</summary>
+    /// <summary>判断候选点是否处于期望主身位扇区的安全内缩区内（无身位要求或全向目标返回 true）。</summary>
     public bool IsWithinPositionalSector(Vector2 candidate) =>
         ComputePositionalAngleError(candidate) <= 0.01f;
+
+    /// <summary>判断候选点是否处于期望主身位扇区的角空间满意停步带内（4.5° 迟滞内缩）。</summary>
+    public bool IsWithinSatisfiedPositionalSector(Vector2 candidate)
+    {
+        if (!IsActive || !HasCombatTarget || RangeProfile != CombatRangeProfile.Melee
+            || TargetIsOmnidirectional || DesiredPositional == PositionalSide.Any)
+        {
+            return true;
+        }
+
+        return ComputeAngleErrorForSide(candidate, TargetPositionXZ, TargetFacingRad, DesiredPositional, PositionalSatisfiedHoldInsetRad) <= 0.01f;
+    }
+
+    /// <summary>判断候选点是否处于期望主身位扇区的合法保持带内（3° 迟滞内缩，防止危险区避险期间贴 8° 边界反复微抖）。</summary>
+    public bool IsWithinLegalPositionalSector(Vector2 candidate)
+    {
+        if (!IsActive || !HasCombatTarget || RangeProfile != CombatRangeProfile.Melee
+            || TargetIsOmnidirectional || DesiredPositional == PositionalSide.Any)
+        {
+            return true;
+        }
+
+        return ComputeAngleErrorForSide(candidate, TargetPositionXZ, TargetFacingRad, DesiredPositional, PositionalStayInsetRad) <= 0.01f;
+    }
+
+    /// <summary>判断候选点是否处于 Slot[1] 预站位身位扇区的安全内缩区内。</summary>
+    public bool IsWithinSecondaryPositionalSector(Vector2 candidate) =>
+        ComputeSecondaryPositionalAngleError(candidate) <= 0.01f;
+
+    /// <summary>判断候选点是否处于 Slot[1] 预站位身位扇区的合法保持带内（3° 迟滞内缩）。</summary>
+    public bool IsWithinLegalSecondaryPositionalSector(Vector2 candidate)
+    {
+        if (!IsActive || !HasCombatTarget || RangeProfile != CombatRangeProfile.Melee
+            || TargetIsOmnidirectional || DesiredPositional != PositionalSide.Any
+            || SecondaryPositional == PositionalSide.Any)
+        {
+            return true;
+        }
+
+        return ComputeAngleErrorForSide(candidate, TargetPositionXZ, TargetFacingRad, SecondaryPositional, PositionalStayInsetRad) <= 0.01f;
+    }
 
     /// <summary>判断候选点是否误入目标定向格挡/反击扇区。</summary>
     public bool IsInsideDirectionalParry(Vector2 candidate)
@@ -407,14 +515,46 @@ public readonly struct CombatValueField
             }
         }
 
-        // 2. 身位扇区（耦合真北可用权重）
+        // 2. 身位扇区（含 ±8° 安全内缩、Slot[1] 柔和预站位与 ±10° 左右拐角迟滞；严格受制于近战攻击环与动态风险上限）
         var posCost = 0f;
+        var rangeCliffCap = MathF.Max(0f, (OutOfRangeCliffPenalty > 0f ? OutOfRangeCliffPenalty : DefaultMeleeOutOfRangeCliff) - 1.5f);
         var effPosWeight = ComputeEffectivePositionalWeight();
+        var maxPosCost = MaxPositionalCostCap > 0f
+            ? MathF.Min(rangeCliffCap, MaxPositionalCostCap)
+            : MathF.Min(rangeCliffCap, MathF.Max(3.5f, effPosWeight * 2.25f));
+        var effSecPosWeight = ComputeEffectiveSecondaryPositionalWeight();
         if (effPosWeight > 0f)
         {
             var angleErr = ComputePositionalAngleError(candidate);
             if (angleErr > 0.01f)
-                posCost = effPosWeight * (1.2f + angleErr);
+                posCost = MathF.Min(maxPosCost, effPosWeight * (1.1f + (1.25f * angleErr)));
+        }
+        else if (effSecPosWeight > 0f)
+        {
+            var secErr = ComputeSecondaryPositionalAngleError(candidate);
+            if (secErr > 0.01f)
+                posCost = MathF.Min(MaxPositionalCostCap > 0f ? maxPosCost : 4.5f, effSecPosWeight * (0.85f + secErr));
+        }
+
+        if (PreferredCornerSign != 0 && (effPosWeight > 0f || effSecPosWeight > 0f))
+        {
+            var deltaCand = candidate - TargetPositionXZ;
+            if (deltaCand.LengthSquared() > 0.25f)
+            {
+                var relCand = MechanicsMath.AngleDelta(TargetFacingRad, MechanicsMath.FacingFromDirection(deltaCand));
+                if (MathF.Abs(relCand) > 0.035f && MathF.Abs(relCand) < MathF.PI - 0.035f)
+                {
+                    var candCornerSign = relCand > 0f ? -1 : 1;
+                    if (candCornerSign != PreferredCornerSign)
+                    {
+                        var effR = MathF.Min(EffectiveMaxAttackRangeYalms, MathF.Max(2.5f, deltaCand.Length()));
+                        var cornerPen = Math.Clamp(effR * PositionalCornerHysteresisRad, 0.65f, 1.65f);
+                        if (MaxPositionalCostCap > 0f && MaxPositionalCostCap <= 1.5f)
+                            cornerPen = MathF.Min(cornerPen, MaxPositionalCostCap * 0.25f);
+                        posCost += cornerPen;
+                    }
+                }
+            }
         }
 
         // 3. 读条滑步保持 + 多槽空间价值区（自身驻留锚点与友方增益阵并存累加）
@@ -480,7 +620,7 @@ public readonly struct CombatValueField
         };
     }
 
-    /// <summary>计算候选点相对于期望身位扇区的角偏离量（弧度，扇区内返回 0）。</summary>
+    /// <summary>计算候选点相对于期望主身位扇区（含 8° 安全内缩）的角偏离量（弧度，安全区内返回 0）。</summary>
     public float ComputePositionalAngleError(Vector2 candidate)
     {
         if (!IsActive || !HasCombatTarget || RangeProfile != CombatRangeProfile.Melee
@@ -489,25 +629,54 @@ public readonly struct CombatValueField
             return 0f;
         }
 
-        var delta = candidate - TargetPositionXZ;
+        return ComputeAngleErrorForSide(candidate, TargetPositionXZ, TargetFacingRad, DesiredPositional, PositionalAngularInsetRad);
+    }
+
+    /// <summary>计算候选点相对于 Slot[1] 预站位身位扇区（含 8° 安全内缩）的角偏离量（弧度，安全区内返回 0）。</summary>
+    public float ComputeSecondaryPositionalAngleError(Vector2 candidate)
+    {
+        if (!IsActive || !HasCombatTarget || RangeProfile != CombatRangeProfile.Melee
+            || TargetIsOmnidirectional || SecondaryPositional == PositionalSide.Any)
+        {
+            return 0f;
+        }
+
+        return ComputeAngleErrorForSide(candidate, TargetPositionXZ, TargetFacingRad, SecondaryPositional, PositionalAngularInsetRad);
+    }
+
+    internal static float ComputeAngleErrorForSide(
+        Vector2 candidate,
+        Vector2 targetPosXZ,
+        float targetFacingRad,
+        PositionalSide side,
+        float angularInsetRad)
+    {
+        if (side == PositionalSide.Any)
+            return 0f;
+
+        var delta = candidate - targetPosXZ;
         var len = delta.Length();
         if (len < 1e-4f)
             return 0.5f;
 
-        var cosAngle = Math.Clamp(Vector2.Dot(HazardPrimitive.DirectionFromFacing(TargetFacingRad), delta / len), -1f, 1f);
+        var cosAngle = Math.Clamp(Vector2.Dot(HazardPrimitive.DirectionFromFacing(targetFacingRad), delta / len), -1f, 1f);
         var angle = MathF.Acos(cosAngle);
-        const float q = MathF.PI * 0.25f;
-        const float tq = MathF.PI * 0.75f;
-        return DesiredPositional switch
+        const float frontBoundary = MathF.PI * 0.25f;
+        var safeFront = frontBoundary + angularInsetRad;
+        var safeFlankRear = PositionalCornerAngleRad - angularInsetRad;
+        var safeRear = PositionalCornerAngleRad + angularInsetRad;
+        return side switch
         {
-            PositionalSide.Rear => MathF.Max(0f, tq - angle),
-            PositionalSide.Flank => angle < q ? q - angle : (angle > tq ? angle - tq : 0f),
+            PositionalSide.Rear => MathF.Max(0f, safeRear - angle),
+            PositionalSide.Flank => angle < safeFront
+                ? safeFront - angle
+                : (angle > safeFlankRear ? angle - safeFlankRear : 0f),
             _ => 0f
         };
     }
 
-    /// <summary>向候选缓冲发射输出价值场的关键候选点（近战攻击环、身位中心、定向格挡安全侧与空间价值区锚点）。</summary>
-    public int EmitValueCandidates(Vector2 selfPos, Span<Vector2> dest)
+    /// <summary>向候选缓冲发射输出价值场的关键候选点（近战攻击环、±135° 身位安全拐角与备选内弧、定向格挡安全侧与空间价值区锚点）。</summary>
+    public int EmitValueCandidates(Vector2 selfPos, Span<Vector2> dest, float arrivalDeadbandYalms = 0f)
     {
         if (!IsActive || dest.IsEmpty)
             return 0;
@@ -520,24 +689,80 @@ public readonly struct CombatValueField
             var delta = selfPos - TargetPositionXZ;
             var len = delta.Length();
             var dirToSelf = len > 1e-5f ? delta / len : -HazardPrimitive.DirectionFromFacing(TargetFacingRad);
-            var clampedR = Math.Clamp(len, MinPreferredRangeYalms, tightR);
+            var meleeOutOfRange = IsMelee && len > maxR + 0.02f;
+            var targetRingR = tightR;
+            if (meleeOutOfRange)
+            {
+                // 玩家处于近战攻击环外时，将近战环候选向内收进到达死区余量，防止 MovementArbiter 提前停在 3.05y 外缘。
+                var deadband = float.IsFinite(arrivalDeadbandYalms) ? MathF.Max(0f, arrivalDeadbandYalms) : 0f;
+                var tuck = MathF.Max(0.40f, deadband + 0.15f);
+                var minSafeTuckR = MathF.Max(MinPreferredRangeYalms, TargetHitboxRadiusYalms + 0.50f);
+                targetRingR = MathF.Min(tightR, MathF.Max(minSafeTuckR, maxR - tuck));
+            }
+            var clampedR = Math.Clamp(len, MinPreferredRangeYalms, targetRingR);
 
             AddUnique(dest, ref count, TargetPositionXZ + (dirToSelf * clampedR));
 
             if (IsMelee)
             {
-                var fwd = HazardPrimitive.DirectionFromFacing(TargetFacingRad);
-                var right = new Vector2(fwd.Y, -fwd.X);
-                var ringR = MathF.Max(MinPreferredRangeYalms, maxR - 0.15f);
+                var ringR = meleeOutOfRange
+                    ? targetRingR
+                    : MathF.Max(MinPreferredRangeYalms, maxR - 0.15f);
+                var activePosSide = DesiredPositional != PositionalSide.Any ? DesiredPositional : SecondaryPositional;
 
-                if (!TargetIsOmnidirectional && DesiredPositional == PositionalSide.Rear)
+                if (!TargetIsOmnidirectional && activePosSide != PositionalSide.Any)
                 {
-                    AddUnique(dest, ref count, TargetPositionXZ - (fwd * ringR));
-                }
-                else if (!TargetIsOmnidirectional && DesiredPositional == PositionalSide.Flank)
-                {
-                    AddUnique(dest, ref count, TargetPositionXZ + (right * ringR));
-                    AddUnique(dest, ref count, TargetPositionXZ - (right * ringR));
+                    // 首选与 Boss 固定相对半径的规范拐角（消除沿弦移动时的径向内缩漂移），
+                    // 同时补充内环（窄缝/余波步入）、玩家当前舒适近战半径与外环作为切向最短微步与受阻备用档位。
+                    var minCornerR = MathF.Max(MinPreferredRangeYalms, MathF.Min(ringR, 1.0f));
+                    var canonicalR = meleeOutOfRange
+                        ? targetRingR
+                        : Math.Clamp(TargetHitboxRadiusYalms + 0.85f, minCornerR, ringR);
+                    var innerCornerR = Math.Clamp(TargetHitboxRadiusYalms * 0.85f, minCornerR, MathF.Max(minCornerR, canonicalR - 0.55f));
+                    var hasInnerRing = !meleeOutOfRange && MathF.Abs(canonicalR - innerCornerR) > 0.55f;
+                    var preservedR = meleeOutOfRange
+                        ? targetRingR
+                        : Math.Clamp(len, MathF.Max(minCornerR, TargetHitboxRadiusYalms + 0.50f), MathF.Max(minCornerR, ringR - 0.05f));
+                    var primaryCornerR = canonicalR;
+                    var hasPreservedRing = !meleeOutOfRange
+                        && MathF.Abs(preservedR - primaryCornerR) > 0.35f
+                        && (!hasInnerRing || MathF.Abs(preservedR - innerCornerR) > 0.35f);
+                    var hasOuterRing = !meleeOutOfRange
+                        && MathF.Abs(ringR - primaryCornerR) > 0.45f
+                        && (!hasPreservedRing || MathF.Abs(ringR - preservedR) > 0.35f);
+                    const float rearCorner = PositionalCornerAngleRad + PositionalAngularInsetRad + PositionalCornerTargetExtraRad;
+                    const float flankCorner = PositionalCornerAngleRad - PositionalAngularInsetRad - PositionalCornerTargetExtraRad;
+
+                    if (activePosSide == PositionalSide.Rear)
+                    {
+                        EmitPositionalCornerPair(dest, ref count, primaryCornerR, rearCorner);
+                        if (hasOuterRing)
+                            EmitPositionalCornerPair(dest, ref count, ringR, rearCorner);
+                        if (hasInnerRing)
+                            EmitPositionalCornerPair(dest, ref count, innerCornerR, rearCorner);
+                        if (hasPreservedRing)
+                            EmitPositionalCornerPair(dest, ref count, preservedR, rearCorner);
+                        // 拐角被危险或场地墙遮挡时的背面内弧备选（±162° 与 180°）
+                        EmitPositionalCornerPair(dest, ref count, primaryCornerR, MathF.PI * 0.90f);
+                        AddUnique(dest, ref count, TargetPositionXZ + (MechanicsMath.DirectionFromFacing(TargetFacingRad + MathF.PI) * primaryCornerR));
+                        if (hasOuterRing)
+                            AddUnique(dest, ref count, TargetPositionXZ + (MechanicsMath.DirectionFromFacing(TargetFacingRad + MathF.PI) * ringR));
+                    }
+                    else if (activePosSide == PositionalSide.Flank)
+                    {
+                        EmitPositionalCornerPair(dest, ref count, primaryCornerR, flankCorner);
+                        if (hasOuterRing)
+                            EmitPositionalCornerPair(dest, ref count, ringR, flankCorner);
+                        if (hasInnerRing)
+                            EmitPositionalCornerPair(dest, ref count, innerCornerR, flankCorner);
+                        if (hasPreservedRing)
+                            EmitPositionalCornerPair(dest, ref count, preservedR, flankCorner);
+                        // 拐角被危险或场地墙遮挡时的侧面内弧备选（±90° 与 ±60°）
+                        EmitPositionalCornerPair(dest, ref count, primaryCornerR, MathF.PI * 0.50f);
+                        EmitPositionalCornerPair(dest, ref count, primaryCornerR, MathF.PI / 3.0f);
+                        if (hasOuterRing)
+                            EmitPositionalCornerPair(dest, ref count, ringR, MathF.PI * 0.50f);
+                    }
                 }
 
                 for (var k = 0; k < 8 && count < dest.Length; k++)
@@ -588,14 +813,15 @@ public readonly struct CombatValueField
 
                     if (IsMelee && DesiredPositional != PositionalSide.Any && !TargetIsOmnidirectional)
                     {
-                        const float q = MathF.PI * 0.25f;
-                        const float tq = MathF.PI * 0.75f;
+                        const float safeFront = (MathF.PI * 0.25f) + PositionalAngularInsetRad;
+                        const float safeFlankRear = PositionalCornerAngleRad - PositionalAngularInsetRad;
+                        const float safeRear = PositionalCornerAngleRad + PositionalAngularInsetRad;
                         var softAngle = MechanicsMath.FacingFromDirection(dirFromTarget);
                         var rel = MechanicsMath.AngleDelta(TargetFacingRad, softAngle);
                         var clampedRel = DesiredPositional switch
                         {
-                            PositionalSide.Rear => rel >= 0f ? MathF.Max(tq, rel) : MathF.Min(-tq, rel),
-                            PositionalSide.Flank => rel >= 0f ? Math.Clamp(rel, q, tq) : -Math.Clamp(-rel, q, tq),
+                            PositionalSide.Rear => rel >= 0f ? MathF.Max(safeRear, rel) : MathF.Min(-safeRear, rel),
+                            PositionalSide.Flank => rel >= 0f ? Math.Clamp(rel, safeFront, safeFlankRear) : -Math.Clamp(-rel, safeFront, safeFlankRear),
                             _ => rel
                         };
                         AddUnique(dest, ref count, TargetPositionXZ + (MechanicsMath.DirectionFromFacing(TargetFacingRad + clampedRel) * tuckedR));
@@ -650,6 +876,17 @@ public readonly struct CombatValueField
                 var gz = (ComputePositionalAngleError(p + new Vector2(0f, eps)) - ComputePositionalAngleError(p - new Vector2(0f, eps))) / (2f * eps);
                 grad += new Vector2(gx, gz) * effPosW;
             }
+            else
+            {
+                var effSecW = ComputeEffectiveSecondaryPositionalWeight();
+                if (effSecW > 0f && ComputeSecondaryPositionalAngleError(p) > 0.01f)
+                {
+                    const float eps = 0.02f;
+                    var gx = (ComputeSecondaryPositionalAngleError(p + new Vector2(eps, 0f)) - ComputeSecondaryPositionalAngleError(p - new Vector2(eps, 0f))) / (2f * eps);
+                    var gz = (ComputeSecondaryPositionalAngleError(p + new Vector2(0f, eps)) - ComputeSecondaryPositionalAngleError(p - new Vector2(0f, eps))) / (2f * eps);
+                    grad += new Vector2(gx, gz) * effSecW;
+                }
+            }
         }
 
         grad += ValueZones.ComputeTotalPullGradient(p, nowSec);
@@ -668,6 +905,14 @@ public readonly struct CombatValueField
         }
 
         return grad;
+    }
+
+    private void EmitPositionalCornerPair(Span<Vector2> dest, ref int count, float radius, float absOffsetRad)
+    {
+        // PreferredCornerSign < 0 优先目标左翼（+delta）；> 0 优先目标右翼（-delta）。
+        var firstDelta = PreferredCornerSign > 0 ? -absOffsetRad : absOffsetRad;
+        AddUnique(dest, ref count, TargetPositionXZ + (MechanicsMath.DirectionFromFacing(TargetFacingRad + firstDelta) * radius));
+        AddUnique(dest, ref count, TargetPositionXZ + (MechanicsMath.DirectionFromFacing(TargetFacingRad - firstDelta) * radius));
     }
 
     private static void AddUnique(Span<Vector2> dest, ref int count, Vector2 pt)

@@ -28,7 +28,9 @@ public enum HazardShape : byte
     /// <summary>线段胶囊。</summary>
     Capsule = 6,
     /// <summary>多边形（最多 8 个顶点，保留真实顶点几何而不降级为外接圆）。</summary>
-    Polygon = 7
+    Polygon = 7,
+    /// <summary>弧形胶囊（圆心 + 半径 + 中心朝向 + 半角 + 管道半宽）。</summary>
+    ArcCapsule = 8
 }
 
 /// <summary>危险原语归属确定性层级。</summary>
@@ -55,6 +57,9 @@ public readonly struct HazardSpec
 
     /// <summary>几何形状类别。</summary>
     public HazardShape Shape { get; init; }
+
+    /// <summary>禁止瞬移穿越此几何的时间窗，默认不限制。与危险使用相同的时钟。</summary>
+    public BlinkBarrier BlinkBarrier { get; init; }
 
     /// <summary>归属确定性层级。</summary>
     public HazardCertainty Certainty { get; init; }
@@ -118,6 +123,17 @@ public readonly struct HazardSpec
 
     /// <summary>危险原语的遍历状态免疫/易伤与岛屿作用域条件。</summary>
     public HazardStateCondition StateCondition { get; init; }
+
+    /// <summary>
+    /// 是否抑制 P0 抢占边沿哈希中的 0.5y 连续坐标/速度抖动（仅限移动队友携带型分散/点名圈，禁止用于敌方读条与定向 AoE）。
+    /// </summary>
+    public bool SuppressSpatialPreemptionJitter { get; init; }
+
+    /// <summary>是否反转安全区语义（true = 形状内部安全，形状外部危险）。</summary>
+    public bool IsInvertedSafeZone { get; init; }
+
+    /// <summary>是否仅在击退实际生效时成立（Plan A 防击退或已免疫时自动抑制，确认窗超时自动回退恢复）。</summary>
+    public bool KnockbackDependent { get; init; }
 
     /// <summary>创建圆形危险规约。</summary>
     public static HazardSpec Circle(
@@ -353,11 +369,22 @@ public readonly struct HazardSpec
                 OriginXZ, SecondaryXZ, Param1, StartSec, EndSec, Certainty, OwnerEntityId, Id, DangerWeight,
                 IsMovingOrRotating, LinearVelocity, MotionRefSec),
             HazardShape.Polygon => ToPolygonPrimitive(),
+            HazardShape.ArcCapsule => HazardPrimitive.CreateArcCapsule(
+                OriginXZ, FacingRad, Param1, Param2, Param3, StartSec, EndSec, Certainty, OwnerEntityId, Id, DangerWeight,
+                IsMovingOrRotating, AngularVelocityRadPerSec, MotionRefSec),
             _ => HazardPrimitive.CreateCircle(
                 OriginXZ, Param1, StartSec, EndSec, Certainty, OwnerEntityId, Id, DangerWeight,
                 IsMovingOrRotating, LinearVelocity, MotionRefSec)
         };
-        return StateCondition.HasAnyCondition ? prim with { StateCondition = StateCondition } : prim;
+        if (StateCondition.HasAnyCondition)
+            prim = prim with { StateCondition = StateCondition };
+        if (SuppressSpatialPreemptionJitter)
+            prim = prim with { SuppressSpatialPreemptionJitter = true };
+        if (IsInvertedSafeZone)
+            prim = prim with { IsInvertedSafeZone = true };
+        if (BlinkBarrier.IsDefined)
+            prim = prim with { BlinkBarrier = BlinkBarrier };
+        return prim;
     }
 
     private HazardPrimitive ToPolygonPrimitive()
@@ -384,7 +411,9 @@ public enum ArenaShape : byte
     /// <summary>凸多边形场地（最多 8 顶点）。</summary>
     ConvexPolygon = 3,
     /// <summary>自定义差集场地（外边界减去中心或指定挖空洞）。</summary>
-    CustomDiff = 4
+    CustomDiff = 4,
+    /// <summary>复杂多边形场地（支持多外轮廓、多孔洞、凹多边形与 &gt;8 顶点）。</summary>
+    ComplexPolygon = 5
 }
 
 /// <summary>单个场地挖空洞描述（圆形或可旋转矩形，零堆分配）。</summary>
@@ -392,9 +421,9 @@ public readonly struct ArenaCutout
 {
     /// <summary>挖空洞中心 XZ 坐标。</summary>
     public Vector2 CenterXZ { get; init; }
-    /// <summary>圆形半径或矩形半宽（雅尔姆）。</summary>
+    /// <summary>圆形半径或矩形半宽（yalms）。</summary>
     public float Radius { get; init; }
-    /// <summary>矩形半长（雅尔姆，仅 <see cref="IsRect"/> 为 true 时有效）。</summary>
+    /// <summary>矩形半长（yalms，仅 <see cref="IsRect"/> 为 true 时有效）。</summary>
     public float HalfLength { get; init; }
     /// <summary>矩形旋转弧度。</summary>
     public float RotationRad { get; init; }
@@ -473,6 +502,24 @@ public readonly struct ArenaBoundsSpec
 
     /// <summary>有效多挖空洞数量（0..16）。</summary>
     public byte CutoutCount { get; init; }
+
+    /// <summary>预烘焙复杂多边形场地实例（仅 <see cref="ArenaShape.ComplexPolygon"/> 有效）。</summary>
+    public ComplexPolygonArena? ComplexPolygon { get; init; }
+
+    /// <summary>创建复杂多边形场地规约。</summary>
+    public static ArenaBoundsSpec FromComplexPolygon(
+        ComplexPolygonArena complexPolygon,
+        float edgeInsetYalms = DefaultEdgeInsetYalms)
+    {
+        ArgumentNullException.ThrowIfNull(complexPolygon);
+        return new ArenaBoundsSpec
+        {
+            Shape = ArenaShape.ComplexPolygon,
+            CenterXZ = complexPolygon.Centroid,
+            ComplexPolygon = complexPolygon,
+            PlayerEdgeInsetYalms = MathF.Max(0f, edgeInsetYalms)
+        };
+    }
 
     /// <summary>创建无界场地。</summary>
     public static ArenaBoundsSpec Unbounded() => new() { Shape = ArenaShape.Unbounded };
@@ -601,6 +648,54 @@ public readonly struct ArenaBoundsSpec
         };
     }
 
+    /// <summary>零堆分配比较两份场地边界规约在几何上是否完全等价（含顶点与多挖空洞缓冲）。</summary>
+    public bool GeometricallyEquals(in ArenaBoundsSpec other)
+    {
+        if (Shape != other.Shape
+            || CenterXZ != other.CenterXZ
+            || HalfWidthOrRadius != other.HalfWidthOrRadius
+            || HalfLength != other.HalfLength
+            || RotationRad != other.RotationRad
+            || PlayerEdgeInsetYalms != other.PlayerEdgeInsetYalms
+            || VertexCount != other.VertexCount
+            || CutoutCenterXZ != other.CutoutCenterXZ
+            || CutoutRadiusOrHalfWidth != other.CutoutRadiusOrHalfWidth
+            || CutoutHalfLength != other.CutoutHalfLength
+            || CutoutCount != other.CutoutCount
+            || !ReferenceEquals(ComplexPolygon, other.ComplexPolygon))
+        {
+            return false;
+        }
+
+        var vc = Math.Min(VertexCount, (byte)8);
+        var vA = Vertices;
+        var vB = other.Vertices;
+        for (var i = 0; i < vc; i++)
+        {
+            if (vA[i] != vB[i])
+                return false;
+        }
+
+        var cc = Math.Min(CutoutCount, (byte)MaxCutouts);
+        var cA = Cutouts;
+        var cB = other.Cutouts;
+        for (var i = 0; i < cc; i++)
+        {
+            var a = cA[i];
+            var b = cB[i];
+            if (a.CenterXZ != b.CenterXZ
+                || a.Radius != b.Radius
+                || a.HalfLength != b.HalfLength
+                || a.RotationRad != b.RotationRad
+                || a.IsRect != b.IsRect)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <summary>转换为几何求解器 <see cref="ArenaBounds"/>。</summary>
     public ArenaBounds ToArenaBounds()
     {
@@ -660,6 +755,8 @@ public readonly struct ArenaBoundsSpec
                 ArenaBounds[] singleHole = [hole];
                 return ArenaBounds.CreateComposite(outer, singleHole, PlayerEdgeInsetYalms);
             }
+            case ArenaShape.ComplexPolygon when ComplexPolygon is not null:
+                return ArenaBounds.CreateComplexPolygon(ComplexPolygon, PlayerEdgeInsetYalms);
             default:
                 return ArenaBounds.CreateUnbounded();
         }
@@ -678,7 +775,9 @@ public enum GoalHintKind : byte
     /// <summary>跟随亲信 NPC 参考点。</summary>
     FollowNpc = 3,
     /// <summary>远离某中心或禁区圆。</summary>
-    StayOutside = 4
+    StayOutside = 4,
+    /// <summary>直线分摊走廊（自起点经被点名队友延伸的定向矩形分摊区）。</summary>
+    LineStack = 5
 }
 
 /// <summary>机制层输出的走位目标规约（纯值类型）。</summary>
@@ -690,11 +789,23 @@ public readonly struct GoalHintSpec
     /// <summary>目标 XZ 坐标。</summary>
     public Vector2 TargetXZ { get; init; }
 
-    /// <summary>作用半径（踩塔半径 / 分摊半径 / 远离最小距离）。</summary>
+    /// <summary>直线分摊走廊起点 XZ 坐标（如首领位置；仅 <see cref="GoalHintKind.LineStack"/> 使用）。</summary>
+    public Vector2 OriginXZ { get; init; }
+
+    /// <summary>直线分摊沿射线最大长度（yalms；&lt;= 0 时按起点至目标距离自动推导）。</summary>
+    public float LengthYalms { get; init; }
+
+    /// <summary>直线分摊沿射线最小距离（yalms，避开站入首领中心；&lt;= 0 时默认 1.5y）。</summary>
+    public float MinAlongYalms { get; init; }
+
+    /// <summary>作用半径（踩塔半径 / 分摊半径 / 直线分摊半宽 / 远离最小距离）。</summary>
     public float RadiusYalms { get; init; }
 
     /// <summary>关联实体 ID（如分摊队友或亲信 NPC）。</summary>
     public ulong TargetEntityId { get; init; }
+
+    /// <summary>Single unrestricted circular stack on another party member.</summary>
+    public bool IsPartyStack { get; init; }
 
     /// <summary>受影响小队成员位掩码（默认全员 <see cref="PartyBitMask.All8"/>）。</summary>
     public PartyBitMask TargetPartyMask { get; init; }
@@ -708,7 +819,7 @@ public readonly struct GoalHintSpec
     /// <summary>生效结束时刻（秒）。</summary>
     public float EndSec { get; init; }
 
-    /// <summary>到达死区半径（雅尔姆）。</summary>
+    /// <summary>到达死区半径（yalms）。</summary>
     public float DeadbandYalms { get; init; }
 
     /// <summary>是否为必达硬目标。</summary>
@@ -738,4 +849,7 @@ public readonly struct GoalHintSpec
 
     /// <summary>目标禁止具备的遍历状态位掩码。</summary>
     public TraversalStateMask ForbiddenStateMask { get; init; }
+
+    /// <summary>是否仅在击退实际生效时成立（Plan A 防击退或已免疫时自动抑制，确认窗超时自动回退恢复）。</summary>
+    public bool KnockbackDependent { get; init; }
 }

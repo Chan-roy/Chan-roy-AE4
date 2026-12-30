@@ -2,6 +2,7 @@ using AEAssist4.Config;
 using AEAssist4.Framework.Localization;
 using AEAssist4.Framework.MemApi;
 using AEAssist4.Framework.Modules;
+using AEAssist4.Framework.Windows;
 using AEAssist4.ImGuiEx.Controls;
 using AEAssist4.ImGuiEx.Layout;
 using AEAssist4.ImGuiEx.Primitives;
@@ -40,6 +41,9 @@ internal sealed class TargetSelectorModule : IModule
     private string _cachedDutyCountBadge = string.Empty;
     private int _cachedShownCount = -1;
     private string _cachedShownCountText = string.Empty;
+    private string? _cachedFilterQuery;
+    private uint _cachedFilterTerritoryId = uint.MaxValue;
+    private string? _cachedFilterLang;
 
     private uint _currentTerritoryId;
     private bool _hasActiveDutyRule;
@@ -160,7 +164,7 @@ internal sealed class TargetSelectorModule : IModule
         UiLayout.Divider();
 
         var enabled = settings.Enabled;
-        if (ConfigCheckbox.Draw(App.Loc("target_selector.enabled"), ref enabled)) // 自动选择敌人
+        if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.enabled"), ref enabled)) // 自动选择敌人
         {
             settings.Enabled = enabled;
             _changed = true;
@@ -186,7 +190,7 @@ internal sealed class TargetSelectorModule : IModule
                 UiText.Label(App.Loc("target_selector.section_filters")); // 目标筛选
 
             var prioritizeAttackMarkers = settings.PrioritizeAttackMarkers;
-            if (ConfigCheckbox.Draw(App.Loc("target_selector.prioritize_attack_markers"), ref prioritizeAttackMarkers)) // 优先选中攻击标记目标
+            if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.prioritize_attack_markers"), ref prioritizeAttackMarkers)) // 优先选中攻击标记目标
             {
                 settings.PrioritizeAttackMarkers = prioritizeAttackMarkers;
                 _changed = true;
@@ -194,7 +198,7 @@ internal sealed class TargetSelectorModule : IModule
             UiTooltip.ForLast(App.Loc("target_selector.prioritize_attack_markers_hint")); // 优先选中攻击标记目标说明
 
             var excludeIgnoreMarkers = settings.ExcludeIgnoreMarkedTargets;
-            if (ConfigCheckbox.Draw(App.Loc("target_selector.exclude_ignore_markers"), ref excludeIgnoreMarkers)) // 排除带禁止标记的目标
+            if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.exclude_ignore_markers"), ref excludeIgnoreMarkers)) // 排除带禁止标记的目标
             {
                 settings.ExcludeIgnoreMarkedTargets = excludeIgnoreMarkers;
                 _changed = true;
@@ -202,7 +206,7 @@ internal sealed class TargetSelectorModule : IModule
             UiTooltip.ForLast(App.Loc("target_selector.exclude_ignore_markers_hint")); // 排除带禁止标记的目标说明
 
             var excludeTrainingDummies = settings.ExcludeTrainingDummies;
-            if (ConfigCheckbox.Draw(App.Loc("target_selector.exclude_training_dummies"), ref excludeTrainingDummies)) // 排除训练假人
+            if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.exclude_training_dummies"), ref excludeTrainingDummies)) // 排除训练假人
             {
                 settings.ExcludeTrainingDummies = excludeTrainingDummies;
                 _changed = true;
@@ -210,7 +214,7 @@ internal sealed class TargetSelectorModule : IModule
             UiTooltip.ForLast(App.Loc("target_selector.exclude_training_dummies_hint")); // 排除训练假人说明
 
             var allowUnengaged = settings.AllowUnengagedInDeepDungeon;
-            if (ConfigCheckbox.Draw(App.Loc("target_selector.deep_dungeon_unengaged"), ref allowUnengaged)) // 深层迷宫允许选择未进战敌人
+            if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.deep_dungeon_unengaged"), ref allowUnengaged)) // 深层迷宫允许选择未进战敌人
             {
                 settings.AllowUnengagedInDeepDungeon = allowUnengaged;
                 _changed = true;
@@ -225,15 +229,23 @@ internal sealed class TargetSelectorModule : IModule
                 UiText.Label(App.Loc("target_selector.section_behavior")); // 切换与保护
 
             var keepCurrentTarget = settings.KeepCurrentTarget;
-            if (ConfigCheckbox.Draw(App.Loc("target_selector.keep_current_target"), ref keepCurrentTarget)) // 当前有目标时不切换
+            if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.keep_current_target"), ref keepCurrentTarget)) // 当前有目标时不切换
             {
                 settings.KeepCurrentTarget = keepCurrentTarget;
                 _changed = true;
             }
             UiTooltip.ForLast(App.Loc("target_selector.keep_current_target_hint")); // 当前有目标时不切换说明
 
+            var attackWhileTargetingAlly = settings.AttackEnemiesWhileTargetingAlly;
+            if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.attack_while_targeting_ally"), ref attackWhileTargetingAlly)) // 选中队友时仍自动对敌施法
+            {
+                settings.AttackEnemiesWhileTargetingAlly = attackWhileTargetingAlly;
+                _changed = true;
+            }
+            UiTooltip.ForLast(App.Loc("target_selector.attack_while_targeting_ally_hint")); // 选中队友时仍自动对敌施法说明
+
             var disableOnDeath = settings.DisableOnDeath;
-            if (ConfigCheckbox.Draw(App.Loc("target_selector.disable_on_death"), ref disableOnDeath)) // 死亡时自动关闭
+            if (ConfigCheckbox.Draw(SettingSearch.Label("target_selector.disable_on_death"), ref disableOnDeath)) // 死亡时自动关闭
             {
                 settings.DisableOnDeath = disableOnDeath;
                 _changed = true;
@@ -252,10 +264,11 @@ internal sealed class TargetSelectorModule : IModule
             UiText.Wrapped(App.Loc("target_selector.priority_hint")); // 仅用于普通副本排序说明
         UiLayout.Spacer();
 
+        var priorityLabel = SettingSearch.Label("target_selector.priority"); // 固定选敌优先级
         using (UiLayout.Disabled(!settings.Enabled))
-        using (UiLayout.WithItemWidth(PriorityComboWidth))
+        using (UiLayout.WithLabeledItemWidth(PriorityComboWidth, priorityLabel))
         {
-            UiSelect.Combo(App.Loc("target_selector.priority"), Label(settings.Priority), _drawPriorityOptions); // 固定选敌优先级
+            UiSelect.Combo(priorityLabel, Label(settings.Priority), _drawPriorityOptions);
             UiTooltip.ForLast(App.Loc("target_selector.priority_hint")); // 仅用于普通副本排序说明
         }
     }
@@ -280,24 +293,33 @@ internal sealed class TargetSelectorModule : IModule
     private void DrawDutyRulesTab()
     {
         var query = _dutySearchQuery.Trim();
-        var shownCount = 0;
+        var lang = _localization?.CurrentLanguage ?? string.Empty;
         var cardBg = UiColors.SurfaceCard();
 
-        // 先统计命中数，让顶部卡片同一帧展示最新过滤计数。
-        for (var i = 0; i < _dutyRules.Length; i++)
+        if (!string.Equals(_cachedFilterQuery, query, StringComparison.Ordinal)
+            || _cachedFilterTerritoryId != _currentTerritoryId
+            || !string.Equals(_cachedFilterLang, lang, StringComparison.Ordinal))
         {
-            var entry = _dutyRules[i];
-            RefreshDutyRuleText(entry);
-            entry.IsActive = IsRuleActiveForTerritory(entry.Rule, _currentTerritoryId);
-            entry.IsVisible = MatchesDutySearch(query, entry.Name, entry.Category, entry.Scope, entry.Summary, entry.Detail);
-            if (entry.IsVisible)
-                shownCount++;
-        }
+            _cachedFilterQuery = query;
+            _cachedFilterTerritoryId = _currentTerritoryId;
+            _cachedFilterLang = lang;
+            var shownCount = 0;
 
-        if (_cachedShownCount != shownCount)
-        {
-            _cachedShownCount = shownCount;
-            _cachedShownCountText = App.Loc("target_selector.duty_rules.count_summary", shownCount, _dutyRules.Length); // 显示 {0} / {1} 项
+            for (var i = 0; i < _dutyRules.Length; i++)
+            {
+                var entry = _dutyRules[i];
+                RefreshDutyRuleText(entry);
+                entry.IsActive = IsRuleActiveForTerritory(entry.Rule, _currentTerritoryId);
+                entry.IsVisible = MatchesDutySearch(query, entry.Name, entry.Category, entry.Scope, entry.Summary, entry.Detail);
+                if (entry.IsVisible)
+                    shownCount++;
+            }
+
+            if (_cachedShownCount != shownCount || _cachedShownCountText.Length == 0)
+            {
+                _cachedShownCount = shownCount;
+                _cachedShownCountText = App.Loc("target_selector.duty_rules.count_summary", shownCount, _dutyRules.Length); // 显示 {0} / {1} 项
+            }
         }
 
         _dutyHeaderCard.BackgroundColor = cardBg;
@@ -320,7 +342,7 @@ internal sealed class TargetSelectorModule : IModule
             }
         }
 
-        if (shownCount == 0)
+        if (_cachedShownCount == 0)
             UiEmptyState.Draw(App.Loc("target_selector.duty_rules.no_matches")); // 没有匹配的副本规则。
     }
 

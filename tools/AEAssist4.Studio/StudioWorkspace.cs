@@ -1,13 +1,16 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
+using AEAssist4.ContentPacks;
 using AEAssist4.DutyFlow;
 using AEAssist4.Mechanics;
 
 namespace AEAssist4.Studio;
 
 /// <summary>
-/// Studio 工作区发现与纯 JSON <c>data/duties/</c> + 极少数覆写 <c>scripts/*/*.cs</c> 目录解析器。
+/// Studio 工作区发现与 Pack v2 目录解析器：
+/// 只读基线取官方包 <c>_official</c>（优先内置 Packs，其次用户 Packs），
+/// WIP 流程与覆写写入独立可写工作区 <c>&lt;WorkspaceDirectory&gt;/&lt;ProjectId&gt;/duties/</c>（绝不直写 <c>Packs/local</c> 或 <c>_official</c>）。
 /// </summary>
 [SuppressMessage(
     "AEAssist4",
@@ -29,9 +32,16 @@ public sealed class StudioWorkspace
         ArgumentNullException.ThrowIfNull(options);
 
         RepoRoot = DiscoverRepoRoot();
-        ScriptsDirectory = ResolveDutiesDirectory(options.ScriptsDirectory, RepoRoot);
-        UserDutiesDirectory = ResolveUserDutiesDirectory(options.UserDutiesDirectory, ScriptsDirectory);
-        OverridesDirectory = ResolveOverridesDirectory(options.OverridesDirectory, UserDutiesDirectory, RepoRoot);
+        PacksDirectory = ResolvePacksDirectory(options.PacksDirectory, RepoRoot);
+        BundledPacksDirectory = ResolveBundledPacksDirectory(options.BundledPacksDirectory, PacksDirectory);
+        WorkspaceDirectory = ResolveWorkspaceDirectory(options.WorkspaceDirectory, PacksDirectory);
+        ProjectId = ResolveProjectId(options.ProjectId);
+        ProjectDirectory = Path.GetFullPath(Path.Combine(WorkspaceDirectory, ProjectId));
+        OfficialPackDirectory = ResolveOfficialPackDirectory(BundledPacksDirectory, PacksDirectory);
+        UserPackDirectory = ProjectDirectory;
+        OfficialDutiesDirectory = Path.GetFullPath(Path.Combine(OfficialPackDirectory, "duties"));
+        UserDutiesDirectory = Path.GetFullPath(Path.Combine(ProjectDirectory, "duties"));
+        OverridesDirectory = ResolveOverridesDirectory(options.OverridesDirectory, ProjectDirectory);
         CacheDirectory = ResolveCacheDirectory(options.CacheDirectory);
         CombatLogsDirectory = ResolveCombatLogsDirectory(options.CombatLogsDirectory, RepoRoot);
         CoreAssemblyDirectory = string.IsNullOrWhiteSpace(options.CoreAssemblyDirectory)
@@ -44,14 +54,35 @@ public sealed class StudioWorkspace
     /// <summary>探测到的仓库根目录。</summary>
     public string RepoRoot { get; }
 
-    /// <summary>生效的纯数据 <c>data/duties</c>（或只读运行目录 <c>Duties</c>）根目录。</summary>
-    public string ScriptsDirectory { get; }
+    /// <summary>用户可写 <c>Packs/</c> 根目录。</summary>
+    public string PacksDirectory { get; }
 
-    /// <summary>可选的用户可写 Duties 目录（与 <see cref="ScriptsDirectory"/> 相同时为 null）。</summary>
-    public string? UserDutiesDirectory { get; }
+    /// <summary>可选的只读内置 <c>Packs/</c> 根目录（与 <see cref="PacksDirectory"/> 相同时为 null）。</summary>
+    public string? BundledPacksDirectory { get; }
 
-    /// <summary>流程文件保存目标根目录（优先用户目录，单目录开发模式回退 <see cref="ScriptsDirectory"/>）。</summary>
-    public string WritableDutiesDirectory => UserDutiesDirectory ?? ScriptsDirectory;
+    /// <summary>可写 Studio 工作区根目录（<c>{DataRoot}/StudioWorkspace</c>）。</summary>
+    public string WorkspaceDirectory { get; }
+
+    /// <summary>当前工作区项目 id（默认 <c>default</c>）。</summary>
+    public string ProjectId { get; }
+
+    /// <summary>当前工作区项目目录（<c>&lt;WorkspaceDirectory&gt;/&lt;ProjectId&gt;</c>）。</summary>
+    public string ProjectDirectory { get; }
+
+    /// <summary>只读官方包根目录（<c>Packs/_official</c>，优先内置 Packs 根）。</summary>
+    public string OfficialPackDirectory { get; }
+
+    /// <summary>当前可写工作区项目根目录（兼容属性，等同于 <see cref="ProjectDirectory"/>）。</summary>
+    public string UserPackDirectory { get; }
+
+    /// <summary>只读官方包 duties 目录（<c>Packs/_official/duties</c>）。</summary>
+    public string OfficialDutiesDirectory { get; }
+
+    /// <summary>工作区可写 duties 目录（<c>&lt;WorkspaceDirectory&gt;/&lt;ProjectId&gt;/duties</c>）。</summary>
+    public string UserDutiesDirectory { get; }
+
+    /// <summary>流程文件保存目标根目录（始终为用户包 duties 目录）。</summary>
+    public string WritableDutiesDirectory => UserDutiesDirectory;
 
     /// <summary>生效的用户覆写根目录。</summary>
     public string OverridesDirectory { get; }
@@ -85,37 +116,19 @@ public sealed class StudioWorkspace
         }
     }
 
-    /// <summary>重新从磁盘读取只读基线与可选用户 Duties 目录（含 <c>manifest.json</c> 与 <c>flows/*.flow.json</c>）。</summary>
+    /// <summary>重新从磁盘读取官方包与用户包目录（含 <c>global/duties/manifest.json</c> 与 <c>duties/&lt;dutyKey&gt;/flow.json</c>）。</summary>
     public DutyDataCatalog ReloadIndex()
     {
         var dutyCat = new DutyDataCatalog();
-        if (!string.IsNullOrWhiteSpace(UserDutiesDirectory))
-        {
-            dutyCat.LoadFromDirectories(ScriptsDirectory, UserDutiesDirectory);
-        }
-        else if (Directory.Exists(ScriptsDirectory) && File.Exists(Path.Combine(ScriptsDirectory, "manifest.json")))
-        {
-            dutyCat.LoadFromDirectory(ScriptsDirectory);
-        }
+        dutyCat.LoadFromDirectories(OfficialPackDirectory, UserPackDirectory);
 
         var flowCat = new DutyFlowCatalog();
-        var bundledFlowsDir = Path.Combine(ScriptsDirectory, "flows");
-        var userFlowsDir = !string.IsNullOrWhiteSpace(UserDutiesDirectory)
-            ? Path.Combine(UserDutiesDirectory, "flows")
-            : null;
-        if (userFlowsDir is not null)
-        {
-            flowCat.LoadFromDirectories(bundledFlowsDir, userFlowsDir);
-        }
-        else if (Directory.Exists(bundledFlowsDir))
-        {
-            flowCat.LoadFromDirectory(bundledFlowsDir);
-        }
+        flowCat.LoadFromDirectories(OfficialDutiesDirectory, UserDutiesDirectory);
 
-        var (byKey, byTerritory) = LoadLocalizedNamesFromMetadata(ScriptsDirectory);
-        if (!string.IsNullOrWhiteSpace(UserDutiesDirectory))
+        var (byKey, byTerritory) = LoadLocalizedNamesFromMetadata(OfficialPackDirectory);
+        if (Directory.Exists(UserPackDirectory))
         {
-            var (userByKey, userByTerritory) = LoadLocalizedNamesFromMetadata(UserDutiesDirectory);
+            var (userByKey, userByTerritory) = LoadLocalizedNamesFromMetadata(UserPackDirectory);
             if (userByKey.Count > 0 || userByTerritory.Count > 0)
             {
                 var mergedByKey = new Dictionary<string, IReadOnlyDictionary<string, string>>(byKey, StringComparer.OrdinalIgnoreCase);
@@ -161,11 +174,11 @@ public sealed class StudioWorkspace
     private static (
         IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> ByKey,
         IReadOnlyDictionary<uint, IReadOnlyDictionary<string, string>> ByTerritory)
-        LoadLocalizedNamesFromMetadata(string dutiesDirectory)
+        LoadLocalizedNamesFromMetadata(string packDirectory)
     {
         var byKey = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         var byTerritory = new Dictionary<uint, IReadOnlyDictionary<string, string>>();
-        var metadataPath = Path.Combine(dutiesDirectory, "metadata", "duties.json");
+        var metadataPath = Path.Combine(packDirectory, "global", "duties", "metadata.json");
         if (!File.Exists(metadataPath))
             return (byKey, byTerritory);
 
@@ -173,7 +186,9 @@ public sealed class StudioWorkspace
         {
             using var stream = File.OpenRead(metadataPath);
             using var doc = JsonDocument.Parse(stream);
-            if (!doc.RootElement.TryGetProperty("duties", out var dutiesEl) || dutiesEl.ValueKind != JsonValueKind.Array)
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("duties", out var dutiesEl)
+                || dutiesEl.ValueKind != JsonValueKind.Array)
                 return (byKey, byTerritory);
 
             foreach (var item in dutiesEl.EnumerateArray())
@@ -203,7 +218,10 @@ public sealed class StudioWorkspace
                         byKey[key] = names;
                 }
 
-                if (item.TryGetProperty("territoryId", out var tidEl) && tidEl.TryGetUInt32(out var tid) && tid != 0u)
+                if (item.TryGetProperty("territoryId", out var tidEl)
+                    && tidEl.ValueKind == JsonValueKind.Number
+                    && tidEl.TryGetUInt32(out var tid)
+                    && tid != 0u)
                     byTerritory[tid] = names;
             }
         }
@@ -251,22 +269,37 @@ public sealed class StudioWorkspace
         return false;
     }
 
-    /// <summary>尝试安全读取磁盘上的 <c>flows/&lt;territoryId&gt;.flow.json</c> UTF-8 原文（优先用户目录，回退只读基线）。</summary>
-    public string? TryReadFlowSourceText(uint territoryId, out string fullPath, out string fileName)
+    /// <summary>尝试安全读取磁盘上的 <c>duties/&lt;dutyKey&gt;/flow.json</c> UTF-8 原文（优先用户包，回退官方只读基线）。</summary>
+    public string? TryReadFlowSourceText(string dutyKey, out string fullPath, out string fileName)
     {
-        fileName = $"{territoryId}.flow.json";
-        if (!string.IsNullOrWhiteSpace(UserDutiesDirectory)
-            && StudioPathGuard.TryResolveFlowFilePath(UserDutiesDirectory, territoryId, out var userPath, out _, out _)
+        fileName = "flow.json";
+        if (StudioPathGuard.TryResolveFlowFilePath(UserDutiesDirectory, dutyKey, out var userPath, out _, out _)
             && File.Exists(userPath))
         {
             fullPath = userPath;
             return File.ReadAllText(userPath, Encoding.UTF8);
         }
 
-        if (!StudioPathGuard.TryResolveFlowFilePath(ScriptsDirectory, territoryId, out fullPath, out _, out _))
+        if (!StudioPathGuard.TryResolveFlowFilePath(OfficialDutiesDirectory, dutyKey, out fullPath, out _, out _))
             return null;
 
         return File.Exists(fullPath) ? File.ReadAllText(fullPath, Encoding.UTF8) : null;
+    }
+
+    /// <summary>按 TerritoryId 解析对应 <c>dutyKey</c> 并安全读取磁盘上的 <c>duties/&lt;dutyKey&gt;/flow.json</c> UTF-8 原文。</summary>
+    public string? TryReadFlowSourceText(uint territoryId, out string fullPath, out string fileName)
+    {
+        fullPath = string.Empty;
+        fileName = "flow.json";
+        string? dutyKey = null;
+        if (FlowCatalog.TryGetByTerritory(territoryId, out var flowDoc))
+            dutyKey = flowDoc.DutyKey;
+        else if (TryFindDuty(null, territoryId, out var entry))
+            dutyKey = entry.DutyKey;
+
+        return string.IsNullOrWhiteSpace(dutyKey)
+            ? null
+            : TryReadFlowSourceText(dutyKey, out fullPath, out fileName);
     }
 
     /// <summary>检查指定副本目录下是否存在任意用户覆写文件（.cs 或 .json）。</summary>
@@ -297,7 +330,7 @@ public sealed class StudioWorkspace
             relPaths.Add(duty.WaymarksFile.Replace('\\', '/'));
 
         var effectiveScriptDir = duty.GetEffectiveScriptDirectory().Replace('\\', '/');
-        if (StudioPathGuard.TryResolveContainedRelativePath(ScriptsDirectory, effectiveScriptDir, out var scriptDir)
+        if (StudioPathGuard.TryResolveContainedRelativePath(OfficialPackDirectory, effectiveScriptDir, out var scriptDir)
             && Directory.Exists(scriptDir))
         {
             foreach (var csFile in Directory.EnumerateFiles(scriptDir, "*.cs", SearchOption.TopDirectoryOnly).OrderBy(static p => p, StringComparer.OrdinalIgnoreCase))
@@ -318,7 +351,7 @@ public sealed class StudioWorkspace
 
         foreach (var rel in relPaths)
         {
-            if (!StudioPathGuard.TryResolveContainedRelativePath(ScriptsDirectory, rel, out var baselineFull))
+            if (!StudioPathGuard.TryResolveContainedRelativePath(OfficialPackDirectory, rel, out var baselineFull))
                 continue;
 
             var fileName = Path.GetFileName(rel);
@@ -406,7 +439,8 @@ public sealed class StudioWorkspace
             for (var depth = 0; depth < 10 && dir is not null; depth++, dir = dir.Parent)
             {
                 if (File.Exists(Path.Combine(dir.FullName, "AEAssist4.sln"))
-                    || File.Exists(Path.Combine(dir.FullName, "data", "duties", "manifest.json")))
+                    || File.Exists(Path.Combine(dir.FullName, "data", "packs", "_official", "global", "duties", "manifest.json"))
+                    || File.Exists(Path.Combine(dir.FullName, "data", "packs", "_official", "pack.json")))
                 {
                     return dir.FullName;
                 }
@@ -416,48 +450,164 @@ public sealed class StudioWorkspace
         return Directory.GetCurrentDirectory();
     }
 
-    private static string ResolveDutiesDirectory(string? explicitDir, string repoRoot)
+    private static string ResolvePacksDirectory(string? explicitDir, string repoRoot)
     {
         if (!string.IsNullOrWhiteSpace(explicitDir))
             return Path.GetFullPath(explicitDir);
 
         string[] candidates =
         [
-            Path.Combine(Directory.GetCurrentDirectory(), "data", "duties"),
-            Path.Combine(repoRoot, "data", "duties"),
-            Path.Combine(AppContext.BaseDirectory, "Duties"),
-            Path.Combine(repoRoot, "Output", "Release", "Duties"),
-            Path.Combine(repoRoot, "Output", "Debug", "Duties"),
+            Path.Combine(Directory.GetCurrentDirectory(), "Packs"),
+            Path.Combine(AppContext.BaseDirectory, "Packs"),
+            Path.Combine(repoRoot, "Output", "Release", "Packs"),
+            Path.Combine(repoRoot, "Output", "Debug", "Packs"),
+            Path.Combine(repoRoot, "data", "packs"),
         ];
 
         foreach (var c in candidates)
         {
-            if (File.Exists(Path.Combine(c, "manifest.json")))
+            if (Directory.Exists(c) && Directory.EnumerateDirectories(c).Any())
                 return Path.GetFullPath(c);
         }
 
-        return Path.GetFullPath(Path.Combine(repoRoot, "data", "duties"));
+        return Path.GetFullPath(Path.Combine(repoRoot, "data", "packs"));
     }
 
-    private static string? ResolveUserDutiesDirectory(string? explicitUserDir, string baselineDir)
+    private static string? ResolveBundledPacksDirectory(string? explicitDir, string packsDirectory)
     {
-        if (string.IsNullOrWhiteSpace(explicitUserDir))
+        if (string.IsNullOrWhiteSpace(explicitDir))
             return null;
 
-        var fullUser = Path.TrimEndingDirectorySeparator(Path.GetFullPath(explicitUserDir));
-        var fullBaseline = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baselineDir));
-        return string.Equals(fullUser, fullBaseline, StringComparison.OrdinalIgnoreCase) ? null : fullUser;
+        var fullBundled = Path.TrimEndingDirectorySeparator(Path.GetFullPath(explicitDir));
+        var fullUser = Path.TrimEndingDirectorySeparator(Path.GetFullPath(packsDirectory));
+        return string.Equals(fullBundled, fullUser, StringComparison.OrdinalIgnoreCase) ? null : fullBundled;
     }
 
-    private static string ResolveOverridesDirectory(string? explicitDir, string? userDutiesDir, string repoRoot)
+    /// <summary>收集当前工作区项目下的全部纯净内容文件（排除备份/临时/录制样本/隐藏文件），用于显式发布本地稿。</summary>
+    public List<(string RootAlias, string RelativePath, string Content)> CollectProjectFilesForDraft()
+    {
+        var files = new List<(string RootAlias, string RelativePath, string Content)>();
+        foreach (var rootFolder in new[] { "global", "duties" })
+        {
+            var rootPath = Path.Combine(ProjectDirectory, rootFolder);
+            if (!Directory.Exists(rootPath) || OfficialPackTrustAnchor.IsReparsePoint(rootPath))
+                continue;
+
+            CollectCleanFilesRecursive(ProjectDirectory, rootPath, files);
+        }
+
+        files.Sort(static (a, b) => string.Compare(a.RelativePath, b.RelativePath, StringComparison.Ordinal));
+        return files;
+    }
+
+    private static void CollectCleanFilesRecursive(
+        string projectRoot,
+        string currentDir,
+        List<(string RootAlias, string RelativePath, string Content)> results)
+    {
+        if (OfficialPackTrustAnchor.IsReparsePoint(currentDir))
+            return;
+
+        foreach (var file in Directory.EnumerateFiles(currentDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            if (OfficialPackTrustAnchor.IsReparsePoint(file) || ContentPackWorkspacePublisher.IsExcludedWorkspaceArtifact(file))
+                continue;
+
+            var rel = Path.GetRelativePath(projectRoot, file).Replace('\\', '/');
+            results.Add(("bundle", rel, File.ReadAllText(file, Encoding.UTF8)));
+        }
+
+        foreach (var subDir in Directory.EnumerateDirectories(currentDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            var name = Path.GetFileName(subDir);
+            if (name.StartsWith('.') || string.Equals(name, "overworld", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            CollectCleanFilesRecursive(projectRoot, subDir, results);
+        }
+    }
+
+    private static string ResolveWorkspaceDirectory(string? explicitDir, string packsDirectory)
     {
         if (!string.IsNullOrWhiteSpace(explicitDir))
             return Path.GetFullPath(explicitDir);
 
-        if (!string.IsNullOrWhiteSpace(userDutiesDir))
-            return Path.GetFullPath(Path.Combine(userDutiesDir, "overrides"));
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(packsDirectory));
+        return !string.IsNullOrEmpty(parent)
+            ? Path.GetFullPath(Path.Combine(parent, "StudioWorkspace"))
+            : Path.GetFullPath(Path.Combine(packsDirectory, "StudioWorkspace"));
+    }
 
-        return Path.GetFullPath(Path.Combine(repoRoot, "Config", "Mechanics", "Overrides"));
+    private static string ResolveProjectId(string? projectId)
+    {
+        var resolved = string.IsNullOrWhiteSpace(projectId) ? "default" : projectId.Trim();
+        if (!TryValidateProjectId(resolved, out var error))
+            throw new ArgumentException(error, nameof(projectId));
+        return resolved;
+    }
+
+    /// <summary>校验工作区项目 id（仅允许 ASCII 字母数字开头、≤64、`[A-Za-z0-9._-]`，禁止 `_official` 与 `local`）。</summary>
+    public static bool TryValidateProjectId(string? raw, out string error)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            error = "project id cannot be empty";
+            return false;
+        }
+
+        var id = raw.Trim();
+        if (string.Equals(id, "_official", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(id, "local", StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"project id '{id}' is reserved";
+            return false;
+        }
+
+        if (id.Length > 64 || id is "." or ".." || !char.IsAsciiLetterOrDigit(id[0]))
+        {
+            error = "project id must start with an ASCII letter or digit and be at most 64 characters";
+            return false;
+        }
+
+        foreach (var ch in id)
+        {
+            if (!char.IsAsciiLetterOrDigit(ch) && ch is not ('.' or '_' or '-'))
+            {
+                error = "project id may only contain ASCII letters, digits, '.', '_' and '-'";
+                return false;
+            }
+        }
+
+        error = string.Empty;
+        return true;
+    }
+
+    /// <summary>校验可导出/发布的用户包 id：与 <see cref="ContentPackPathPolicy.IsValidPackId"/> 同口径，拒绝 <c>_official</c> 与 <c>local</c>。</summary>
+    public static bool TryValidateUserPackId(string? raw, out string error)
+        => ContentPackWorkspacePublisher.TryValidateWritablePackOrDraftId(raw, "packId", out error);
+
+    private static string ResolveOfficialPackDirectory(string? bundledPacksDirectory, string packsDirectory)
+    {
+        var bundledOfficial = string.IsNullOrWhiteSpace(bundledPacksDirectory)
+            ? null
+            : Path.Combine(bundledPacksDirectory, "_official");
+        var userOfficial = Path.Combine(packsDirectory, "_official");
+        if (!string.IsNullOrWhiteSpace(bundledOfficial)
+            && (File.Exists(Path.Combine(bundledOfficial, "global", "duties", "manifest.json"))
+                || File.Exists(Path.Combine(bundledOfficial, "pack.json"))))
+            return Path.GetFullPath(bundledOfficial);
+        if (File.Exists(Path.Combine(userOfficial, "global", "duties", "manifest.json"))
+            || File.Exists(Path.Combine(userOfficial, "pack.json")))
+            return Path.GetFullPath(userOfficial);
+        return Path.GetFullPath(bundledOfficial ?? userOfficial);
+    }
+
+    private static string ResolveOverridesDirectory(string? explicitDir, string userPackDir)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitDir))
+            return Path.GetFullPath(explicitDir);
+
+        return Path.GetFullPath(Path.Combine(userPackDir, "overrides"));
     }
 
     private static string ResolveCacheDirectory(string? explicitDir) =>

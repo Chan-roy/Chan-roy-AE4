@@ -3654,6 +3654,17 @@
       "recastMs": 2500,
       "effectRange": 0
     },
+    "11389": {
+      "name": "Flying Frenzy",
+      "classJob": "BLU",
+      "classJobCategory": "BLU",
+      "level": 1,
+      "isPvP": false,
+      "procStatusId": 0,
+      "castMs": 1000,
+      "recastMs": 2500,
+      "effectRange": 6
+    },
     "11393": {
       "name": "Bristle",
       "classJob": "BLU",
@@ -3667,6 +3678,17 @@
     },
     "11400": {
       "name": "Sharpened Knife",
+      "classJob": "BLU",
+      "classJobCategory": "BLU",
+      "level": 1,
+      "isPvP": false,
+      "procStatusId": 0,
+      "castMs": 1000,
+      "recastMs": 2500,
+      "effectRange": 0
+    },
+    "11401": {
+      "name": "Loom",
       "classJob": "BLU",
       "classJobCategory": "BLU",
       "level": 1,

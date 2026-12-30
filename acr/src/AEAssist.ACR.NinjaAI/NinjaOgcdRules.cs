@@ -26,6 +26,7 @@ internal static class NinjaOgcdRules
         new("nin.ogcd.potion", OgcdPotion),
         new("nin.ogcd.mug", OgcdMug),
         new("nin.ogcd.bunshin-opener", OgcdBunshinBeforeKunai),
+        new("nin.ogcd.true-north-early", OgcdEarlyTrueNorth),
         new("nin.ogcd.trick-attack", OgcdTrickAttack),
         new("nin.ogcd.kassatsu", OgcdKassatsu),
         new("nin.ogcd.assassinate-burst", OgcdAssassinateEarlyInKunai),
@@ -96,6 +97,18 @@ internal static class NinjaOgcdRules
         if (kunaiReadyIn > TcjWeaveTailMs + TcjKunaiReserveMarginMs)
             return false;
 
+        // 百雷铳已就绪但尚未上水遁（如复活/停手后遇团辅），若有印可用则先水遁→百雷铳再开天地人，避免三连忍术与天理人道丢失 +10% 增伤。
+        if (kunaiCd == 0
+            && ctx.KunaiOrTrickRemainingMs == 0
+            && needsShadowWalker
+            && !ctx.DumpBeforeFightEnd
+            && !ctx.DowntimeSoon
+            && !ctx.IsDyingNonBossTarget
+            && (FrameQuery.Action(ctx.Frame, Ten.Key)?.CurrentCharges ?? 0) >= 1)
+        {
+            return true;
+        }
+
         // 时间轴允许窗内打不完 TCJ + 百雷铳、但百雷铳自己来得及落地时，让位给百雷铳；窗内两者都放得下则不拦。
         if (ctx.Timeline is { HasBurstWindows: true })
         {
@@ -115,6 +128,36 @@ internal static class NinjaOgcdRules
 
         return true;
     }
+
+    // 停手/复活后遇团辅或介毒刚落地、百雷铳即将可用但尚未铺设水遁时，暂缓生杀/梦幻三段，避免抢走水遁窗口或裸打 1300p 冰晶乱流。
+    private static bool IsWaitingForPreSuitonKunai(in NinjaOgcdContext ctx) =>
+        !ctx.DumpBeforeFightEnd
+        && !ctx.DowntimeSoon
+        && !ctx.Frame.BurstDisabled
+        && !ctx.Pack.IsDungeonTrash
+        && !ctx.HoldShortTrashBurst
+        && !ctx.IsDyingNonBossTarget
+        && ctx.Level >= TrickAttackLevel
+        && ctx.KunaiOrTrickRemainingMs == 0
+        && ctx.KunaiCd <= 4_000
+        && ctx.ShadowWalker == 0
+        && !NinjaPolicy.HasStatus(ctx.Frame, HideStatus)
+        && (ctx.Timeline?.IsBurstAllowed(ctx.TimelineNowMs) ?? true)
+        && (FrameQuery.Action(ctx.Frame, Ten.Key)?.CurrentCharges ?? 0) >= 1;
+
+    private static bool ShouldYieldTenriToReadyKunai(in NinjaOgcdContext ctx) =>
+        ctx.BurstAllowed
+        && !ctx.HoldBurstForRaid
+        && !ctx.HoldShortTrashBurst
+        && !ctx.Pack.IsDungeonTrash
+        && !ctx.IsDyingNonBossTarget
+        && !ctx.IsMeisuiPending
+        && ctx.Level >= TrickAttackLevel
+        && ctx.KunaiOrTrickRemainingMs == 0
+        && ctx.KunaiCd == 0
+        && (ctx.ShadowWalker > 0 || NinjaPolicy.HasStatus(ctx.Frame, HideStatus))
+        && !PendingEffectQuery.IsActionOnDebounce(ctx.Frame, TrickAttack.Key, NinjaPolicy.TransitionGraceMs)
+        && NinjaPolicy.ReadyOnTarget(ctx.Frame, TrickAttack, ctx.Target, ctx.WithinMeleeRange);
 
     private static ulong GetEffectiveSuppressedOgcdMask(in NinjaOgcdContext ctx)
     {
@@ -161,23 +204,55 @@ internal static class NinjaOgcdRules
     private static ResolverResult OgcdPersonalMitigation(in NinjaOgcdContext ctx) =>
         NinjaMitigation.Personal(ctx.Frame) ?? ResolverResult.NoDecision;
 
-    // 0. 身位真北补偿：目标非全向、下一发真实 GCD 需要背/侧身位（旋风刃/强甲破点突，排除 AoE/雷兽/忍术），
-    //    且末段插槽玩家仍未站对身位时自动开启。
+    // 0a. 爆发拥挤提前真北：仅当宿主全局真北规划器确认身位锁窗并下发 EarlyWeaveNow 时抢先穿插。
+    private static ResolverResult OgcdEarlyTrueNorth(in NinjaOgcdContext ctx)
+    {
+        if ((GetEffectiveSuppressedOgcdMask(in ctx) & (1UL << 9)) != 0)
+            return ResolverResult.NoDecision;
+
+        if (ctx.Target is not { } target
+            || !MeleePositionalQuery.IsEarlyWeaveTrueNorthRequested(ctx.Frame, in target, ctx.Frame.WorldHints.MeleePositional))
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        return EvaluateTrueNorthCore(in ctx, in target);
+    }
+
+    // 0. 身位真北补偿：目标非全向、下一发真实 GCD 或 92 级前攻其不备需要背/侧身位，
+    //    遵循宿主全局真北协同指令，无反馈时回退末段插槽几何判定。
     private static ResolverResult OgcdTrueNorth(in NinjaOgcdContext ctx)
     {
         if ((GetEffectiveSuppressedOgcdMask(in ctx) & (1UL << 9)) != 0)
             return ResolverResult.NoDecision;
 
-        if (ctx.Level >= TrueNorthLevel
-            && ctx.MeleeReachable
-            && ctx.Target is { } target
-            && ctx.Frame.Player.Combo is { RemainingMs: > 0, LastActionId: var comboId }
-            && comboId == GustSlash.CanonicalId
-            && MeleePositionalQuery.CanWeaveTrueNorth(ctx.Frame, in TrueNorth, in target, downtimeInMs: ctx.DowntimeInMs)
-            && MeleePositionalQuery.NeedsTrueNorth(
-                ctx.Frame,
-                in target,
-                ctx.Policy.EvaluateDesiredPositional(ctx.Frame, ctx.Context, ctx.Timeline, ctx.Motion)))
+        return ctx.Target is { } target ? EvaluateTrueNorthCore(in ctx, in target) : ResolverResult.NoDecision;
+    }
+
+    private static ResolverResult EvaluateTrueNorthCore(in NinjaOgcdContext ctx, in EntitySnapshot target)
+    {
+        if (ctx.Level < TrueNorthLevel)
+            return ResolverResult.NoDecision;
+
+        var feedback = ctx.Frame.WorldHints.MeleePositional;
+        if (!MeleePositionalQuery.CanWeaveSelfBuffTrueNorthInRange(
+            ctx.MeleeReachable,
+            ctx.Distance,
+            ctx.ApproachingMeleeSoon,
+            in feedback,
+            target.ObjectId))
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        var plan = ctx.Policy.EvaluatePositionalPlan(ctx.Frame, ctx.Context, ctx.Timeline, ctx.Motion);
+        if (MeleePositionalQuery.ShouldWeaveTrueNorth(
+            ctx.Frame,
+            in TrueNorth,
+            in target,
+            in plan,
+            in feedback,
+            downtimeInMs: ctx.DowntimeInMs))
         {
             return NinjaPolicy.SelfOgcd(TrueNorth);
         }
@@ -216,10 +291,12 @@ internal static class NinjaOgcdRules
         return ResolverResult.NoDecision;
     }
 
-    // 2. 天理人道（天地人后续 1100 威力高优先范围能力技）。
+    // 2. 天理人道（天地人后续 1100 威力高优先范围能力技；若百雷铳当前即可立即落地则先挂 +10% 增伤再打天理人道）。
     private static ResolverResult OgcdTenriJindo(in NinjaOgcdContext ctx)
     {
-        if (ctx.HasTenriReady && NinjaPolicy.ReadyOnTarget(ctx.Frame, TenriJindo, ctx.Target, ctx.Distance is <= RangedReach))
+        if (ctx.HasTenriReady
+            && !ShouldYieldTenriToReadyKunai(in ctx)
+            && NinjaPolicy.ReadyOnTarget(ctx.Frame, TenriJindo, ctx.Target, ctx.Distance is <= RangedReach))
             return IntentBuild.Ogcd(TenriJindo.Key, target: ctx.Hostile);
 
         return ResolverResult.NoDecision;
@@ -263,7 +340,8 @@ internal static class NinjaOgcdRules
         if ((GetEffectiveSuppressedOgcdMask(in ctx) & (1UL << 0)) != 0)
             return ResolverResult.NoDecision;
 
-        if (ctx.BurstAllowed && !ctx.HoldBurstForRaid && !ctx.HoldLongTrashBurst)
+        if (ctx.BurstAllowed && !ctx.HoldBurstForRaid && !ctx.HoldLongTrashBurst
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd))
         {
             var mugReach = ctx.Level >= DokumoriLevel ? DokumoriRange : MeleeRange;
             if (NinjaPolicy.ReadyOnTarget(ctx.Frame, Mug, ctx.Target, ctx.Distance <= mugReach))
@@ -282,6 +360,7 @@ internal static class NinjaOgcdRules
         if (ctx.BurstAllowed
             && !ctx.HoldBurstForRaid
             && !ctx.HoldLongTrashBurst
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd)
             && ctx.Level >= BunshinLevel
             && ctx.EffectiveNinki >= NinkiCost
             && ctx.KunaiOrTrickRemainingMs == 0
@@ -306,6 +385,7 @@ internal static class NinjaOgcdRules
 
         if (ctx.BurstAllowed && !ctx.HoldBurstForRaid && !ctx.HoldShortTrashBurst
             && !ctx.Pack.IsDungeonTrash
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd)
             && !ctx.IsMeisuiPending
             && !PendingEffectQuery.IsActionOnDebounce(ctx.Frame, TrickAttack.Key, NinjaPolicy.TransitionGraceMs)
             && (ctx.ShadowWalker > 0 || NinjaPolicy.HasStatus(ctx.Frame, HideStatus))
@@ -326,6 +406,8 @@ internal static class NinjaOgcdRules
         var kassatsuGoal = NinjaGcdRules.ChooseKassatsuGoal(ctx.Frame, ctx.Level, ctx.TargetAoeHits);
         var kassatsuRange = kassatsuGoal is MudraGoal.Hyosho or MudraGoal.Fuma ? NinjutsuLongReach : RangedReach;
         if (ctx.BurstAllowed && !ctx.HoldBurstForRaid && !ctx.HoldShortTrashBurst
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd)
+            && !IsWaitingForPreSuitonKunai(in ctx)
             && ctx.Level >= KassatsuLevel
             && !PendingEffectQuery.IsActionOnDebounce(ctx.Frame, Kassatsu.Key, NinjaPolicy.TransitionGraceMs)
             && ctx.Target is { } kassatsuTarget
@@ -349,6 +431,7 @@ internal static class NinjaOgcdRules
         if (ctx.Level >= AssassinateLevel
             && ctx.BurstAllowed
             && !ctx.HoldShortTrashBurst
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd)
             && ctx.KunaiOrTrickRemainingMs >= 6_000
             && !NinjaPolicy.HasStatus(ctx.Frame, KassatsuStatus)
             && !NinjaPolicy.IsKassatsuPending(ctx.Frame)
@@ -360,7 +443,7 @@ internal static class NinjaOgcdRules
         return ResolverResult.NoDecision;
     }
 
-    // 7b. 天地人（120s 冷却）：在生杀予夺未激活时对齐爆发窗释放三连忍术；必须静止（四人本小怪需站定 >=1.5s）。
+    // 7b. 天地人（120s 冷却）：在生杀予夺未激活时对齐爆发窗释放三连忍术；必须满足 3.2s 安全驻留（防移动/机制/冻结/早断打断）。
     private static ResolverResult OgcdTenChiJin(in NinjaOgcdContext ctx)
     {
         if ((GetEffectiveSuppressedOgcdMask(in ctx) & (1UL << 4)) != 0)
@@ -368,10 +451,10 @@ internal static class NinjaOgcdRules
 
         var mini = ctx.BuildMiniState();
         if (ctx.BurstAllowed && !ctx.HoldBurstForRaid && !ctx.HoldLongTrashBurst
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd)
             && ctx.Level >= TenChiJinLevel
             && NinjaMicroRollout.CanFitTenChiJin(in mini)
-            && ctx.Frame.Player.IsMoving != true
-            && (!ctx.Pack.IsDungeonTrash || NinjaPolicy.IsSettledForDoton(ctx.Frame, ctx.Motion))
+            && ctx.CanSafelyTenChiJin
             && !NinjaPolicy.HasStatus(ctx.Frame, KassatsuStatus)
             && !NinjaPolicy.IsKassatsuPending(ctx.Frame)
             && !PendingEffectQuery.IsActionOnDebounce(ctx.Frame, TenChiJin.Key, NinjaPolicy.TransitionGraceMs)
@@ -435,6 +518,7 @@ internal static class NinjaOgcdRules
             return ResolverResult.NoDecision;
 
         if (ctx.BurstAllowed && !ctx.HoldBurstForRaid && !ctx.HoldLongTrashBurst
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd)
             && ctx.Level >= BunshinLevel
             && ctx.EffectiveNinki >= NinkiCost
             && !PendingEffectQuery.IsActionOnDebounce(ctx.Frame, Bunshin.Key, NinjaPolicy.TransitionGraceMs)
@@ -457,6 +541,8 @@ internal static class NinjaOgcdRules
         if (ctx.Level >= AssassinateLevel
             && ctx.BurstAllowed
             && !ctx.HoldShortTrashBurst
+            && !(ctx.IsDyingNonBossTarget && !ctx.DumpBeforeFightEnd)
+            && !IsWaitingForPreSuitonKunai(in ctx)
             && (ctx.InBurst || ctx.KunaiCd > 15_000 || ctx.DumpBeforeFightEnd || ctx.DowntimeSoon)
             && NinjaPolicy.ReadyOnTarget(ctx.Frame, Assassinate, ctx.Target, ctx.WithinMeleeRange))
         {

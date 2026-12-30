@@ -10,8 +10,12 @@ internal readonly record struct SamuraiTrackerSnapshot(
     long CombatStartSampledAtMs,
     SelfBurstCadenceSnapshot BurstCadence,
     long LastOwnBurstIntervalMs,
-    MeleeEngagementSnapshot MeleeEngagement)
+    MeleeEngagementSnapshot MeleeEngagement,
+    long LastCastCancelledAtMs)
 {
+    /// <summary>判断最近 <paramref name="graceMs"/> 毫秒内是否刚发生居合术/奥义斩浪断条，用于防抖避免连环复读被二次打断。</summary>
+    public bool WasCastCancelledRecently(ICombatFrame frame, long graceMs) =>
+        HardcastGuard.WasCastCancelledRecently(frame, LastCastCancelledAtMs, graceMs);
     /// <summary>计算当前时间轴参考时刻（毫秒）；无战斗经过时长时回退本地进战采样差。</summary>
     public long TimelineNowMs(ICombatFrame frame)
     {
@@ -29,12 +33,14 @@ internal readonly record struct SamuraiTrackerSnapshot(
 internal sealed class SamuraiTracker
 {
     internal const long PostCastGraceMs = 1_200;
+    internal const long CastCancelGraceMs = 450;
 
     private bool _hasObservedFrame;
     private uint _lastTerritoryId;
     private ulong _lastRuntimeSessionId;
     private long _lastSampledAtMs = long.MinValue;
     private long _lastWindowEndMs;
+    private int _lastHistoryCount = -1;
     private bool _lastIsCasting;
     private uint _lastCastActionId;
     private bool _inCombat;
@@ -44,6 +50,8 @@ internal sealed class SamuraiTracker
     private long _lastBurstStartSampledAtMs = long.MinValue;
     private long _lastOwnBurstIntervalMs;
     private bool _lastOwnBurstActive;
+    private long _lastCastCancelledAtMs = long.MinValue;
+    private long _lastObservedCancelledHistoryAtMs = long.MinValue;
 
     private uint _castingActionId;
     private long _castingStartedAtMs;
@@ -60,7 +68,7 @@ internal sealed class SamuraiTracker
     private bool _postCastBaselineOgiReady;
 
     /// <summary>获取当前帧跨帧追踪器只读快照。</summary>
-    public SamuraiTrackerSnapshot Snapshot => new(_combatStartSampledAtMs, _burstCadence.Snapshot, _lastOwnBurstIntervalMs, _meleeEngagement.Snapshot);
+    public SamuraiTrackerSnapshot Snapshot => new(_combatStartSampledAtMs, _burstCadence.Snapshot, _lastOwnBurstIntervalMs, _meleeEngagement.Snapshot, _lastCastCancelledAtMs);
 
     /// <summary>重置跨帧读条追踪、防重入状态与自身爆发节拍。</summary>
     public void Reset()
@@ -70,6 +78,7 @@ internal sealed class SamuraiTracker
         _lastRuntimeSessionId = 0;
         _lastSampledAtMs = long.MinValue;
         _lastWindowEndMs = 0;
+        _lastHistoryCount = -1;
         _lastIsCasting = false;
         _lastCastActionId = 0;
         _inCombat = false;
@@ -79,6 +88,8 @@ internal sealed class SamuraiTracker
         _lastBurstStartSampledAtMs = long.MinValue;
         _lastOwnBurstIntervalMs = 0;
         _lastOwnBurstActive = false;
+        _lastCastCancelledAtMs = long.MinValue;
+        _lastObservedCancelledHistoryAtMs = long.MinValue;
         ClearCasting();
         ClearPostCast();
     }
@@ -98,11 +109,13 @@ internal sealed class SamuraiTracker
 
         var isCastingNow = frame.Player.IsCasting == true;
         var castActionNow = frame.Player.CastActionId ?? 0;
+        var historyCountNow = frame.ExecutionHistory.Entries.Length;
         if (_hasObservedFrame
             && _lastTerritoryId == frame.Header.TerritoryId
             && _lastRuntimeSessionId == frame.Header.RuntimeSessionId
             && _lastSampledAtMs == frame.Header.SampledAtMs
             && _lastWindowEndMs == frame.Events.WindowEndMs
+            && _lastHistoryCount == historyCountNow
             && _lastIsCasting == isCastingNow
             && _lastCastActionId == castActionNow)
         {
@@ -114,6 +127,7 @@ internal sealed class SamuraiTracker
         _lastRuntimeSessionId = frame.Header.RuntimeSessionId;
         _lastSampledAtMs = frame.Header.SampledAtMs;
         _lastWindowEndMs = frame.Events.WindowEndMs;
+        _lastHistoryCount = historyCountNow;
         _lastIsCasting = isCastingNow;
         _lastCastActionId = castActionNow;
 
@@ -148,6 +162,8 @@ internal sealed class SamuraiTracker
 
         if (!inCombat || frame.Player.IsDead == true)
         {
+            _lastCastCancelledAtMs = long.MinValue;
+            _lastObservedCancelledHistoryAtMs = long.MinValue;
             ClearCasting();
             ClearPostCast();
             return;
@@ -178,10 +194,17 @@ internal sealed class SamuraiTracker
         }
 
         var gauge = frame.JobGauge?.Samurai ?? default;
-        if (sawCastCancelled
-            || (_castingActionId != 0 && IsHistoryTerminallyFailed(frame, _castingActionId, _castingStartedAtMs))
-            || (_postCastActionId != 0 && IsHistoryTerminallyFailed(frame, _postCastActionId, _postCastCompletedAtMs - 2_000)))
+        var historyCancelled = (_castingActionId != 0 && IsHistoryTerminallyFailed(frame, _castingActionId, _castingStartedAtMs))
+            || (_postCastActionId != 0 && IsHistoryTerminallyFailed(frame, _postCastActionId, _postCastCompletedAtMs - 2_000));
+        var immediateCancelledAtMs = TryFindNewCancelledCastHistory(frame, _lastObservedCancelledHistoryAtMs);
+        if (immediateCancelledAtMs != long.MinValue)
+            _lastObservedCancelledHistoryAtMs = immediateCancelledAtMs;
+
+        if (sawCastCancelled || historyCancelled || immediateCancelledAtMs != long.MinValue)
         {
+            _lastCastCancelledAtMs = sawCastCancelled || historyCancelled
+                ? frame.Header.SampledAtMs
+                : (immediateCancelledAtMs > 0 ? immediateCancelledAtMs : frame.Header.SampledAtMs);
             ClearCasting();
             ClearPostCast();
             return;
@@ -388,6 +411,25 @@ internal sealed class SamuraiTracker
         }
 
         return false;
+    }
+
+    private static long TryFindNewCancelledCastHistory(ICombatFrame frame, long lastObservedCancelledAtMs)
+    {
+        var entries = frame.ExecutionHistory.Entries.Span;
+        if (entries.IsEmpty)
+            return long.MinValue;
+
+        var sinceMs = frame.Header.SampledAtMs - CastCancelGraceMs;
+        for (var i = entries.Length - 1; i >= 0; i--)
+        {
+            ref readonly var entry = ref entries[i];
+            if (entry.OccurredAtMs < sinceMs || entry.OccurredAtMs <= lastObservedCancelledAtMs)
+                continue;
+            if (entry.State == ExecutionHistoryState.Cancelled && IsCastIaijutsuOrOgi(entry.ActualId))
+                return entry.OccurredAtMs;
+        }
+
+        return long.MinValue;
     }
 
     private static bool IsCastIaijutsuOrOgi(uint actionId) =>

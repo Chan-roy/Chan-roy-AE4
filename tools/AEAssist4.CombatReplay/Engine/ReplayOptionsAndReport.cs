@@ -50,10 +50,10 @@ public sealed class CombatReplayOptions
     /// <summary>直接传入的机制模块实例（优先于 <see cref="ModuleKey"/> 按包加载）。</summary>
     public EncounterModule? ModuleInstance { get; init; }
 
-    /// <summary>目标机制模块键名（从 <c>data/duties/</c> 加载，如 <c>ucob</c>）。</summary>
+    /// <summary>目标机制模块键名（从 <c>data/packs/_official/duties/</c> 加载，如 <c>ucob</c>）。</summary>
     public string? ModuleKey { get; init; }
 
-    /// <summary>副本纯数据目录（默认自动探测 <c>data/duties</c>）。</summary>
+    /// <summary>副本纯数据目录（默认自动探测 <c>data/packs/_official/duties</c>）。</summary>
     public string? DutiesDirectory { get; init; }
 
     /// <summary>可选用户覆写脚本文件或目录（注入离线 overlay 供 <see cref="EncounterHost"/> 编译执行）。</summary>
@@ -74,8 +74,8 @@ public sealed class CombatReplayOptions
     /// <summary>网络 10Hz + 双向 150ms 延迟仿真配置。</summary>
     public NetworkSimulationProfile NetworkProfile { get; init; } = NetworkSimulationProfile.Standard150Ms;
 
-    /// <summary>是否启用双轨异步求解器（默认 true）。</summary>
-    public bool AsyncSolverEnabled { get; init; } = true;
+    /// <summary>是否启用双轨异步求解器（虚拟时钟回放默认 false，避免真实后台线程与虚拟时钟竞态）。</summary>
+    public bool AsyncSolverEnabled { get; init; } = false;
 
     /// <summary>常规跑速（yalms/s，默认 6.0）。</summary>
     public float MoveSpeedYalmsPerSec { get; init; } = 6.0f;

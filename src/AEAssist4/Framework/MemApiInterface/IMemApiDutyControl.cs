@@ -110,6 +110,21 @@ public interface IMemApiDutyControl
     /// <summary>读取当前已装备物品耐久摘要（<paramref name="thresholdPercent"/> 为告警阈值 0–100）；不可读返回全 0 摘要。</summary>
     EquipmentDurabilitySummary ReadEquippedDurability(int thresholdPercent = 20);
 
+    /// <summary>读取玩家当前平均装等（按游戏口径：12 个部位平均，无副手时主手计两次）；不可读时返回 0。</summary>
+    int ReadAverageItemLevel() => 0;
+
+    /// <summary>读取副本需求装等（<c>ContentFinderCondition.ItemLevelRequired</c>）；无需求或不可读时返回 0。</summary>
+    int GetDutyItemLevelRequired(uint contentFinderConditionId) => 0;
+
+    /// <summary>查询是否为练级随机中的迷宫，数据不可读时返回 false。</summary>
+    bool IsLevelingDungeon(uint contentFinderConditionId) => false;
+
+    /// <summary>查询指定副本是否已解锁；离线或原生状态不可读时返回 true 以免误拦截。</summary>
+    bool IsDutyUnlocked(uint contentFinderConditionId) => true;
+
+    /// <summary>使当前缓存的平均装等失效，下次读取时立即重算。</summary>
+    void InvalidateItemLevelCache() { }
+
     /// <summary>尝试执行自身修理已装备物品；不可用或修理失败返回 false。</summary>
     bool TrySelfRepairEquipped();
 

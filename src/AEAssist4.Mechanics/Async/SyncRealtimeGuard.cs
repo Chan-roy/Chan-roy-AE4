@@ -59,6 +59,8 @@ public readonly struct RealtimeGuardInput
     public SolverConfig? SolverConfig { get; init; }
     /// <summary>调用方将自行执行同步回退求解时置为 true，避免护栏内部重复同步求解。</summary>
     public bool SkipReflexSolve { get; init; }
+    /// <summary>纯辅助模式（<c>ControlMovement == false</c>）：手动走位偏离建议轨迹或晚提交拼接失配时不触发回退告警，仅静默请求重规划（不抑制真实危险告警）。</summary>
+    public bool AssistOnlyMode { get; init; }
     /// <summary>玩家当前非平面遍历状态、所在岛屿与滞空锁快照。</summary>
     public TraversalStateSnapshot TraversalState { get; init; }
 }
@@ -103,6 +105,8 @@ public sealed class SyncRealtimeGuard
 {
     /// <summary>追踪偏差熔断阈值（yalms）。</summary>
     public const float MaxTrackingDeviationYalms = 0.60f;
+    /// <summary>沿当前步行折线超前时允许按垂距放行的最大点距上限（yalms；超出说明发生位移/瞬移跳变，必须立即重解）。</summary>
+    public const float MaxForwardLeadLineRelaxYalms = 1.40f;
     /// <summary>最大允许方案陈旧度（毫秒）。</summary>
     public const long MaxAllowedStalenessMs = 150L;
     /// <summary>轻超时最大允许点距拼接误差（yalms）。</summary>
@@ -141,6 +145,23 @@ public sealed class SyncRealtimeGuard
         _hasActivePlan = false; _hasPendingPlan = false;
     }
 
+    /// <summary>
+    /// 直接采纳同步回退或冷启动求解产出的有效轨迹方案作为当前活跃轨迹，
+    /// 消除同步回退与后台异步旧计划之间 20ms 级高频目标往返跳变（零堆分配）。
+    /// </summary>
+    public bool AdoptSyncPlan(CommittedTrajectoryPlan syncPlan, ulong currentEpoch)
+    {
+        ArgumentNullException.ThrowIfNull(syncPlan);
+        if (!syncPlan.IsValid || syncPlan.WasPreempted || syncPlan.Epoch != currentEpoch)
+            return false;
+
+        _activePlan.CopyFrom(syncPlan);
+        _hasActivePlan = true;
+        _pendingPlan.Clear();
+        _hasPendingPlan = false;
+        return true;
+    }
+
     /// <summary>登记候选轨迹。</summary>
     public bool StageCandidatePlan(CommittedTrajectoryPlan candidate, ulong currentEpoch)
     {
@@ -173,7 +194,7 @@ public sealed class SyncRealtimeGuard
         if (stillness.IsEnforcedAt(input.NowSec, in latencyBudget))
         {
             var effectiveMode = stillness.Mode != WorldSpecialMode.None ? stillness.Mode : WorldSpecialMode.Pyretic;
-            var suppressActions = effectiveMode != WorldSpecialMode.NoMovement;
+            var suppressActions = effectiveMode == WorldSpecialMode.Pyretic;
             return new RealtimeGuardDecision
             {
                 Reason = RealtimeGuardReason.StillnessEmergencyStop, NeedsMove = false,
@@ -196,14 +217,34 @@ public sealed class SyncRealtimeGuard
             else { _pendingPlan.Clear(); _hasPendingPlan = false; lateMismatch = true; }
         }
 
-        var selfUnsafe = !traversalState.IsAirborneOrLocked
-            && HasImminentHazardViolation(frameHazards, input.SelfPositionXZ, input.NowSec, input.LatencyBudget, in traversalState);
         var arrivalDeadband = input.SolverConfig is { ArrivalDeadbandYalms: > 0.05f } cfgDeadband
             ? cfgDeadband.ArrivalDeadbandYalms
             : 0.25f;
         var effectiveSafetyMargin = input.SolverConfig is { SafetyMarginYalms: > 0f } cfgMargin
             ? cfgMargin.SafetyMarginYalms
             : input.LatencyBudget.SpatialMarginYalms;
+        var effectiveCushionSec = MathF.Max(
+            input.SolverConfig is { SnapshotCushionSec: > 0f } cfgCushion
+                ? cfgCushion.SnapshotCushionSec
+                : SolverConfig.Default.SnapshotCushionSec,
+            input.LatencyBudget.ComputeExitMarginSec(willStopAtGoal: true));
+        var baseCompletionHorizonSec = input.SolverConfig is { L0HorizonSafeSec: > 0f } cfgHorizon
+            ? cfgHorizon.L0HorizonSafeSec
+            : SolverConfig.Default.L0HorizonSafeSec;
+        var maxLongCastHorizonSec = input.SolverConfig is { MaxLongCastHorizonSec: > 0f } cfgMaxLong
+            ? cfgMaxLong.MaxLongCastHorizonSec
+            : SolverConfig.Default.MaxLongCastHorizonSec;
+        var completionHorizonSec = HybridAvoidanceSolver.ComputeEffectiveHorizonSecForSpan(
+            frameHazards,
+            input.SelfPositionXZ,
+            input.NowSec,
+            baseCompletionHorizonSec,
+            maxLongCastHorizonSec,
+            effectiveSafetyMargin,
+            effectiveCushionSec,
+            in traversalState);
+        var selfUnsafe = !traversalState.IsAirborneOrLocked
+            && HasImminentHazardViolation(frameHazards, input.SelfPositionXZ, input.NowSec, input.LatencyBudget, effectiveSafetyMargin, in traversalState);
 
         if (_hasActivePlan && input.NowSec > _activePlan.EndSec)
         {
@@ -212,7 +253,7 @@ public sealed class SyncRealtimeGuard
                 && !selfUnsafe
                 && !lateMismatch
                 && Vector2.Distance(input.SelfPositionXZ, _activePlan.TargetPointXZ) <= arrivalDeadband + 0.05f
-                && IsPositionSafeForCompletion(frameHazards, input.SelfPositionXZ, input.NowSec, effectiveSafetyMargin, in traversalState)
+                && IsPositionSafeForCompletion(frameHazards, input.SelfPositionXZ, input.NowSec, effectiveSafetyMargin, completionHorizonSec, effectiveCushionSec, in traversalState)
                 && input.Goal.IsSatisfiedAt(input.SelfPositionXZ))
             {
                 return new RealtimeGuardDecision
@@ -246,8 +287,48 @@ public sealed class SyncRealtimeGuard
                 };
             }
 
-            if (selfUnsafe || lateMismatch)
-                return BuildReflex(in input, frameHazards, lateMismatch ? RealtimeGuardReason.LateCommitMismatch : RealtimeGuardReason.ImminentHazardReflexFallback, gazeActive, gazeFacing, input.TurretModeEnabled);
+            var selfThreatenedWithoutPlan = selfUnsafe
+                || (!traversalState.IsAirborneOrLocked
+                    && HasDelayedSnapshotViolation(frameHazards, input.SelfPositionXZ, input.NowSec, effectiveSafetyMargin, effectiveCushionSec, in traversalState));
+            if (selfThreatenedWithoutPlan)
+                return BuildReflex(in input, frameHazards, RealtimeGuardReason.ImminentHazardReflexFallback, gazeActive, gazeFacing, input.TurretModeEnabled);
+            if (lateMismatch)
+            {
+                if (input.AssistOnlyMode)
+                {
+                    _activePlan.Clear();
+                    _hasActivePlan = false;
+                    return new RealtimeGuardDecision
+                    {
+                        Reason = RealtimeGuardReason.IdleSafe,
+                        TargetPointXZ = input.SelfPositionXZ,
+                        HasFacingLock = gazeActive,
+                        LockedFacingRad = gazeActive ? gazeFacing : input.SelfFacingRad,
+                        SuppressTargetFacingActions = gazeActive,
+                        StopAutoAttack = gazeActive,
+                        GuardFallbackActive = false,
+                        RequestReplan = true
+                    };
+                }
+                return BuildReflex(in input, frameHazards, RealtimeGuardReason.LateCommitMismatch, gazeActive, gazeFacing, input.TurretModeEnabled);
+            }
+
+            if (input.AssistOnlyMode && _hasActivePlan)
+            {
+                _activePlan.Clear();
+                _hasActivePlan = false;
+                return new RealtimeGuardDecision
+                {
+                    Reason = RealtimeGuardReason.IdleSafe,
+                    TargetPointXZ = input.SelfPositionXZ,
+                    HasFacingLock = gazeActive,
+                    LockedFacingRad = gazeActive ? gazeFacing : input.SelfFacingRad,
+                    SuppressTargetFacingActions = gazeActive,
+                    StopAutoAttack = gazeActive,
+                    GuardFallbackActive = false,
+                    RequestReplan = true
+                };
+            }
 
             return new RealtimeGuardDecision
             {
@@ -307,12 +388,61 @@ public sealed class SyncRealtimeGuard
         {
             _activePlan.Clear();
             _hasActivePlan = false;
+            if (input.AssistOnlyMode)
+            {
+                if (selfUnsafe
+                    || (!traversalState.IsAirborneOrLocked
+                        && HasDelayedSnapshotViolation(frameHazards, input.SelfPositionXZ, input.NowSec, effectiveSafetyMargin, effectiveCushionSec, in traversalState)))
+                {
+                    return BuildReflex(in input, frameHazards, RealtimeGuardReason.ImminentHazardReflexFallback, gazeActive, gazeFacing, input.TurretModeEnabled);
+                }
+
+                return new RealtimeGuardDecision
+                {
+                    Reason = RealtimeGuardReason.IdleSafe,
+                    TargetPointXZ = input.SelfPositionXZ,
+                    HasFacingLock = gazeActive,
+                    LockedFacingRad = gazeActive ? gazeFacing : input.SelfFacingRad,
+                    SuppressTargetFacingActions = gazeActive,
+                    StopAutoAttack = gazeActive,
+                    GuardFallbackActive = false,
+                    RequestReplan = true
+                };
+            }
+
             return BuildReflex(in input, frameHazards, RealtimeGuardReason.TrackingDeviationFallback, gazeActive, gazeFacing, input.TurretModeEnabled);
         }
-        if (selfUnsafe)
+        var activeSegMove = !sample.IsWaiting && !sample.IsCompleted && sample.MoveMode != TrajectoryMoveMode.Stop;
+        // 若当前计划静止且延迟快照 AoE 已进入快照缓冲窗，或新刷出的即时危险覆盖了当前计划到达落点，则立即熔断回退。
+        // 到达落点检测仅收窄至 ImminentHazardHorizonSec（0.30s + 快照缓冲），防止远期 Wave +1 威胁误熔断正在执行的 Wave 0 / L2 SIPP 逃生计划。
+        var stationaryDelayedThreat = !activeSegMove
+            && !traversalState.IsAirborneOrLocked
+            && HasDelayedSnapshotViolation(frameHazards, input.SelfPositionXZ, input.NowSec, effectiveSafetyMargin, effectiveCushionSec, in traversalState);
+        var planTargetCompromised = activeSegMove
+            && _activePlan.Tier != SolveTier.Unavoidable
+            && !traversalState.IsAirborneOrLocked
+            && !IsPositionSafeForCompletion(
+                frameHazards,
+                _activePlan.TargetPointXZ,
+                MathF.Max(input.NowSec, _activePlan.EndSec),
+                effectiveSafetyMargin,
+                ImminentHazardHorizonSec,
+                effectiveCushionSec,
+                in traversalState);
+        // 若已提交的计划携带生存必选的离散位移救援且落点安全，不得因原地/保底步行终点仍在即发危险内而误熔断丢弃位移计划。
+        var mobilityRescueActive = _activePlan.PlannedMobility.HasAction
+            && _activePlan.PlannedMobility.IsSurvivalMandatory
+            && IsPositionSafeForCompletion(
+                frameHazards,
+                _activePlan.PlannedMobility.LandingPosXZ,
+                MathF.Max(input.NowSec, _activePlan.PlannedMobility.ExecuteAtSec),
+                effectiveSafetyMargin,
+                ImminentHazardHorizonSec,
+                effectiveCushionSec,
+                in traversalState);
+        if (!mobilityRescueActive && (selfUnsafe || stationaryDelayedThreat || planTargetCompromised))
             return BuildReflex(in input, frameHazards, RealtimeGuardReason.ImminentHazardReflexFallback, gazeActive, gazeFacing, input.TurretModeEnabled);
 
-        var activeSegMove = !sample.IsWaiting && !sample.IsCompleted && sample.MoveMode != TrajectoryMoveMode.Stop;
         var lookaheadTargetXZ = sample.SegmentEndXZ;
         var stage0Count = _activePlan.GetStage0SegmentCount();
         var activeSegIndex = sample.ActiveSegmentIndex;
@@ -341,7 +471,7 @@ public sealed class SyncRealtimeGuard
         var distToTarget = Vector2.Distance(input.SelfPositionXZ, lookaheadTargetXZ);
         var withinFinalSafeDeadband = isFinalStage0Seg
             && distToTarget <= arrivalDeadband
-            && IsPositionSafeForCompletion(frameHazards, input.SelfPositionXZ, input.NowSec, effectiveSafetyMargin, in traversalState)
+            && IsPositionSafeForCompletion(frameHazards, input.SelfPositionXZ, input.NowSec, effectiveSafetyMargin, completionHorizonSec, effectiveCushionSec, in traversalState)
             && input.Goal.IsSatisfiedAt(input.SelfPositionXZ);
 
         var needsMove = activeSegMove
@@ -362,17 +492,46 @@ public sealed class SyncRealtimeGuard
         };
     }
 
-    /// <summary>求解多凝视禁止弧并集补集下的最小转角安全朝向。</summary>
+    private const float ProgressiveGazeMaxTightenSourceRad = MathF.PI * 0.45f;
+    private const float ProgressiveGazeTightHalfAngleRad = MathF.PI * 0.30f;
+    private const float ProgressiveGazeMinimalHalfAngleRad = MathF.PI * 0.26f;
+
+    /// <summary>求解多凝视禁止弧并集补集下的最小转角安全朝向（3+ 眼宽弧覆满整圆时按 0.30π → 0.26π 渐进收紧）。</summary>
     public static bool TrySolveMinimumSafeFacing(
         float currentFacingRad, float nowSec, in LatencyBudgetModel budget,
         ReadOnlySpan<ForbiddenFacingArc> primary, ReadOnlySpan<ForbiddenFacingArc> secondary, out float safeFacingRad)
     {
+        var norm = MechanicsMath.WrapAngleRad(currentFacingRad);
+        if (!TrySolveMinimumSafeFacingPass(norm, nowSec, in budget, primary, secondary, maxGazeHalfAngleClampRad: 0f, out safeFacingRad, out var hasActiveArc))
+        {
+            if (!hasActiveArc)
+                return false;
+            if (!TrySolveMinimumSafeFacingPass(norm, nowSec, in budget, primary, secondary, ProgressiveGazeTightHalfAngleRad, out safeFacingRad, out _)
+                && !TrySolveMinimumSafeFacingPass(norm, nowSec, in budget, primary, secondary, ProgressiveGazeMinimalHalfAngleRad, out safeFacingRad, out _))
+            {
+                safeFacingRad = MechanicsMath.WrapAngleRad(norm + MathF.PI);
+            }
+        }
+        return true;
+    }
+
+    private static bool TrySolveMinimumSafeFacingPass(
+        float norm, float nowSec, in LatencyBudgetModel budget,
+        ReadOnlySpan<ForbiddenFacingArc> primary, ReadOnlySpan<ForbiddenFacingArc> secondary,
+        float maxGazeHalfAngleClampRad, out float safeFacingRad, out bool hasActiveArc)
+    {
         Span<AngleInterval> raw = stackalloc AngleInterval[64];
         var rawCount = 0;
-        AppendActiveArcs(primary, nowSec, budget, raw, ref rawCount);
-        AppendActiveArcs(secondary, nowSec, budget, raw, ref rawCount);
-        if (rawCount == 0) { safeFacingRad = MechanicsMath.WrapAngleRad(currentFacingRad); return false; }
+        AppendActiveArcs(primary, nowSec, budget, raw, ref rawCount, maxGazeHalfAngleClampRad);
+        AppendActiveArcs(secondary, nowSec, budget, raw, ref rawCount, maxGazeHalfAngleClampRad);
+        if (rawCount == 0)
+        {
+            hasActiveArc = false;
+            safeFacingRad = norm;
+            return false;
+        }
 
+        hasActiveArc = true;
         for (var i = 1; i < rawCount; i++)
         {
             var k = raw[i]; var j = i - 1;
@@ -388,7 +547,6 @@ public sealed class SyncRealtimeGuard
         }
         merged[mCount++] = cur;
 
-        var norm = MechanicsMath.WrapAngleRad(currentFacingRad);
         var forbidden = false;
         for (var i = 0; i < mCount; i++)
             if (norm >= merged[i].Start - 1e-5f && norm <= merged[i].End + 1e-5f) { forbidden = true; break; }
@@ -408,8 +566,14 @@ public sealed class SyncRealtimeGuard
             var turnB = MathF.Abs(MechanicsMath.WrapAngleRad(candB - norm));
             if (turnB < bestTurn) { bestTurn = turnB; best = candB; }
         }
-        safeFacingRad = float.IsFinite(bestTurn) ? best : MechanicsMath.WrapAngleRad(norm + MathF.PI);
-        return true;
+        if (float.IsFinite(bestTurn))
+        {
+            safeFacingRad = best;
+            return true;
+        }
+
+        safeFacingRad = MechanicsMath.WrapAngleRad(norm + MathF.PI);
+        return false;
     }
 
     private RealtimeGuardDecision BuildReflex(in RealtimeGuardInput input, ReadOnlySpan<HazardPrimitive> hazards, RealtimeGuardReason reason, bool gazeActive, float gazeFacing, bool turretModeEnabled = false)
@@ -514,6 +678,22 @@ public sealed class SyncRealtimeGuard
         if (Vector2.Distance(selfPosXZ, pendingSample.PositionXZ) <= MaxLateCommitSpliceErrorYalms)
             return true;
 
+        // 携带生存必选离散位移救援且落点安全时，允许在最大追踪偏差内直接接管，避免保底步行中点/等待段处于即发危险内触发 LateCommitMismatch 丢弃救命位移。
+        if (pending.PlannedMobility.HasAction
+            && pending.PlannedMobility.IsSurvivalMandatory
+            && Vector2.Distance(selfPosXZ, pendingSample.PositionXZ) <= MaxTrackingDeviationYalms
+            && IsPositionSafeForCompletion(
+                frameHazards,
+                pending.PlannedMobility.LandingPosXZ,
+                MathF.Max(nowSec, pending.PlannedMobility.ExecuteAtSec),
+                budget.SpatialMarginYalms,
+                ImminentHazardHorizonSec,
+                budget.ComputeExitMarginSec(true),
+                in traversalState))
+        {
+            return true;
+        }
+
         // 放宽刚性点距误杀：对于可跑动首段，校验点到首段折线的垂距与直达可行性。
         var stage0Count = pending.GetStage0SegmentCount();
         if (stage0Count <= 0
@@ -539,7 +719,7 @@ public sealed class SyncRealtimeGuard
         if ((!domain.Arena.IsUnbounded || domain.FloorGrid is { HasData: true })
             && (!domain.ContainsWalkable(selfPosXZ, nowSec) || !domain.ContainsWalkable(mid, nowSec)))
             return false;
-        if (!traversalState.IsAirborneOrLocked && HasImminentHazardViolation(frameHazards, mid, nowSec, in budget, in traversalState))
+        if (!traversalState.IsAirborneOrLocked && HasImminentHazardViolation(frameHazards, mid, nowSec, in budget, budget.SpatialMarginYalms, in traversalState))
             return false;
 
         return true;
@@ -551,7 +731,7 @@ public sealed class SyncRealtimeGuard
         Vector2 selfPosXZ)
     {
         var pointErr = Vector2.Distance(selfPosXZ, sample.PositionXZ);
-        if (pointErr <= MaxTrackingDeviationYalms)
+        if (pointErr <= MaxTrackingDeviationYalms || pointErr > MaxForwardLeadLineRelaxYalms)
             return pointErr;
 
         // 玩家在规划折线上略微超前（例如疾跑或起步更快）时，按当前段的垂距与端点距离放行，避免误熔断。
@@ -579,15 +759,21 @@ public sealed class SyncRealtimeGuard
         Vector2 pos,
         float nowSec,
         float safetyMargin,
+        float horizonSec,
+        float snapshotCushionSec,
         in TraversalStateSnapshot traversalState)
     {
+        var horizonEnd = nowSec + MathF.Max(ImminentHazardHorizonSec, horizonSec);
         for (var i = 0; i < hazards.Length; i++)
         {
             if (!HybridAvoidanceSolver.TryFilterHazardForState(in hazards[i], nowSec, in traversalState, out var h))
                 continue;
+            if (h.DangerWeight <= 0f || h.EndSec <= nowSec || h.StartSec - snapshotCushionSec > horizonEnd)
+                continue;
             var winStart = MathF.Max(nowSec, h.StartSec);
-            var winEnd = MathF.Min(nowSec + ImminentHazardHorizonSec, h.EndSec);
-            if (winEnd < winStart) continue;
+            var winEnd = MathF.Min(horizonEnd + snapshotCushionSec, h.EndSec);
+            if (winEnd < winStart)
+                winEnd = winStart;
             if (!HazardSweep.IsPointSafeAcross(in h, pos, winStart, winEnd, safetyMargin, safetyMargin))
                 return false;
         }
@@ -599,6 +785,30 @@ public sealed class SyncRealtimeGuard
         Vector2 pos,
         float nowSec,
         in LatencyBudgetModel budget,
+        float safetyMargin,
+        in TraversalStateSnapshot traversalState)
+    {
+        var margin = MathF.Max(budget.SpatialMarginYalms, safetyMargin);
+        var horizonEnd = nowSec + ImminentHazardHorizonSec;
+        for (var i = 0; i < hazards.Length; i++)
+        {
+            if (!HybridAvoidanceSolver.TryFilterHazardForState(in hazards[i], nowSec, in traversalState, out var h))
+                continue;
+            if (h.DangerWeight <= 0f || h.StartSec > horizonEnd || h.EndSec <= nowSec) continue;
+            var winStart = MathF.Max(nowSec, h.StartSec);
+            var winEnd = MathF.Min(horizonEnd, h.EndSec);
+            if (!HazardSweep.IsPointSafeAcross(in h, pos, winStart, winEnd, margin, margin))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool HasDelayedSnapshotViolation(
+        ReadOnlySpan<HazardPrimitive> hazards,
+        Vector2 pos,
+        float nowSec,
+        float safetyMargin,
+        float snapshotCushionSec,
         in TraversalStateSnapshot traversalState)
     {
         var horizonEnd = nowSec + ImminentHazardHorizonSec;
@@ -606,23 +816,35 @@ public sealed class SyncRealtimeGuard
         {
             if (!HybridAvoidanceSolver.TryFilterHazardForState(in hazards[i], nowSec, in traversalState, out var h))
                 continue;
-            if (h.StartSec > horizonEnd || h.EndSec <= nowSec) continue;
+            if (h.DangerWeight <= 0f || h.EndSec <= nowSec || h.StartSec - snapshotCushionSec > horizonEnd)
+                continue;
             var winStart = MathF.Max(nowSec, h.StartSec);
-            var winEnd = MathF.Min(horizonEnd, h.EndSec);
-            if (!HazardSweep.IsPointSafeAcross(in h, pos, winStart, winEnd, budget.SpatialMarginYalms, budget.SpatialMarginYalms))
+            var winEnd = MathF.Min(horizonEnd + snapshotCushionSec, h.EndSec);
+            if (winEnd < winStart)
+                winEnd = winStart;
+            if (!HazardSweep.IsPointSafeAcross(in h, pos, winStart, winEnd, safetyMargin, safetyMargin))
                 return true;
         }
         return false;
     }
 
-    private static void AppendActiveArcs(ReadOnlySpan<ForbiddenFacingArc> arcs, float nowSec, in LatencyBudgetModel budget, Span<AngleInterval> dest, ref int count)
+    private static void AppendActiveArcs(
+        ReadOnlySpan<ForbiddenFacingArc> arcs, float nowSec, in LatencyBudgetModel budget,
+        Span<AngleInterval> dest, ref int count, float maxGazeHalfAngleClampRad = 0f)
     {
         for (var i = 0; i < arcs.Length; i++)
         {
             ref readonly var arc = ref arcs[i];
             if (arc.HalfAngleRad <= 1e-5f) continue;
             if (nowSec < arc.ActivateAtSec - budget.ComputeFacingPreLockSec(arc.IsReturnStun) || nowSec > arc.ExpireAtSec) continue;
-            var half = Math.Clamp(arc.HalfAngleRad, 0f, MathF.PI);
+            var rawHalf = arc.HalfAngleRad;
+            if (maxGazeHalfAngleClampRad > 0f
+                && rawHalf > maxGazeHalfAngleClampRad
+                && rawHalf <= ProgressiveGazeMaxTightenSourceRad)
+            {
+                rawHalf = maxGazeHalfAngleClampRad;
+            }
+            var half = Math.Clamp(rawHalf, 0f, MathF.PI);
             if (half >= MathF.PI - 1e-4f) { if (count < dest.Length) dest[count++] = new(-MathF.PI, MathF.PI); continue; }
             var c = MechanicsMath.WrapAngleRad(arc.CenterAngleRad);
             var s = c - half; var e = c + half;

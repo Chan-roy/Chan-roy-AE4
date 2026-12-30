@@ -4,6 +4,8 @@ using AEAssist4.Config;
 using AEAssist4.Framework.Automation;
 using AEAssist4.Framework.Log;
 using AEAssist4.Jobs;
+using AEAssist4.Jobs.Viper;
+using System.Runtime.CompilerServices;
 using ContractErrorCode = AEAssist4.CombatRoutine.Contracts.ErrorCode;
 using ContractExecutionResult = AEAssist4.CombatRoutine.Contracts.ActionExecutionResult;
 // 逐类型别名而非整个命名空间 using：后者会把 MemApi 的 ActionKind 引进来，与契约侧同名枚举冲突。
@@ -56,18 +58,32 @@ public sealed class CombatScheduler
     private readonly Action<CommittedActionNotice>? _onActionCommitted;
     private readonly Action<uint, long>? _onMechanicActionSubmitted;
     private readonly IMobilityScheduleSource? _mobilitySource;
+    private AEAssist4.Framework.MemApi.IMemApiMovement? _movementApi;
     private MobilityScheduleRequest? _pendingMobility;
     private uint _inFlightMobilityActionId;
+    private AttemptId _inFlightMobilityAttemptId;
     private long _inFlightMobilityLockUntilMs = long.MinValue;
     private long _epoch = 1;
-    private long _executingFrame = long.MinValue;
+    // 本次执行所属的 Update 序号（由唯一框架派发入口分配）：同毫秒的两次 Update 也互不共享提交配额。
+    private long _executingUpdateSeq = long.MinValue;
     // 最后一次已知的帧时间戳（供帧外暂停/停止/卸载/换 scope 使用）；首帧前为 0。
     private long _lastFrameMs;
     private uint _lastGcdActionId;
     private long _lastGcdCycle = -1;
+    // 观测到的本地蝰蛇战技与蛇尾/祖灵追击实际生效记录（涵盖自动提交与玩家手动施放）。
+    private long _lastObservedViperGcdEpoch = -1;
+    private ulong _lastObservedViperGcdActorId;
+    private uint _lastObservedViperGcdActionId;
+    private long _lastObservedViperGcdEffectiveAtMs = long.MinValue;
+    private long _lastObservedViperGcdCycle = -1;
+    private long _lastObservedViperFollowupEpoch = -1;
+    private ulong _lastObservedViperFollowupActorId;
+    private long _lastObservedViperFollowupEffectiveAtMs = long.MinValue;
+    private long _lastObservedViperFollowupCycle = -1;
     private bool _submittedThisFrame;
     private bool _stopped;
     private bool _observedInCombat;
+    private AttemptId? _deferredCombatEndCast;
     /// <summary>开怪窗口还剩多少毫秒（0 = 没开）。诊断心跳与离线用例读这一个读数。</summary>
     internal long PullWindowRemainingMs => _pullWindow.RemainingMs(_lastFrameMs);
     internal bool IsPullWindowOpen(long nowMs) => _pullWindow.IsOpen(nowMs);
@@ -81,6 +97,21 @@ public sealed class CombatScheduler
     private AttemptId _pendingLockAttemptId;
     private long _pendingLockStartMs;
     private long _pendingLockUntilMs = long.MinValue;
+    // 记录 FFXIV 450ms 原生排队窗内已提交但尚未体现在 frame.Player.IsCasting 的硬读条 GCD，以及近期位移技提交时刻（含 ACR 主动位移）。
+    private AttemptId _pendingQueuedCastAttemptId;
+    private long _pendingQueuedCastTotalMs;
+    private long _pendingQueuedCastStartsAtMs;
+    private long _pendingQueuedCastExpiresAtMs = long.MinValue;
+    // v3 纯前瞻只读“下一发读条”预告：调度器持有发布/撤销权；它不是受理承诺、不建立冻结、不证明停稳。
+    private readonly IOutlookCastPreviewChannel? _outlookPreview;
+    private bool _outlookInvokedThisFrame;
+    private bool _outlookPreviewPublished;
+    private ulong _outlookPreviewTargetId;
+    private long _outlookPreviewPhaseToken;
+    private long _outlookPreviewEpoch;
+    private long _outlookPreviewExpiresAtMs = long.MinValue;
+    private long _lastAnyMobilitySubmittedAtMs = long.MinValue;
+    private long _lastChannelActionSubmittedAtMs = long.MinValue;
     // 结算上下文：逐帧更新后由 OnAttemptTransition 读取；detach 场景下 _settleFrame 为 null。
     private long _settleAtMs;
     private IRotationCallbackHost? _settleRotation;
@@ -91,19 +122,27 @@ public sealed class CombatScheduler
     private bool _stopFlushNeedStopBeforeNextCast;
     private int _stopFlushMarginMs = Movement.MovementArbiter.DefaultStopFlushMarginMs;
     private int _stopFlushPlannedNextCastMs;
+    private const long UnpredictedBossSpinWindowMs = 400L;
+    private const float UnpredictedBossSpinThresholdRad = 0.5235988f; // 30°
+    private ulong _lastTnTargetId;
+    private float _lastTnTargetFacingRad;
+    private long _lastTnTargetSpinMs = long.MinValue;
     private bool _stopFlushAwaitingArbiterStop;
 
 
-    public CombatScheduler(bool diagnosticsEnabled = true) : this(diagnosticsEnabled, null) { }
+    public CombatScheduler(bool diagnosticsEnabled = true, IOutlookCastPreviewChannel? outlookPreview = null)
+        : this(diagnosticsEnabled, null, outlookPreview: outlookPreview) { }
 
     internal CombatScheduler(
         bool diagnosticsEnabled,
         IMemApiAction? actions,
         Action<ulong, long>? onLineOfSightBlocked = null,
         bool serverActionEffectAvailable = true,
-        Func<bool>? isServerActionEffectAvailable = null)
+        Func<bool>? isServerActionEffectAvailable = null,
+        IOutlookCastPreviewChannel? outlookPreview = null)
     {
         _actions = actions;
+        _outlookPreview = outlookPreview;
         _callbackFrame = new(actions, onLineOfSightBlocked, _rangeChecks);
         _diagnostics = new(diagnosticsEnabled);
         _plan = new(_diagnostics);
@@ -126,8 +165,9 @@ public sealed class CombatScheduler
         Action<CommittedActionNotice>? onActionCommitted = null,
         IncomingDamageForecastTracker? damageForecast = null,
         Func<string?, string, bool>? timelineMitigationCoverage = null,
-        Action<uint, long>? onMechanicActionSubmitted = null)
-        : this(diagnosticsEnabled, actions, onLineOfSightBlocked, isServerActionEffectAvailable: isServerActionEffectAvailable)
+        Action<uint, long>? onMechanicActionSubmitted = null,
+        IOutlookCastPreviewChannel? outlookPreview = null)
+        : this(diagnosticsEnabled, actions, onLineOfSightBlocked, isServerActionEffectAvailable: isServerActionEffectAvailable, outlookPreview: outlookPreview)
     {
         _settings = settings;
         _timelineEvents = timelineEvents;
@@ -142,6 +182,33 @@ public sealed class CombatScheduler
     }
 
     internal AEAssist4.Framework.MemApi.IActionEffectTargetSource? ActionEffectTargetSource { get; init; }
+
+    /// <summary>供宿主或测试注入原生移动控制服务，避免热路径反复查询静态容器。</summary>
+    internal AEAssist4.Framework.MemApi.IMemApiMovement? MovementApi
+    {
+        get => _movementApi;
+        set => _movementApi = value;
+    }
+
+    /// <summary>供测试注入实时手动移动检测委托；为空时从宿主服务解析 <see cref="AEAssist4.Framework.MemApi.IMemApiMovement"/>。</summary>
+    internal Func<bool>? IsManualMovementActiveOverride { get; set; }
+
+    private bool IsLiveManualMovementActive()
+    {
+        if (IsManualMovementActiveOverride is { } probe)
+            return probe();
+        var movement = _movementApi ??= App.GetService<AEAssist4.Framework.MemApi.IMemApiMovement>();
+        return movement is not null && movement.IsManualMovementActive();
+    }
+
+    private bool IsLiveManualCastInterruptInputActive(bool isCasting)
+    {
+        if (IsManualMovementActiveOverride is { } probe)
+            return probe();
+        var movement = _movementApi ??= App.GetService<AEAssist4.Framework.MemApi.IMemApiMovement>();
+        var castLockSuppressingMove = movement is { IsCastMovementLockActive: true } && isCasting;
+        return movement is not null && !castLockSuppressingMove && movement.IsManualCastInterruptInputActive();
+    }
 
     private bool IsServerActionEffectAvailable => _isServerActionEffectAvailable?.Invoke() ?? true;
 
@@ -178,6 +245,36 @@ public sealed class CombatScheduler
     public ExecutionHostState LastHostState { get; private set; }
     // 当前 GCD 周期内已提交的 GCD 实际动作 ID（供近战身位广播第一层使用）。
     internal uint LastGcdActionId => _lastGcdActionId;
+
+    /// <summary>查询是否处于已提交原生排队硬读条尚未起条的短暂过渡窗内（零堆分配，防止机制模块在起条前抢步拉断读条）。</summary>
+    internal bool TryGetPendingQueuedHardcast(long nowMs, out long castTotalMs, out long remainingCastMs)
+    {
+        if (_pendingQueuedCastTotalMs <= 0L || nowMs > _pendingQueuedCastExpiresAtMs)
+        {
+            castTotalMs = 0L;
+            remainingCastMs = 0L;
+            return false;
+        }
+
+        castTotalMs = _pendingQueuedCastTotalMs;
+        remainingCastMs = Math.Max(0L, _pendingQueuedCastStartsAtMs - nowMs) + _pendingQueuedCastTotalMs;
+        return remainingCastMs > 0L;
+    }
+
+    /// <summary>当前是否存在已受理且记账、等待起条的排队硬读条（冻结只在请求受理后建立）。</summary>
+    public bool IsPendingQueuedCastActive => TryGetPendingQueuedHardcast(_lastFrameMs, out _, out _);
+
+    /// <summary>查询调度器近期是否提交过任意主动位移技（含 ACR 发起的以太步/魔纹步，用于滑行期间抑制非生存疾跑）。</summary>
+    internal bool HasRecentMobilitySubmission(long nowMs, long windowMs = 900L) =>
+        _lastAnyMobilitySubmittedAtMs != long.MinValue
+        && nowMs >= _lastAnyMobilitySubmittedAtMs
+        && (nowMs - _lastAnyMobilitySubmittedAtMs) <= windowMs;
+
+    /// <summary>查询调度器近期是否提交过移动即打断的引导/定身技（如忍者天地人、武士默想），供机制/运动在状态落地前冻结非紧急走位。</summary>
+    internal bool HasRecentChannelSubmission(long nowMs, long windowMs = SprintJobGuardrails.MovementCancellingChannelSubmitGraceMs) =>
+        _lastChannelActionSubmittedAtMs != long.MinValue
+        && nowMs >= _lastChannelActionSubmittedAtMs
+        && (nowMs - _lastChannelActionSubmittedAtMs) <= windowMs;
 
     /// <summary>Updates pre-cast stop-flush handshake state from movement arbitration (zero allocation).</summary>
     public void SetStopFlushState(
@@ -225,6 +322,7 @@ public sealed class CombatScheduler
     public void UnloadPublication()
     {
         _manualActions.Reset();
+        RevokeOutlookPreview("Unload");
         // 先使所有未确认 attempt 终止，再删除全部旧包 callback 可达的调度状态。
         BeginDetachedSettlement();
         _attempts.CancelSubmitted(_onAttemptTransition, _settleAtMs);
@@ -466,11 +564,16 @@ public sealed class CombatScheduler
     /// <summary>当前挂起的主动离散位移预约请求（无挂起时为 null）。</summary>
     public MobilityScheduleRequest? PendingScheduledMobility => _pendingMobility;
 
+    private const long HardPonrSlidecastWindowMaxMs = 450L;
+
     internal bool RequiresHardPonrCastCancel(in CombatFrame frame, float gcdRemainingMs = 0f)
     {
         if (_stopped)
             return false;
-        if (_priority.PendingSprint is { } sprint
+        var inSlidecastWindow = frame.Player.IsCasting == true
+            && frame.Player.CastRemainingMs is > 0 and <= HardPonrSlidecastWindowMaxMs;
+        if (!inSlidecastWindow
+            && _priority.PendingSprint is { } sprint
             && sprint.IsInHardPonrWindow(frame.Header.SampledAtMs)
             && IsSprintReadyForSchedule())
         {
@@ -482,7 +585,9 @@ public sealed class CombatScheduler
         {
             return true;
         }
-        if (_pendingMobility is { IsSurvivalMandatory: true } mobility
+        if (!inSlidecastWindow
+            && _pendingMobility is { IsSurvivalMandatory: true } mobility
+            && !IsLiveManualMovementActive()
             && mobility.IsInHardPonrWindow(frame.Header.SampledAtMs)
             && IsMobilityActionReadyForSchedule(in mobility, frame.Header.SampledAtMs, in frame))
         {
@@ -497,6 +602,8 @@ public sealed class CombatScheduler
         {
             _manualActions.Reset();
             _pausedAt ??= nowMs;
+            RevokeOutlookPreview("Paused");
+            ClearPendingQueuedCast();
         }
         else if (_pausedAt is { } started)
         {
@@ -510,6 +617,7 @@ public sealed class CombatScheduler
     {
         if (_stopped) return;
         _stopped = true;
+        RevokeOutlookPreview("Stopped");
         _observedInCombat = false;
         _lastGcdActionId = 0;
         _lastGcdCycle = -1;
@@ -527,6 +635,7 @@ public sealed class CombatScheduler
         _priority.PendingMechanicAction = null;
         _pendingMobility = null;
         _inFlightMobilityActionId = 0u;
+        _inFlightMobilityAttemptId = default;
         _inFlightMobilityLockUntilMs = long.MinValue;
     }
 
@@ -559,6 +668,7 @@ public sealed class CombatScheduler
     {
         if (_stopped) return;
         _stopped = true;
+        RevokeOutlookPreview("Stopped");
         _observedInCombat = false;
         _lastGcdActionId = 0;
         _lastGcdCycle = -1;
@@ -579,6 +689,7 @@ public sealed class CombatScheduler
         _priority.PendingMechanicAction = null;
         _pendingMobility = null;
         _inFlightMobilityActionId = 0u;
+        _inFlightMobilityAttemptId = default;
         _inFlightMobilityLockUntilMs = long.MinValue;
         if (!_entered || rotation == null) return;
         // Stop 只投 Exit，不投 OnReset。Exit 的 fault 不阻塞 stop（registry 已记 Warning）。
@@ -590,6 +701,7 @@ public sealed class CombatScheduler
     {
         if (!_stopped) return;
         _stopped = false;
+        RevokeOutlookPreview("Restart");
         _pausedAt = null;
         _observedInCombat = false;
         ClearPendingAnimationLock();
@@ -608,8 +720,8 @@ public sealed class CombatScheduler
 
     public void InterruptPlan(long nowMs) => _plan.Interrupt(nowMs);
 
-    internal void SetCastSettleHold(bool castSettleHold, bool bossModHoldCasts)
-        => _diagnostics.SetCastSettleHoldOnly(castSettleHold && !bossModHoldCasts);
+    internal void SetCastSettleHold(bool castSettleHold, bool worldHoldCasts)
+        => _diagnostics.SetCastSettleHoldOnly(castSettleHold && !worldHoldCasts);
 
     internal void NotifyCastCancelled(CastCancelReason reason, uint actionId, ulong targetObjectId, long nowMs,
         in CombatFrame frame, IRotationCallbackHost? rotation, bool deliver)
@@ -637,6 +749,15 @@ public sealed class CombatScheduler
         return cancelled;
     }
 
+    internal (AttemptId Id, bool IsHostileTarget)? FindSubmittedCast(uint actionId, ulong targetId)
+        => _attempts.FindSubmittedCast(_epoch, actionId, targetId);
+
+    internal ulong FindSubmittedCastTarget(uint actionId)
+        => _attempts.FindSubmittedCastTarget(_epoch, actionId);
+
+    internal bool IsActiveHostRaiseCast(uint actionId, ulong targetId)
+        => _attempts.HasSubmittedHostRaiseCast(_epoch, actionId, targetId);
+
     internal bool IsAttemptSubmitted(AttemptId id)
     {
         var attempts = _attempts.Attempts;
@@ -644,6 +765,36 @@ public sealed class CombatScheduler
             if (attempts[i].Id == id)
                 return attempts[i].State == ActionAttemptState.Submitted;
         return false;
+    }
+
+    private void RetireMissedOgcd(in ActionAttempt replacement, in CombatFrame frame, IRotationCallbackHost? rotation)
+    {
+        // 单充能长冷却技能跨周期仍就绪时，旧请求可能没有发出。
+        // 有本地发送记录或技能支持多充能时，仍按提交顺序确认。
+        if (replacement.ActionKind != ActionKind.Ogcd || replacement.Lane != ActionLane.Ogcd
+            || replacement.ConfirmPolicy != ConfirmPolicy.AwaitServer || replacement.ExpectedCastTimeMs > 0
+            || replacement.TargetObjectId is null
+            || FrameQuery.Action(frame, replacement.ActionKey) is not
+                { MaximumCharges: 1, CooldownDurationMs: > ActionAttemptWindowMs and < long.MaxValue,
+                    CooldownRemainingMs: 0, IsOffCooldown: true } ready
+            || ready.ResolvedId != replacement.ActualId)
+            return;
+
+        var attempts = _attempts.Attempts;
+        for (var i = attempts.Count - 1; i >= 0; i--)
+        {
+            var prior = attempts[i];
+            if (prior.State != ActionAttemptState.Submitted || !_attempts.IsResolverAttempt(i)
+                || prior.Id.Epoch != replacement.Id.Epoch
+                || prior.ActorId != replacement.ActorId || prior.ActualId != replacement.ActualId
+                || prior.TargetObjectId != replacement.TargetObjectId || prior.ActionKind != ActionKind.Ogcd
+                || prior.Lane != ActionLane.Ogcd || prior.ConfirmPolicy != ConfirmPolicy.AwaitServer
+                || prior.ExpectedCastTimeMs > 0 || prior.IsLocallyDispatched || prior.GcdCycle >= replacement.GcdCycle
+                || replacement.SubmittedAtMs - prior.SubmittedAtMs < ServerAckBarrierMaxMs)
+                continue;
+
+            CancelSubmittedAttempt(prior.Id, in frame, rotation, true, replacement.SubmittedAtMs);
+        }
     }
 
     internal bool IsEffectivelyAnimationLocked(in ExecutionHostState state)
@@ -748,6 +899,9 @@ public sealed class CombatScheduler
     //      窗口未开放是正常等待（静默跳过）；提交失败按错误码终止本帧，不 fallback。
     public ContractExecutionResult ExecuteFrame(in CombatFrame inputFrame, ExecutionHostState hostState, IActionExecutionHost host, IRotationCallbackHost? rotation, bool enabled, bool paused)
     {
+        // 直接调用（无外层派发作用域）时自成一次 Update；处于 P5/P10/P11 管线时复用同一次派发的作用域。
+        using var updateLease = FrameworkUpdateScope.Enter();
+        var updateScope = updateLease.Scope!;
         var burstDisabled = inputFrame.BurstDisabled || _settings?.BurstEnabled == false;
         var aoeDisabled = inputFrame.AoeDisabled || _settings?.AoeEnabled == false;
         var dungeonSaveBurstDisabled = inputFrame.DungeonSaveBurstDisabled || _settings?.DungeonSaveBurst == false;
@@ -773,14 +927,18 @@ public sealed class CombatScheduler
         paused |= hostState.ActionsSuppressed;
         if (!enabled || paused || _stopped || hostState.GcdCycle != _lastGcdCycle)
         {
+            _resolvers.GcdRejections.Reset();
             _lastGcdActionId = 0;
             _lastGcdCycle = hostState.GcdCycle;
         }
         LastResult = default;
-        _executingFrame = frame.Header.SampledAtMs;
+        _executingUpdateSeq = updateScope.Sequence;
         _submittedThisFrame = false;
+        _outlookInvokedThisFrame = false;
         _diagnostics.NoteFrameStart();
         ObserveScope(in frame);
+        _resolvers.GcdRejections.ObserveFrame(in frame, hostState.GcdRemainingMs > 0);
+        ObservePositionalTargetSpin(in frame);
         if (_mobilitySource is not null)
         {
             if (_mobilitySource.PendingMobilityRequest is { } bridgedMobility)
@@ -795,7 +953,7 @@ public sealed class CombatScheduler
             TryActivateOpener(in frame, rawPullWindowOpen);
         var pullWindowOpen = IsPullWindowOpenForFrame(in frame);
         var holdCasts = hostState.HoldCasts || hostState.ForceCancelCast;
-        Settle(in frame, hostState.NowMs, rotation, enabled && !paused && !_stopped, holdCasts);
+        Settle(in frame, in hostState, rotation, enabled && !paused && !_stopped, holdCasts);
         _priority.Queue.Expire(hostState.NowMs);
         if (_priority.PendingSprint is { } pendingSprint && hostState.NowMs > pendingSprint.DeadlineMs)
             _priority.PendingSprint = null;
@@ -827,11 +985,31 @@ public sealed class CombatScheduler
         if (_diagnostics.Enabled)
             _diagnostics.EmitPlanTransition(_plan.ActivePlan, packageFrame.Header.SampledAtMs);
         if (!enabled || paused || _stopped)
+        {
+            // 暂停/停止/禁用不消费预告：撤销旧预告，排队冻结同样不跨暂停/停止保留。
+            RevokeOutlookPreview(!enabled ? "Disabled" : paused ? "Paused" : "Stopped");
+            ClearPendingQueuedCast();
             return LastResult;
+        }
 
         var stopFlushHoldCasts = IsStopFlushDeferringCast(in frame, in effectiveHostState);
-        var castGate = new CastSubmissionGate(hostState.HoldCasts || stopFlushHoldCasts, hostState.MaxCastTimeMs, _diagnostics, hostState.NowMs, hostState.ForceCancelCast);
+        float? slackToDeadlineSec = hostState.MaxCastTimeMs is { } maxMs && maxMs >= 0L ? maxMs / 1000f : null;
+        var measuredMoving = IsPlayerMeasuredMoving(in frame);
+        var castGate = new CastSubmissionGate(
+            hostState.HoldCasts || stopFlushHoldCasts,
+            hostState.MaxCastTimeMs,
+            _diagnostics,
+            hostState.NowMs,
+            hostState.ForceCancelCast,
+            slackToDeadlineSec,
+            hostState.MaxStationaryMs,
+            hostState.StartDelayMs,
+            hostState.ExternalMaxCastTimeMs,
+            measuredMoving);
         var decision = SelectIntent(in frame, in packageFrame, effectiveHostState, host, rotation, castGate);
+        if (!_outlookInvokedThisFrame)
+            // 本帧未到达普通 Resolver 决策点（上限抢占/Plan/手操/脱战/Pull 等）：撤销旧纯预告，不消费陈旧计划。
+            RevokeOutlookPreview("NotDecisionPoint");
         if (decision.StopFrame || decision.Intent is not { } intent)
         {
             if (_diagnostics.Enabled)
@@ -857,7 +1035,9 @@ public sealed class CombatScheduler
         IncomingMitigation? Mitigation = null,
         FrozenSubmission? FrozenAction = null,
         bool MitigationPreparation = false,
-        bool ClipGcd = false);
+        bool ClipGcd = false,
+        ResolverCandidateSelection? Candidate = null,
+        bool OverwriteQueuedGcd = false);
 
     // 本帧意图的决策来源：决定提交后的反馈路径。
     private enum DecisionSource : byte
@@ -891,13 +1071,16 @@ public sealed class CombatScheduler
         // 让位给 GCD 的 plan 步骤意图：只在"resolver 链没给出别的动作"时才用它（见下面的出口）。
         ActionIntent? deferredPlanIntent = null;
 
-        if (TrySelectUpperLayerIntent(in frame, in packageFrame, hostState, host, rotation, castGate, out var upperDecision))
+        if (TrySelectUpperLayerIntent(in frame, in packageFrame, hostState, host, rotation, castGate, out var upperDecision, out var holdManualGcdLane))
         {
             _plan.ActivePlan?.CheckStepTimeout(packageFrame, hostState.NowMs, canAct: false, preempted: true);
             return upperDecision;
         }
 
-        _plan.ActivePlan?.CheckStepTimeout(packageFrame, hostState.NowMs, _plan.CanStepAct(hostState, LastWindow), preempted: false);
+        // 手动 GCD 正在等待读条门控/动画锁/队列就绪时，保留 GCD 通道不被下游 Plan/High/Resolver 用瞬发技能偷走，仍放行 oGCD 穿插。
+        var downstreamWindow = holdManualGcdLane ? LastWindow with { CanSubmitGcd = false } : LastWindow;
+
+        _plan.ActivePlan?.CheckStepTimeout(packageFrame, hostState.NowMs, _plan.CanStepAct(hostState, downstreamWindow), preempted: false);
 
         // Plan：激活中的序列步骤在战斗相关时推进；已激活的 plan 即使战斗相关性消失也继续推进——
         // opener 在倒计时期间被激活，倒计时结束后 combatRelevant 变 false，但 plan 需要完成自己的序列。
@@ -915,7 +1098,7 @@ public sealed class CombatScheduler
             }
             if (planned is { } plannedIntent && !castGate.Blocks(_callbackFrame, plannedIntent))
             {
-                if (!ExecutionWindowGates.Allows(plannedIntent, LastWindow, planStep: true))
+                if (!ExecutionWindowGates.Allows(plannedIntent, downstreamWindow, planStep: true))
                 {
                     // 寄存器更新必须先于日志门控，避免被 3 秒门控折叠丢失当下阻塞事实。
                     _diagnostics.NotePlanWindowBlock(_plan.ActivePlan?.PlanKey ?? string.Empty, _plan.ActivePlan?.StepKey ?? string.Empty,
@@ -948,7 +1131,7 @@ public sealed class CombatScheduler
                         }
                     }
                     // oGCD 步骤被挡时，若 GCD 已进排队窗口（此时物理插槽必为 0），放行后续 GCD lane。
-                    if (plannedIntent.Lane == ActionLane.Gcd || !LastWindow.CanSubmitGcd)
+                    if (plannedIntent.Lane == ActionLane.Gcd || !downstreamWindow.CanSubmitGcd)
                         return default;
                 }
                 else
@@ -996,7 +1179,7 @@ public sealed class CombatScheduler
         }
 
         // High：比常规 resolver 更优先的插队动作（选择时已按窗口过滤）。
-        var high = _priority.Queue.Select(PriorityClass.High, LastWindow, _callbackFrame, castGate, host, hostState.NowMs, _actions);
+        var high = _priority.Queue.Select(PriorityClass.High, downstreamWindow, _callbackFrame, castGate, host, hostState.NowMs, _actions);
         if (high is not null)
             return new(high.Intent, DecisionSource.HighRequest, high, false);
 
@@ -1022,32 +1205,70 @@ public sealed class CombatScheduler
         var countdownRunning = frame.Encounter.CountdownRemainingMs is >= 0;
         var outOfCombat = !playable && !countdownRunning;
         if (rotation is null)
+        {
+            if (!countdownRunning && _plan.State != PlanState.Active
+                && TrySelectDeferredHardcastRaise(in frame, in packageFrame, in hostState, castGate, out var deferredWithoutAcr))
+                return deferredWithoutAcr;
             return TryAfterRotationDuty(in packageFrame, in hostState, castGate, out var afterRotationWithoutAcr)
                 ? afterRotationWithoutAcr : default;
+        }
         if (outOfCombat && _plan.State == PlanState.Active)
             return default;
-        var (intent, stopFrame) = _resolvers.Resolve(
+        var prePullOnly = !playable && countdownRunning;
+        var candidatePathAllowed = !outOfCombat && !prePullOnly && _plan.State != PlanState.Active;
+        if (candidatePathAllowed)
+            ObserveOutlook(in frame, in packageFrame, rotation);
+        var resolution = _resolvers.Resolve(
             rotation,
             _callbackFrame,
             _epoch,
-            LastWindow,
+            downstreamWindow,
+            in packageFrame,
+            in hostState,
+            host,
+            allowCandidatePath: candidatePathAllowed,
             outOfCombat: outOfCombat,
             allowProactiveAttack: _settings?.ProactiveAttackEnabled == true,
-            prePullOnly: !playable && countdownRunning,
+            prePullOnly: prePullOnly,
             castGate: castGate);
-        if (stopFrame)
-            return new(null, DecisionSource.None, null, true);
-        if (intent is not null)
+        if (resolution.StopFrame)
         {
-            if (deferredPlanIntent is { } deferredPlan && intent.Value.Lane != ActionLane.Gcd)
+            if (resolution.EngageEvidence is { IsValid: true } engageEvidence)
+                PublishCandidateEngageNeed(in packageFrame, host, engageEvidence);
+            return new(null, DecisionSource.None, null, true);
+        }
+        if (resolution.Intent is { } resolvedIntent)
+        {
+            if (deferredPlanIntent is { } deferredPlan && resolvedIntent.Lane != ActionLane.Gcd)
                 return new(deferredPlan, DecisionSource.Plan, null, false);
-            if (!playable && countdownRunning && !IsPrePullAllowed(intent.Value, LastWindow))
+            if (!playable && countdownRunning && !IsPrePullAllowed(resolvedIntent, LastWindow))
                 return default;
-            return new(intent, outOfCombat ? DecisionSource.Pull : DecisionSource.Resolver, null, false);
+            // 治疗硬读条复活让位于 ACR 的治疗/减伤/辅助决策；仅当 ACR 准备输出进攻动作（含无迫近团伤时的贤者均衡）且满足安全门控时才补位。
+            if (!countdownRunning
+                && _plan.State != PlanState.Active
+                && FrameworkRaiseDecision.IsHealerPlayer(packageFrame.Player)
+                && IsHealerOffensiveIntent(rotation, in packageFrame, in resolvedIntent, in hostState)
+                && TrySelectDeferredHardcastRaise(in frame, in packageFrame, in hostState, castGate, out var deferredRaise,
+                    suppressRaise: rotation.HasDeclaredSetting("auto-raise")))
+                return deferredRaise;
+            // 未声明 ManagesAutoTrueNorth() 的近战 ACR 在全局真北规划器已明确下发 WeaveNow/EarlyWeaveNow 时，
+            // 允许宿主真北在当前 oGCD 插槽先于常规 ACR 能力技出手，避免爆发拥挤/双插追击技饿死真北（仍严格让位于 GCD/强制/手动/减伤/防击退）。
+            if (!outOfCombat
+                && !countdownRunning
+                && resolvedIntent.Lane == ActionLane.Ogcd
+                && TryPlannerDirectedTrueNorthBeforeOgcd(in packageFrame, in hostState, rotation, in resolvedIntent, out var plannerTrueNorth))
+                return plannerTrueNorth;
+            return new(resolvedIntent, outOfCombat ? DecisionSource.Pull : DecisionSource.Resolver, null, false,
+                Candidate: resolution.Candidate);
         }
         // resolver 链没给出动作：把刚才给 GCD 让位的那一步交出去。这一帧它只是排在 GCD 后面，没有被丢掉。
         if (deferredPlanIntent is { } deferred)
             return new(deferred, DecisionSource.Plan, null, false);
+
+        if (!countdownRunning && _plan.State != PlanState.Active
+            && TrySelectDeferredHardcastRaise(in frame, in packageFrame, in hostState, castGate, out var idleDeferredRaise,
+                suppressRaise: rotation.HasDeclaredSetting("auto-raise")))
+            return idleDeferredRaise;
 
         // 宿主自动真北兜底：未声明 ManagesAutoTrueNorth() 的近战 ACR 在本帧未给出动作时，于末段插槽补发真北。
         if (TryAfterRotationTrueNorth(in packageFrame, in hostState, rotation, out var afterRotationTrueNorth))
@@ -1058,7 +1279,335 @@ public sealed class CombatScheduler
         if (TryAfterRotationDuty(in packageFrame, in hostState, castGate, out var afterRotation))
             return afterRotation;
 
+        if (_pendingMobility is { RequiresFreeWeave: true, IsSurvivalMandatory: false } mobility
+            && _plan.State != PlanState.Active
+            && frame.Encounter.InCombat == true
+            && CanFitMobilityWeave(in packageFrame, in hostState, in mobility)
+            && TrySelectScheduledMobilityAction(in frame, hostState, out var freeWeave))
+            return freeWeave;
+
         return default;
+    }
+
+    // v3 纯前瞻：只在普通战斗决策点、进入候选 build/旧 Resolve 之前调用一次 InvokeOutlook。
+    // 只读纯计划；不产生动作、不写职业状态、不占配额、不影响候选构建与正式选择；异常/拒绝/非法整份隔离并撤销旧预告。
+    private void ObserveOutlook(in CombatFrame frame, in CombatFrame packageFrame, IRotationCallbackHost rotation)
+    {
+        _outlookInvokedThisFrame = true;
+        var nowMs = frame.Header.SampledAtMs;
+        var targetId = frame.CurrentTarget.ObjectId ?? 0UL;
+        var phaseToken = ComputeOutlookPhaseToken(in frame);
+
+        // 旧预告只在同一代/同一目标/同一阶段且未过期时可续用；否则先撤销再决定本次是否发布。
+        if (_outlookPreviewPublished
+            && (targetId == 0UL
+                || targetId != _outlookPreviewTargetId
+                || phaseToken != _outlookPreviewPhaseToken
+                || _epoch != _outlookPreviewEpoch
+                || nowMs > _outlookPreviewExpiresAtMs))
+        {
+            var reason = targetId == 0UL || targetId != _outlookPreviewTargetId
+                ? "TargetChanged"
+                : phaseToken != _outlookPreviewPhaseToken
+                    ? "PhaseChanged"
+                    : _epoch != _outlookPreviewEpoch ? "GenerationChanged" : "Expired";
+            RevokeOutlookPreview(reason);
+        }
+
+        bool supportsOutlook;
+        try
+        {
+            supportsOutlook = rotation.SupportsOutlook;
+        }
+        catch (Exception exception)
+        {
+            _diagnostics.RecordOutlook($"Faulted:{exception.GetType().Name}");
+            RevokeOutlookPreview("Faulted");
+            return;
+        }
+        if (!supportsOutlook)
+        {
+            // v1/v2/未声明 WithOutlook：保持 Unsupported，零行为变化（无诊断、无预告）。
+            RevokeOutlookPreview("Unsupported");
+            return;
+        }
+        if (_manualActions.HasPending)
+        {
+            // 手动锁/手操热栏请求待选：不调用前瞻，撤销旧预告，让手操优先。
+            RevokeOutlookPreview("ManualLock");
+            return;
+        }
+
+        OutlookInvocationResult result;
+        try
+        {
+            result = rotation.InvokeOutlook(_callbackFrame, _epoch);
+        }
+        catch (Exception exception)
+        {
+            // 自定义宿主或代理边界外的异常一律隔离：不中断候选/旧 Resolve，不当作安全证明。
+            _diagnostics.RecordOutlook($"Faulted:{exception.GetType().Name}");
+            RevokeOutlookPreview("Faulted");
+            return;
+        }
+
+        switch (result.Outcome)
+        {
+            case OutlookInvocationOutcome.Plan:
+                var plan = result.Plan;
+                if (TryBuildOutlookPreview(in packageFrame, in plan, nowMs, out var preview, out var invalidReason))
+                {
+                    PublishOutlookPreview(in preview, phaseToken, nowMs);
+                    break;
+                }
+                _diagnostics.RecordOutlookNoPreview(invalidReason);
+                RevokeOutlookPreview("NoPreview");
+                break;
+            case OutlookInvocationOutcome.NoPlan:
+                _diagnostics.RecordOutlook("NoPlan");
+                RevokeOutlookPreview("NoPlan");
+                break;
+            case OutlookInvocationOutcome.Invalid:
+                _diagnostics.RecordOutlook("Invalid");
+                RevokeOutlookPreview("Invalid");
+                break;
+            case OutlookInvocationOutcome.Rejected:
+                _diagnostics.RecordOutlook("Rejected");
+                RevokeOutlookPreview("Rejected");
+                break;
+            case OutlookInvocationOutcome.Faulted:
+                _diagnostics.RecordOutlook("Faulted");
+                RevokeOutlookPreview("Faulted");
+                break;
+            default:
+                RevokeOutlookPreview("Unsupported");
+                break;
+        }
+    }
+
+    // 仅当首步为可证明的“下一发硬读条”时才形成只读预告：CastTimeMs>0、起手在视界内、目标/动作/资源与当帧匹配。
+    private static bool TryBuildOutlookPreview(
+        in CombatFrame frame,
+        in OutlookPlan plan,
+        long nowMs,
+        out OutlookCastPreview preview,
+        out string invalidReason)
+    {
+        preview = default;
+        invalidReason = string.Empty;
+        if (plan.HorizonMs is <= 0 or > OutlookPlan.MaxHorizonMs)
+        {
+            invalidReason = "Horizon";
+            return false;
+        }
+        if (!plan.Gcd.TryGetStep(0, out var step))
+        {
+            invalidReason = "NoStep";
+            return false;
+        }
+        if (step.CastTimeMs <= 0)
+        {
+            invalidReason = "Instant";
+            return false;
+        }
+        if (step.StartOffsetMs < 0 || step.StartOffsetMs > plan.HorizonMs)
+        {
+            invalidReason = "StartOffset";
+            return false;
+        }
+        var targetId = frame.CurrentTarget.ObjectId ?? 0UL;
+        if (targetId == 0UL)
+        {
+            invalidReason = "NoTarget";
+            return false;
+        }
+        var targetMatches = step.Target.Kind switch
+        {
+            ActionTargetKind.CurrentTarget => true,
+            ActionTargetKind.ObjectId => step.Target.Value == targetId,
+            _ => false
+        };
+        if (!targetMatches)
+        {
+            invalidReason = "Target";
+            return false;
+        }
+        if (!TryValidateOutlookAction(in frame, step.ActionKey, out var actionReason))
+        {
+            invalidReason = actionReason;
+            return false;
+        }
+
+        preview = new OutlookCastPreview
+        {
+            SampledAtMs = nowMs,
+            ExpiresAtMs = nowMs + plan.HorizonMs,
+            TargetObjectId = targetId,
+            ActionKey = step.ActionKey,
+            CastTimeMs = step.CastTimeMs,
+            StartOffsetMs = step.StartOffsetMs,
+            PositionLockMs = Math.Max(0, step.PositionLockMs),
+            HorizonMs = plan.HorizonMs,
+            StopFlushMarginMs = Movement.MovementArbiter.DefaultStopFlushMarginMs,
+        };
+        return true;
+    }
+
+    // 只凭当帧已采样动作事实证明“下一发读条的资源/解锁匹配”：不要求 IsUsable/IsOffCooldown（滚动 GCD 期间可为 false）。
+    private static bool TryValidateOutlookAction(in CombatFrame frame, ActionCatalogKey key, out string reason)
+    {
+        reason = "ActionMissing";
+        var states = frame.ActionStates.Span;
+        for (var index = 0; index < states.Length; index++)
+        {
+            var state = states[index];
+            if (!string.Equals(state.ActionKey.Value, key.Value, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (state.Availability != Availability.Available)
+            {
+                reason = "ActionUnavailable";
+                return false;
+            }
+            if (state.IsUnlocked == false)
+            {
+                reason = "ActionLocked";
+                return false;
+            }
+            if (state.IsResourceSufficient == false)
+            {
+                reason = "Resource";
+                return false;
+            }
+            if (state.ResolvedId is not > 0u && state.CanonicalId == 0u)
+            {
+                reason = "ActionUnresolved";
+                return false;
+            }
+            if (state.CastTimeMs is { } knownCast && knownCast <= 0)
+            {
+                reason = "ActionInstant";
+                return false;
+            }
+            reason = string.Empty;
+            return true;
+        }
+        return false;
+    }
+
+    private void PublishOutlookPreview(in OutlookCastPreview preview, long phaseToken, long nowMs)
+    {
+        _outlookPreviewPublished = true;
+        _outlookPreviewTargetId = preview.TargetObjectId;
+        _outlookPreviewPhaseToken = phaseToken;
+        _outlookPreviewEpoch = _epoch;
+        _outlookPreviewExpiresAtMs = preview.ExpiresAtMs;
+        _outlookPreview?.Publish(in preview, nowMs);
+        _diagnostics.RecordOutlookPreview(in preview);
+    }
+
+    private void RevokeOutlookPreview(string reason)
+    {
+        if (!_outlookPreviewPublished)
+            return;
+        _outlookPreviewPublished = false;
+        _outlookPreviewTargetId = 0UL;
+        _outlookPreviewPhaseToken = 0;
+        _outlookPreviewEpoch = 0;
+        _outlookPreviewExpiresAtMs = long.MinValue;
+        _outlookPreview?.Clear();
+        _diagnostics.RecordOutlookRevoked(reason);
+    }
+
+    // 阶段/会话身份：时间轴阶段（阶段 ID + 切换次数 + 轴实例）、运行时与区域；变化即撤销旧预告（同 ID 重入也换代）。
+    private long ComputeOutlookPhaseToken(in CombatFrame frame)
+    {
+        var hash = new HashCode();
+        hash.Add(frame.Header.RuntimeSessionId);
+        hash.Add(frame.Header.TerritoryId);
+        if (_timelineContext is not null)
+        {
+            try
+            {
+                var (schedule, phaseState) = _timelineContext();
+                hash.Add(schedule is null ? 0 : RuntimeHelpers.GetHashCode(schedule));
+                hash.Add(phaseState.PhaseId, StringComparer.Ordinal);
+                hash.Add(phaseState.TransitionCount);
+            }
+            catch
+            {
+                // 时间轴上下文不可用：仅按运行时/区域判定阶段身份，未知不伪造阶段匹配。
+            }
+        }
+        return hash.ToHashCode();
+    }
+
+    // 整批候选被环境预检耗尽且首选是唯一超距证据时，在批次结束后一次性发布只读接敌需求。
+    // 只走宿主可选走位反馈口，不伪造失败请求、不创建 attempt、不写拒绝记忆。
+    private void PublishCandidateEngageNeed(in CombatFrame frame, IActionExecutionHost host, CandidateEngageEvidence evidence)
+    {
+        if (evidence.TargetObjectId != frame.CurrentTarget.ObjectId)
+            return;
+        try
+        {
+            host.PublishCandidateEngageNeed(evidence.TargetObjectId, evidence.Kind, frame.Header.SampledAtMs);
+        }
+        catch (Exception exception)
+        {
+            _diagnostics.RecordCandidateEngageNeedFailed(exception.GetType().Name);
+            return;
+        }
+        _diagnostics.RecordCandidateEngageNeed(evidence.Kind, evidence.TargetObjectId);
+    }
+
+    private bool TryPlannerDirectedTrueNorthBeforeOgcd(in CombatFrame packageFrame, in ExecutionHostState hostState,
+        IRotationCallbackHost? rotation, in ActionIntent resolvedOgcd, out FrameDecision decision)
+    {
+        decision = default;
+        if (rotation is null || rotation.ManagesAutoTrueNorth || _plan.State == PlanState.Active || _frameworkActionDecision is null)
+            return false;
+
+        if (!LastWindow.CanSubmitOgcd || !ExecutionWindowGates.AllowsFrameworkOgcd(LastWindow, hostState))
+            return false;
+
+        var posFeedback = packageFrame.WorldHints.MeleePositional;
+        if (!posFeedback.IsAvailable
+            || posFeedback.TrueNorthDirective is not (TrueNorthDirectiveMode.EarlyWeaveNow or TrueNorthDirectiveMode.WeaveNow))
+        {
+            return false;
+        }
+
+        if (FrameQuery.Action(packageFrame, resolvedOgcd.ActionKey)?.CanonicalId == JobActionPositional.TrueNorthActionId)
+            return false;
+
+        var gcdRemMs = Math.Max(0L, packageFrame.ExecutionWindow.GcdRemainingMs ?? 0L);
+        if (!ShouldAllowAfterRotationTrueNorth(
+                in posFeedback,
+                normalAllowed: true,
+                emergencyAllowed: false,
+                gcdRemMs,
+                out var allowEarlyWeave,
+                out var trustPlannerDirective,
+                out var feedbackSideOverride))
+        {
+            return false;
+        }
+
+        var effectiveAcrSide = feedbackSideOverride ?? rotation.TryReadDesiredPositional();
+        var desiredPositional = MeleePositionalAdvisor.Evaluate(
+            in packageFrame,
+            resolvedGcdActionId: 0,
+            acrForecastPositional: effectiveAcrSide);
+        if (_frameworkActionDecision.SelectTrueNorth(
+                in packageFrame,
+                desiredPositional,
+                _hasSubmittedAction,
+                emergencyWindow: false,
+                allowEarlyWeave: allowEarlyWeave,
+                trustPlannerDirective: trustPlannerDirective) is not { } choice)
+            return false;
+
+        decision = PrepareFrameworkAction(in packageFrame, choice);
+        return decision.Intent is not null;
     }
 
     private bool TryAfterRotationTrueNorth(in CombatFrame packageFrame, in ExecutionHostState hostState,
@@ -1077,20 +1626,155 @@ public sealed class CombatScheduler
         if (!normalAllowed && !emergencyAllowed)
             return false;
 
-        // 必须传 resolvedGcdActionId: 0，避免拿上一发已打出的 GCD 误判下一发身位。
+        var posFeedback = packageFrame.WorldHints.MeleePositional;
+        var gcdRemMs = Math.Max(0L, packageFrame.ExecutionWindow.GcdRemainingMs ?? 0L);
+        var hadRecentUnpredictedBossSpin = _lastTnTargetId != 0UL
+            && packageFrame.CurrentTarget.ObjectId == _lastTnTargetId
+            && _lastTnTargetSpinMs != long.MinValue
+            && hostState.NowMs >= _lastTnTargetSpinMs
+            && (hostState.NowMs - _lastTnTargetSpinMs) <= UnpredictedBossSpinWindowMs;
+        if (!ShouldAllowAfterRotationTrueNorth(
+                in posFeedback,
+                normalAllowed,
+                emergencyAllowed,
+                gcdRemMs,
+                out var allowEarlyWeave,
+                out var trustPlannerDirective,
+                out var feedbackSideOverride,
+                rotationManagesAutoTrueNorth: rotation.ManagesAutoTrueNorth,
+                hadRecentUnpredictedBossSpin: hadRecentUnpredictedBossSpin))
+        {
+            return false;
+        }
+
+        // 必须传 resolvedGcdActionId: 0，避免拿上一发已打出的 GCD 误判下一发身位；
+        // Step[0] 为非身位但规划器已对 Step[1] 下发 EarlyWeaveNow 时，通过 trustPlannerDirective 信任规划器指令执行穿插。
+        var effectiveAcrSide = feedbackSideOverride ?? rotation.TryReadDesiredPositional();
         var desiredPositional = MeleePositionalAdvisor.Evaluate(
             in packageFrame,
             resolvedGcdActionId: 0,
-            acrForecastPositional: rotation.TryReadDesiredPositional());
+            acrForecastPositional: effectiveAcrSide);
         if (_frameworkActionDecision.SelectTrueNorth(
                 in packageFrame,
                 desiredPositional,
                 _hasSubmittedAction,
-                emergencyWindow: emergencyAllowed) is not { } choice)
+                emergencyWindow: emergencyAllowed,
+                allowEarlyWeave: allowEarlyWeave,
+                trustPlannerDirective: trustPlannerDirective) is not { } choice)
             return false;
 
         decision = PrepareFrameworkAction(in packageFrame, choice);
         return decision.Intent is not null;
+    }
+
+    /// <summary>
+    /// 校验宿主后置自动真北门控：
+    /// 1) 无论常规还是紧急窗，绝不绕过 <see cref="MeleePositionalFeedback.CanReorderSafely"/>；
+    /// 2) 仅当步行到达确实失败时允许紧急窗覆写 <see cref="TrueNorthDirectiveMode.HoldMechanicsWillArrive"/>；
+    /// 3) 当规划器下发 <see cref="TrueNorthDirectiveMode.EarlyWeaveNow"/>（仅常规窗）或 <see cref="TrueNorthDirectiveMode.WeaveNow"/> 时置位 <paramref name="trustPlannerDirective"/>，
+    ///    确保 <c>Step[0]=None → Step[1]=Positional</c> 且前瞻无安全备选时宿主侧仍能完整闭环开出真北，同时禁止非身位 <c>Step[0]</c> 触发紧急卡 GCD。
+    /// </summary>
+    internal static bool ShouldAllowAfterRotationTrueNorth(
+        in MeleePositionalFeedback posFeedback,
+        bool normalAllowed,
+        bool emergencyAllowed,
+        long gcdRemainingMs,
+        out bool allowEarlyWeave,
+        out bool trustPlannerDirective,
+        out byte? feedbackSideOverride,
+        bool rotationManagesAutoTrueNorth = false,
+        bool hadRecentUnpredictedBossSpin = false)
+    {
+        allowEarlyWeave = false;
+        trustPlannerDirective = false;
+        feedbackSideOverride = null;
+        if (!posFeedback.IsAvailable)
+            return true;
+
+        var directive = posFeedback.TrueNorthDirective;
+        if (directive is TrueNorthDirectiveMode.SuppressDowntimeOrOmni or TrueNorthDirectiveMode.HoldReservedForUpcomingLock)
+            return false;
+        if (posFeedback.CanReorderSafely)
+            return false;
+
+        var walkWillClearlyArrive = posFeedback.TimeToReachRequiredMs >= 0
+            && posFeedback.TimeToReachRequiredMs + 150L < gcdRemainingMs;
+        if (directive == TrueNorthDirectiveMode.HoldMechanicsWillArrive)
+        {
+            var walkTrulyFailed = emergencyAllowed && !walkWillClearlyArrive;
+            if (!walkTrulyFailed)
+                return false;
+        }
+
+        // 托管自动真北的 ACR（如武士）在机制身位反馈可用时，禁止宿主紧急卡 GCD 劫持规划器决策（例如步行 18ms 即到位却被提前卡 GCD 抢交真北）；
+        // 仅允许在未预见的 Boss 突然甩头（>=30°, 400ms 内）或规划器已明确判定无法步行到位（WeaveNow / 步行失败）时兜底抢救。
+        if (emergencyAllowed)
+        {
+            if (rotationManagesAutoTrueNorth)
+            {
+                var allowManagedEmergency = directive switch
+                {
+                    TrueNorthDirectiveMode.WeaveNow => !walkWillClearlyArrive || hadRecentUnpredictedBossSpin,
+                    TrueNorthDirectiveMode.HoldMechanicsWillArrive => !walkWillClearlyArrive,
+                    _ => hadRecentUnpredictedBossSpin && !walkWillClearlyArrive
+                };
+                if (!allowManagedEmergency)
+                    return false;
+            }
+            else if (walkWillClearlyArrive && !hadRecentUnpredictedBossSpin && directive != TrueNorthDirectiveMode.WeaveNow)
+            {
+                return false;
+            }
+        }
+
+        var hasPrimarySide = JobActionPositional.IsPositionalSide(posFeedback.EffectiveDesiredSide);
+        if (directive == TrueNorthDirectiveMode.EarlyWeaveNow && !hasPrimarySide && !normalAllowed)
+            return false;
+
+        if (directive == TrueNorthDirectiveMode.EarlyWeaveNow && normalAllowed)
+        {
+            allowEarlyWeave = true;
+            trustPlannerDirective = true;
+        }
+        else if (directive == TrueNorthDirectiveMode.WeaveNow)
+        {
+            trustPlannerDirective = true;
+        }
+
+        if (hasPrimarySide)
+            feedbackSideOverride = posFeedback.EffectiveDesiredSide;
+        else if (allowEarlyWeave && JobActionPositional.IsPositionalSide(posFeedback.HorizonRecommendedSide))
+            feedbackSideOverride = posFeedback.HorizonRecommendedSide;
+
+        return true;
+    }
+
+    private void ObservePositionalTargetSpin(in CombatFrame frame)
+    {
+        if (frame.CurrentTarget.ObjectId is not (> 0UL and var targetId)
+            || !FrameQuery.TryFindEntity(in frame, targetId, out var target)
+            || target.FacingRadians is not { } facing
+            || !float.IsFinite(facing))
+        {
+            _lastTnTargetId = 0UL;
+            _lastTnTargetSpinMs = long.MinValue;
+            return;
+        }
+
+        if (_lastTnTargetId != targetId)
+        {
+            _lastTnTargetId = targetId;
+            _lastTnTargetFacingRad = facing;
+            _lastTnTargetSpinMs = long.MinValue;
+            return;
+        }
+
+        var delta = facing - _lastTnTargetFacingRad;
+        while (delta > MathF.PI) delta -= 2f * MathF.PI;
+        while (delta < -MathF.PI) delta += 2f * MathF.PI;
+        if (MathF.Abs(delta) >= UnpredictedBossSpinThresholdRad)
+            _lastTnTargetSpinMs = frame.Header.SampledAtMs;
+        _lastTnTargetFacingRad = facing;
     }
 
     private bool TryAfterRotationDuty(in CombatFrame packageFrame, in ExecutionHostState hostState,
@@ -1119,8 +1803,10 @@ public sealed class CombatScheduler
     }
 
     private bool TrySelectUpperLayerIntent(in CombatFrame frame, in CombatFrame packageFrame, ExecutionHostState hostState,
-        IActionExecutionHost host, IRotationCallbackHost? rotation, CastSubmissionGate castGate, out FrameDecision decision)
+        IActionExecutionHost host, IRotationCallbackHost? rotation, CastSubmissionGate castGate, out FrameDecision decision,
+        out bool holdManualGcdLane)
     {
+        holdManualGcdLane = false;
         // Forced：外部强制动作，赢过一切（选择时已按窗口过滤）；InterruptPlan 策略下立即打断激活中的 plan。
         var forced = _priority.Queue.Select(PriorityClass.Forced, LastWindow, _callbackFrame, castGate, host, hostState.NowMs, _actions);
         if (forced is not null)
@@ -1131,11 +1817,26 @@ public sealed class CombatScheduler
             return true;
         }
 
+        var canOverwriteQueuedGcd = !_stopped
+            && !hostState.ActionsSuppressed
+            && !LastWindow.ClosedForCycle
+            && !hostState.IsCasting
+            && !LastWindow.ServerAckPending
+            && hostState.AnimationLockMs <= 0
+            && LastWindow.AnimationLockRemainingMs <= 0
+            && LastWindow.PrePullOpenMs is not > 0
+            && hostState.GcdRemainingMs is > 0 and <= ActionQueueWindowMs
+            && _attempts.HasSupersedeableQueuedGcd(_epoch, hostState.GcdCycle);
+
         if (host is IManualActionExecutionHost manualHost
-            && _manualActions.Select(LastWindow, hostState, manualHost, _attempts, _actions, castGate,
-                allowClipGcd: _settings?.ClipGcdOnManualMovement == true) is { } manual)
+            && _manualActions.Select(LastWindow, hostState, manualHost, _attempts, _actions,
+                out holdManualGcdLane,
+                castGate.ForManualHotbar(in frame, in hostState),
+                allowClipGcd: _settings?.ClipGcdOnManualMovement == true,
+                canOverwriteQueuedGcd: canOverwriteQueuedGcd) is { } manual)
         {
-            decision = new(manual.Intent, DecisionSource.ManualAction, null, false, FrozenAction: manual.Frozen, ClipGcd: manual.ClipGcd);
+            decision = new(manual.Intent, DecisionSource.ManualAction, null, false, FrozenAction: manual.Frozen,
+                ClipGcd: manual.ClipGcd, OverwriteQueuedGcd: manual.OverwriteQueuedGcd);
             return true;
         }
 
@@ -1166,7 +1867,8 @@ public sealed class CombatScheduler
             return true;
 
         // 机制避险主动离散位移预约器：支持保守策略门控、职业护栏、在途防重复锁与救命 Hard PONR 越权。
-        if (TrySelectScheduledMobilityAction(in frame, hostState, out decision))
+        if (_pendingMobility is not { RequiresFreeWeave: true, IsSurvivalMandatory: false }
+            && TrySelectScheduledMobilityAction(in frame, hostState, out decision))
             return true;
 
         // 减伤有明确截止时间；激活中的 plan 留到下一帧继续推进。
@@ -1180,13 +1882,20 @@ public sealed class CombatScheduler
         if (_frameworkActionDecision is { } framework && LastWindow.PrePullOpenMs is not > 0)
         {
             var allowOgcd = ExecutionWindowGates.AllowsFrameworkOgcd(LastWindow, hostState);
+            var raiseMode = FrameworkRaiseDecision.IsHealerPlayer(packageFrame.Player)
+                ? RaiseSelectionMode.InstantOnly
+                : RaiseSelectionMode.All;
             var selection = framework.Select(packageFrame, allowOgcd, out var holdFrame,
                 hostState.HoldCasts || hostState.ForceCancelCast, hostState.KnockbackAtMs, _hasSubmittedAction,
                 suppressInterrupt: hostState.HoldInterrupt || rotation?.HasDeclaredSetting("auto-interrupt") == true,
                 suppressCleanse: rotation?.HasDeclaredSetting("esuna") == true,
                 urgentOnly: _plan.State == PlanState.Active,
                 acrUsesSwiftcast: _acrDeclaresSwiftcast,
-                cleansePartyMask: hostState.CleansePartyMask);
+                cleansePartyMask: hostState.CleansePartyMask,
+                raiseMode: raiseMode,
+                raidwideAtMs: hostState.RaidwideAtMs,
+                tankBusterAtMs: hostState.TankBusterAtMs,
+                suppressRaise: rotation?.HasDeclaredSetting("auto-raise") == true);
             if (selection is { } action && !castGate.Blocks(action.Intent.Kind, action.CastTimeMs, action.Intent.ActionKey, action.ActionId)
                 && PrepareFrameworkAction(frame, action) is { Intent: not null } prepared)
             {
@@ -1208,7 +1917,7 @@ public sealed class CombatScheduler
         }
 
         if (_dutyActions is { } duty && !LastWindow.ClosedForCycle && LastWindow.PrePullOpenMs is not > 0
-            && duty.Select(packageFrame, LastWindow.CanSubmitGcd,
+            && duty.Select(packageFrame, !holdManualGcdLane && LastWindow.CanSubmitGcd,
                  ExecutionWindowGates.AllowsFrameworkOgcd(LastWindow, hostState), hostState.GcdRemainingMs, _hasSubmittedAction,
                  castGate: castGate) is { } dutyAction)
         {
@@ -1217,6 +1926,83 @@ public sealed class CombatScheduler
         }
 
         decision = default;
+        return false;
+    }
+
+    private bool TrySelectDeferredHardcastRaise(in CombatFrame frame, in CombatFrame packageFrame,
+        in ExecutionHostState hostState, CastSubmissionGate castGate, out FrameDecision decision,
+        bool suppressRaise = false)
+    {
+        decision = default;
+        if (_frameworkActionDecision is not { } framework
+            || LastWindow.PrePullOpenMs is > 0
+            || !FrameworkRaiseDecision.IsHealerPlayer(packageFrame.Player))
+            return false;
+
+        var allowOgcd = ExecutionWindowGates.AllowsFrameworkOgcd(LastWindow, hostState);
+        var selection = framework.SelectDeferredHardcastRaise(
+            packageFrame,
+            allowOgcd,
+            out var holdFrame,
+            hostState.HoldCasts || hostState.ForceCancelCast,
+            _acrDeclaresSwiftcast,
+            hostState.RaidwideAtMs,
+            hostState.TankBusterAtMs,
+            suppressRaise: suppressRaise);
+        if (selection is { } action
+            && !castGate.Blocks(action.Intent.Kind, action.CastTimeMs, action.Intent.ActionKey, action.ActionId)
+            && PrepareFrameworkAction(frame, action) is { Intent: not null } prepared)
+        {
+            RevokeOutlookPreview("HardcastRaise");
+            decision = prepared;
+            return true;
+        }
+        if (holdFrame)
+        {
+            RevokeOutlookPreview("HardcastRaise");
+            decision = new(null, DecisionSource.FrameworkAction, null, true);
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool IsHealerOffensiveIntent(IRotationCallbackHost? rotation, in CombatFrame frame,
+        in ActionIntent intent, in ExecutionHostState hostState)
+    {
+        const uint SageEukrasiaId = 24290u;
+        const long EukrasiaRaidwideProtectMs = 6_000L;
+
+        if (intent.Kind == ActionKind.Potion)
+            return true;
+
+        if (rotation is not null && rotation.ActionCatalog.TryGetEntry(intent.ActionKey, out var entry))
+        {
+            if (entry.TargetCompatibility == ActionTargetCompatibility.Hostile)
+                return true;
+            if (entry.IsOffensiveAoe || entry.StartsBurst)
+                return true;
+            if (entry.CanonicalId == SageEukrasiaId)
+            {
+                return !FrameworkRaiseDecision.IsThreatImminent(
+                    frame.Header.SampledAtMs,
+                    hostState.RaidwideAtMs,
+                    frame.WorldHints.NextRaidwideInMs,
+                    EukrasiaRaidwideProtectMs);
+            }
+            if (entry.TargetCompatibility == ActionTargetCompatibility.Any)
+                return TargetsHostileEntity(in frame, in intent);
+            return false;
+        }
+
+        return TargetsHostileEntity(in frame, in intent);
+    }
+
+    private static bool TargetsHostileEntity(in CombatFrame frame, in ActionIntent intent)
+    {
+        if (intent.Target.Kind == ActionTargetKind.CurrentTarget)
+            return FrameQuery.HasAttackableTarget(in frame);
+        if (intent.Target.Kind == ActionTargetKind.ObjectId && intent.Target.Value != 0)
+            return TargetSelection.TryFindEntity(frame, intent.Target.Value, out var entity) && entity.IsHostile == true;
         return false;
     }
 
@@ -1244,10 +2030,11 @@ public sealed class CombatScheduler
         var inHardPonr = sprint.IsInHardPonrWindow(nowMs);
         if (inHardPonr)
         {
-            // Hard PONR 抢救窗：若仍在读条则触发强制断条，并在下一无锁可用帧无视全部职业护栏强交疾跑。
+            // Hard PONR 抢救窗：若仍在读条（且未进入滑步末窗）则触发强制断条，并在下一无锁可用帧无视全部职业护栏强交疾跑。
             if (hostState.IsCasting)
             {
-                if (!hostState.ForceCancelCast)
+                var inSlidecastWindow = frame.Player.CastRemainingMs is > 0 and <= HardPonrSlidecastWindowMaxMs;
+                if (!hostState.ForceCancelCast && !inSlidecastWindow)
                     _actions?.TryCancelCast(frame.Player.ObjectId);
                 return false;
             }
@@ -1431,6 +2218,286 @@ public sealed class CombatScheduler
         (_inFlightMobilityActionId == actionId && nowMs < _inFlightMobilityLockUntilMs)
         || _attempts.HasSubmittedAction(actionId);
 
+    private bool CanFitMobilityWeave(in CombatFrame frame, in ExecutionHostState state, in MobilityScheduleRequest request)
+    {
+        if (!LastWindow.CanSubmitOgcd || state.GcdDurationMs <= 0f)
+            return false;
+
+        // A follow-up may only become available after landing in melee range.
+        var followups = frame.Player.JobId == JobId.Viper
+            && request.ActionId == ViperActions.Slither.CanonicalId
+            ? PendingViperFollowups(in frame, in state) : 0;
+        if (LastWindow.RemainingWeaveCapacity <= followups)
+            return false;
+        var lockMs = Math.Max(request.AnimationLockMs, state.WeaveLockBudgetMs) + followups * state.WeaveLockBudgetMs;
+        return state.GcdRemainingMs >= lockMs + state.LatencyMs + state.SafetyMarginMs;
+    }
+
+    private int PendingViperFollowups(in CombatFrame frame, in ExecutionHostState state)
+    {
+        var level = JobMobilityProfile.EffectivePlayerLevel(in frame, ViperJobFacts.MaxLevel);
+        var pending = 0;
+        var lastGcdId = 0u;
+        var lastGcdMatchesCurrentCycle = false;
+        var serpentFollowupConfirmed = false;
+        var gcdElapsedMs = MathF.Max(0f, state.GcdDurationMs - state.GcdRemainingMs);
+        var currentGcdStartedAtMs = state.NowMs - (long)gcdElapsedMs;
+        var minSubmitMsForCurrentGcd = currentGcdStartedAtMs - (long)ActionQueueWindowMs - 250L;
+        var playerId = frame.Player.ObjectId;
+
+        var hasObservedGcd = _lastObservedViperGcdEpoch == _epoch && _lastObservedViperGcdActorId == playerId;
+        if (hasObservedGcd
+            && MatchesCurrentGcdCycleByEffectiveTime(
+                _lastObservedViperGcdEffectiveAtMs,
+                _lastObservedViperGcdCycle,
+                LastWindow.GcdCycle,
+                currentGcdStartedAtMs,
+                state.NowMs))
+        {
+            lastGcdId = _lastObservedViperGcdActionId;
+            lastGcdMatchesCurrentCycle = true;
+        }
+
+        var hasObservedFollowup = _lastObservedViperFollowupEpoch == _epoch && _lastObservedViperFollowupActorId == playerId;
+        if (hasObservedFollowup
+            && _lastObservedViperFollowupCycle == LastWindow.GcdCycle
+            && (state.NowMs - _lastObservedViperFollowupEffectiveAtMs) is >= 0L and <= 4_000L
+            && _lastObservedViperFollowupEffectiveAtMs >= currentGcdStartedAtMs - 100L
+            && (!hasObservedGcd || _lastObservedViperFollowupEffectiveAtMs >= _lastObservedViperGcdEffectiveAtMs))
+        {
+            serpentFollowupConfirmed = true;
+        }
+
+        var checkedLatestGcdAttempt = lastGcdMatchesCurrentCycle;
+        for (var i = Attempts.Count - 1; i >= 0; i--)
+        {
+            var attempt = Attempts[i];
+            if (attempt.Id.Epoch != _epoch || attempt.ActorId != playerId)
+                continue;
+            if (!serpentFollowupConfirmed
+                && attempt.State == ActionAttemptState.Confirmed
+                && attempt.GcdCycle == LastWindow.GcdCycle
+                && IsViperSerpentFollowupAction(attempt.ActualId))
+            {
+                serpentFollowupConfirmed = true;
+                if (checkedLatestGcdAttempt)
+                    break;
+                continue;
+            }
+            if (!checkedLatestGcdAttempt
+                && attempt.ActionKind == ActionKind.Gcd
+                && attempt.State is ActionAttemptState.Confirmed or ActionAttemptState.Submitted)
+            {
+                checkedLatestGcdAttempt = true;
+                var matchesCycle = false;
+                if (attempt.State == ActionAttemptState.Confirmed
+                    && _attempts.TryGetConfirmedEffectiveAtMs(attempt.Id, out var confirmedAtMs))
+                {
+                    var ageMs = state.NowMs - confirmedAtMs;
+                    matchesCycle = attempt.GcdCycle >= LastWindow.GcdCycle - 1
+                        && ageMs is >= 0L and <= 4_000L
+                        && confirmedAtMs >= currentGcdStartedAtMs - 350L;
+                }
+                else if (attempt.IsLocallyDispatched)
+                {
+                    var ageMs = state.NowMs - attempt.LocallyDispatchedAtMs;
+                    matchesCycle = attempt.GcdCycle >= LastWindow.GcdCycle - 1
+                        && ageMs is >= 0L and <= 4_000L
+                        && attempt.LocallyDispatchedAtMs >= currentGcdStartedAtMs - 350L;
+                }
+                else
+                {
+                    var elapsedSinceSubmitMs = state.NowMs - attempt.SubmittedAtMs;
+                    matchesCycle = attempt.GcdCycle >= LastWindow.GcdCycle - 1
+                        && elapsedSinceSubmitMs is >= 0L and <= 4_000L
+                        && attempt.SubmittedAtMs >= minSubmitMsForCurrentGcd;
+                }
+
+                if (matchesCycle)
+                {
+                    lastGcdId = attempt.ActualId;
+                    lastGcdMatchesCurrentCycle = true;
+                }
+                if (serpentFollowupConfirmed)
+                    break;
+            }
+        }
+
+        if (frame.JobGauge?.Viper is { } gauge)
+        {
+            // Only skip tribute inference when we have a reliable current-cycle record of a non-Legacy ranged GCD.
+            // Stale automated GCDs (e.g. Reawaken before a manual Generation press) must keep tribute protection active.
+            var provenNonLegacyCurrentGcd = lastGcdMatchesCurrentCycle && IsViperReawakenNonLegacyGcd(lastGcdId);
+            var inferLegacyFromTribute = !serpentFollowupConfirmed
+                && !provenNonLegacyCurrentGcd
+                && level >= ViperJobFacts.LegacyLevel
+                && gauge.AnguineTribute is > 0 and < ViperJobFacts.AnguineTributeCap
+                && FrameQuery.HasPlayerStatus(in frame, ViperJobFacts.ReawakenedStatus);
+            var inferFinisherFollowup = !serpentFollowupConfirmed
+                && lastGcdMatchesCurrentCycle
+                && ((level >= ViperJobFacts.DeathRattleLevel && IsViperSingleFinisherGcd(lastGcdId))
+                    || (level >= ViperJobFacts.LastLashLevel && !frame.AoeDisabled && IsViperAoeFinisherGcd(lastGcdId)));
+            var serpentReady = (level >= ViperJobFacts.DeathRattleLevel && IsViperFollowupReady(in frame, ViperActions.DeathRattle))
+                || (level >= ViperJobFacts.LastLashLevel && !frame.AoeDisabled && IsViperFollowupReady(in frame, ViperActions.LastLash))
+                || (level >= ViperJobFacts.LegacyLevel && (IsViperFollowupReady(in frame, ViperActions.FirstLegacy)
+                    || IsViperFollowupReady(in frame, ViperActions.SecondLegacy)
+                    || IsViperFollowupReady(in frame, ViperActions.ThirdLegacy)
+                    || IsViperFollowupReady(in frame, ViperActions.FourthLegacy)));
+            // Tribute drops before Legacy is reported. Full tribute is the Reawaken opener.
+            if (gauge.SerpentCombo != ViperSerpentCombo.None || inferLegacyFromTribute || inferFinisherFollowup || serpentReady)
+                pending++;
+        }
+
+        if (level >= ViperJobFacts.UncoiledTwinLevel)
+        {
+            if (FrameQuery.HasPlayerStatus(in frame, ViperJobFacts.PoisedForTwinfangStatus))
+                pending += 2;
+            else if (FrameQuery.HasPlayerStatus(in frame, ViperJobFacts.PoisedForTwinbloodStatus))
+                pending++;
+            else if (IsViperFollowupReady(in frame, ViperActions.UncoiledTwinfang))
+                pending += 2;
+            else if (IsViperFollowupReady(in frame, ViperActions.UncoiledTwinblood))
+                pending++;
+        }
+        if (level >= ViperJobFacts.TwinfangLevel)
+            pending += PendingVenomWeaves(in frame, ViperJobFacts.HuntersVenomStatus, ViperJobFacts.SwiftskinsVenomStatus,
+                ViperActions.TwinfangBite, ViperActions.TwinbloodBite);
+        if (level >= ViperJobFacts.TwinfangThreshLevel && !frame.AoeDisabled)
+            pending += PendingVenomWeaves(in frame, ViperJobFacts.FellhuntersVenomStatus, ViperJobFacts.FellskinsVenomStatus,
+                ViperActions.TwinfangThresh, ViperActions.TwinbloodThresh);
+        return pending;
+    }
+
+    private static bool MatchesCurrentGcdCycleByEffectiveTime(
+        long effectiveAtMs,
+        long observedCycle,
+        long currentCycle,
+        long currentGcdStartedAtMs,
+        long nowMs)
+    {
+        var ageMs = nowMs - effectiveAtMs;
+        if (ageMs < 0L || ageMs > 4_000L)
+            return false;
+
+        if (observedCycle == currentCycle)
+            return effectiveAtMs >= currentGcdStartedAtMs - 350L;
+
+        if (observedCycle == currentCycle - 1)
+            return effectiveAtMs >= currentGcdStartedAtMs - 250L
+                && effectiveAtMs <= currentGcdStartedAtMs + 250L;
+
+        return false;
+    }
+
+    private void ObserveViperActionEffects(in CombatFrame frame, in ExecutionHostState hostState)
+    {
+        if (frame.Player.JobId != JobId.Viper || frame.Player.ObjectId == 0UL)
+            return;
+
+        var playerId = frame.Player.ObjectId;
+        var events = frame.Events.Events.Span;
+        for (var i = 0; i < events.Length; i++)
+        {
+            ref readonly var evt = ref events[i];
+            if (evt.Kind != CombatEventKind.ActionEffect
+                || evt.ErrorCode != ContractErrorCode.None
+                || evt.ActorObjectId != playerId)
+            {
+                continue;
+            }
+
+            var effectiveAtMs = evt.ObservedAtMs > 0L ? evt.ObservedAtMs : frame.Header.SampledAtMs;
+            if (IsViperGcdAction(evt.ActionId))
+            {
+                if (_lastObservedViperGcdEpoch != _epoch
+                    || _lastObservedViperGcdActorId != playerId
+                    || effectiveAtMs >= _lastObservedViperGcdEffectiveAtMs)
+                {
+                    _lastObservedViperGcdEpoch = _epoch;
+                    _lastObservedViperGcdActorId = playerId;
+                    _lastObservedViperGcdActionId = evt.ActionId;
+                    _lastObservedViperGcdEffectiveAtMs = effectiveAtMs;
+                    _lastObservedViperGcdCycle = hostState.GcdCycle;
+                }
+            }
+            else if (IsViperSerpentFollowupAction(evt.ActionId))
+            {
+                if (_lastObservedViperFollowupEpoch != _epoch
+                    || _lastObservedViperFollowupActorId != playerId
+                    || effectiveAtMs >= _lastObservedViperFollowupEffectiveAtMs)
+                {
+                    _lastObservedViperFollowupEpoch = _epoch;
+                    _lastObservedViperFollowupActorId = playerId;
+                    _lastObservedViperFollowupEffectiveAtMs = effectiveAtMs;
+                    _lastObservedViperFollowupCycle = hostState.GcdCycle;
+                }
+            }
+        }
+    }
+
+    private static bool IsViperGcdAction(uint actionId) =>
+        actionId >= ViperActions.SteelFangs.CanonicalId
+        && actionId <= ViperActions.UncoiledFury.CanonicalId;
+
+    private static bool IsViperSerpentFollowupAction(uint actionId) =>
+        actionId == ViperActions.DeathRattle.CanonicalId
+        || actionId == ViperActions.LastLash.CanonicalId
+        || actionId == ViperActions.FirstLegacy.CanonicalId
+        || actionId == ViperActions.SecondLegacy.CanonicalId
+        || actionId == ViperActions.ThirdLegacy.CanonicalId
+        || actionId == ViperActions.FourthLegacy.CanonicalId;
+
+    private static bool IsViperReawakenNonLegacyGcd(uint actionId) =>
+        actionId == ViperActions.WrithingSnap.CanonicalId
+        || actionId == ViperActions.UncoiledFury.CanonicalId
+        || actionId == ViperActions.Ouroboros.CanonicalId
+        || actionId == ViperActions.Reawaken.CanonicalId;
+
+    private static bool IsViperSingleFinisherGcd(uint actionId) =>
+        actionId == ViperActions.FlankstingStrike.CanonicalId
+        || actionId == ViperActions.FlanksbaneFang.CanonicalId
+        || actionId == ViperActions.HindstingStrike.CanonicalId
+        || actionId == ViperActions.HindsbaneFang.CanonicalId;
+
+    private static bool IsViperAoeFinisherGcd(uint actionId) =>
+        actionId == ViperActions.JaggedMaw.CanonicalId
+        || actionId == ViperActions.BloodiedMaw.CanonicalId;
+
+    private static bool IsViperFollowupReady(in CombatFrame frame, in ActionCatalogEntry action) =>
+        FrameQuery.Action(in frame, action.Key) is
+            { Availability: Availability.Available, IsUnlocked: true, IsUsable: true, ResolvedId: { } id }
+        && ViperActions.Accepts(in action, id);
+
+    private int PendingVenomWeaves(in CombatFrame frame, uint fangStatus, uint bloodStatus,
+        in ActionCatalogEntry fangAction, in ActionCatalogEntry bloodAction)
+    {
+        var fang = FrameQuery.HasPlayerStatus(in frame, fangStatus);
+        var blood = FrameQuery.HasPlayerStatus(in frame, bloodStatus);
+        if (!fang && !blood)
+        {
+            // Twin actions can light up before the venom status arrives.
+            fang = IsViperFollowupReady(in frame, in fangAction);
+            blood = IsViperFollowupReady(in frame, in bloodAction);
+            if (!fang && !blood)
+                return 0;
+        }
+
+        // Both opening and finishing weaves can show a single venom, in either order.
+        if (fang != blood && LastWindow.ConfirmedWeaveCount > 0)
+        {
+            var firstId = fang ? bloodAction.CanonicalId : fangAction.CanonicalId;
+            for (var i = Attempts.Count - 1; i >= 0; i--)
+            {
+                var attempt = Attempts[i];
+                if (attempt.Id.Epoch == _epoch && attempt.GcdCycle == LastWindow.GcdCycle
+                    && attempt.ActorId == frame.Player.ObjectId && attempt.ActualId == firstId
+                    && attempt.State == ActionAttemptState.Confirmed)
+                    return 1;
+            }
+        }
+        return 2;
+    }
+
     private bool IsMobilityActionReadyForSchedule(in MobilityScheduleRequest request, long nowMs, in CombatFrame frame)
     {
         if (request.ActionId == 0u || !request.IsAuthorizedByPolicy() || IsMobilityInFlight(request.ActionId, nowMs))
@@ -1438,15 +2505,18 @@ public sealed class CombatScheduler
 
         // 预约可能早于开关变更或手动突进，按本帧保留要求重新检查，只有强制救命可用最后一层。
         var reserveDash = request.ActionId == frame.ReservedDashActionId && !request.IsSurvivalMandatory;
+        var freeWeave = request.RequiresFreeWeave && !request.IsSurvivalMandatory;
         if (_actions is null)
-            return !reserveDash || JobMobilityProfile.HasSpareDashCharge(in frame);
+            return !freeWeave && (!reserveDash || JobMobilityProfile.HasSpareDashCharge(in frame));
 
         var actionId = request.ActionId;
         if (!_actions.IsUnlocked(actionId) || !_actions.IsLevelEnough(actionId))
             return false;
 
         var charges = _actions.CurrentCharges(actionId);
-        if (reserveDash && charges <= 1u)
+        if ((reserveDash || freeWeave) && charges <= 1u)
+            return false;
+        if (freeWeave && _actions.GetCooldownMs(actionId) is not <= 0f)
             return false;
         if (charges > 0u)
         {
@@ -1464,6 +2534,13 @@ public sealed class CombatScheduler
         decision = default;
         if (_pendingMobility is not { } req)
             return false;
+
+        // 同帧实时复核原生手动移动输入，消除 P5（CombatRoutine）先于 P11（MovementArbitration）产生的 1 帧滞后误发。
+        if (IsLiveManualMovementActive())
+        {
+            _pendingMobility = null;
+            return false;
+        }
 
         var nowMs = hostState.NowMs;
         if (nowMs > req.DeadlineMs || !req.IsAuthorizedByPolicy())
@@ -1498,7 +2575,8 @@ public sealed class CombatScheduler
         {
             if (hostState.IsCasting)
             {
-                if (!hostState.ForceCancelCast)
+                var inSlidecastWindow = frame.Player.CastRemainingMs is > 0 and <= HardPonrSlidecastWindowMaxMs;
+                if (!hostState.ForceCancelCast && !inSlidecastWindow)
                     _actions?.TryCancelCast(frame.Player.ObjectId);
                 return false;
             }
@@ -1560,9 +2638,7 @@ public sealed class CombatScheduler
             allowDuty ? IncomingDamageMitigation.PhantomLeadMs : IncomingDamageMitigation.LeadMs,
             hostState.RaidwideAtMs, hostState.TankBusterAtMs,
             allowTankBuster ? IncomingDamageMitigation.TankBusterLeadMs : (allowDuty ? IncomingDamageMitigation.PhantomLeadMs : IncomingDamageMitigation.LeadMs),
-            hostState.TankBusterPlayersMask,
-            allowDuty ? null : _settings?.EffectiveBossModRaidwideLeadMs,
-            allowDuty && !allowTankBuster ? null : _settings?.EffectiveBossModTankbusterLeadMs);
+            hostState.TankBusterPlayersMask);
         var aoeFirst = aoe is { } party && (tankBuster is not { } personal || party.Request.ImpactAtMs < personal.Request.ImpactAtMs);
         return ResolveIncomingDamage(frame, hostState, rotation, aoeFirst ? aoe : tankBuster, allowAoe, allowTankBuster, allowDuty, castGate)
             ?? ResolveIncomingDamage(frame, hostState, rotation, aoeFirst ? tankBuster : aoe, allowAoe, allowTankBuster, allowDuty, castGate)
@@ -1580,14 +2656,7 @@ public sealed class CombatScheduler
             ? allowTankBuster && (request.TargetObjectId == frame.Player.ObjectId || rotation?.IncludePartyTankBusterTargets == true)
             : allowAoe;
         var rotationLeadMs = tankBuster ? IncomingDamageMitigation.TankBusterLeadMs : IncomingDamageMitigation.LeadMs;
-        var configuredBmrLeadMs = tankBuster
-            ? _settings?.EffectiveBossModTankbusterLeadMs
-            : _settings?.EffectiveBossModRaidwideLeadMs;
-        var effectiveRotationLeadMs = incoming.Source == (tankBuster ? MitigationHintSource.BossModTankBuster : MitigationHintSource.BossModRaidwide)
-            && configuredBmrLeadMs is { } bmrLead
-            ? Math.Max(rotationLeadMs, bmrLead)
-            : rotationLeadMs;
-        if (allowRotation && rotation is not null && request.ImpactAtMs - frame.Header.SampledAtMs <= effectiveRotationLeadMs)
+        if (allowRotation && rotation is not null && request.ImpactAtMs - frame.Header.SampledAtMs <= rotationLeadMs)
         {
             // 本地玩家会受到这次命中时才预测；预测值随请求交给循环，供其判断是否需要补盾/无敌。
             if (_damageForecast is not null && (request.TargetObjectId == 0 || request.TargetObjectId == frame.Player.ObjectId)
@@ -1676,6 +2745,9 @@ public sealed class CombatScheduler
         if (decision.PrioritySource is { } priority)
             _priority.Queue.RecordSelected(priority, hostState.NowMs);
         LastResult = Submit(intent, in packageFrame, hostState, host, rotation, decision, castGate, out var castDeferred, out var submittedActionId);
+        if (!castDeferred)
+            // 请求受理（排队冻结建立）或提交失败（拒绝/不可用）后，旧纯预告不再代表下一发读条；下一有效决策重新前瞻。
+            RevokeOutlookPreview(LastResult.Succeeded ? "Accepted" : "Rejected");
         if (castDeferred)
             return LastResult;
         if (LastResult.Succeeded)
@@ -1726,7 +2798,9 @@ public sealed class CombatScheduler
                 _pendingMobility = null;
                 _inFlightMobilityActionId = submittedActionId;
                 _inFlightMobilityLockUntilMs = checked(hostState.NowMs + dedupLockMs);
-                _mobilitySource?.ConfirmMobilityActionSubmitted(submittedActionId, hostState.NowMs);
+                var mobilityAttemptId = LastResult.AttemptId ?? default;
+                _inFlightMobilityAttemptId = mobilityAttemptId;
+                _mobilitySource?.ConfirmMobilityActionSubmitted(submittedActionId, hostState.NowMs, mobilityAttemptId);
             }
             else if (LastResult.ErrorCode == ContractErrorCode.DeadlineExpired)
             {
@@ -1898,8 +2972,9 @@ public sealed class CombatScheduler
     {
         castDeferred = false;
         submittedActionId = 0;
-        // 请求门在调用前关闭，因此 host 重入也不能在同一 frame 发起第二次游戏请求。
-        if (_executingFrame != frame.Header.SampledAtMs || _submittedThisFrame)
+        // 请求门在调用前关闭，因此 host 重入也不能在同一 Update 发起第二次游戏请求。
+        // 注意按 Update 序号而非采样毫秒判定：同毫秒的两次独立 Update 各自拥有独立配额。
+        if (_executingUpdateSeq != (FrameworkUpdateScope.Current?.Sequence ?? 0) || _submittedThisFrame)
             return Fail(ContractErrorCode.WindowUnavailable, intent);
         var manual = decision.Source == DecisionSource.ManualAction || decision.PrioritySource?.IsCustomHotkey == true;
         var allowExplicitBurst = decision.Source == DecisionSource.ForcedRequest
@@ -1917,7 +2992,7 @@ public sealed class CombatScheduler
             return Fail(ContractErrorCode.DeadlineExpired, intent);
         var allowed = decision.Source switch
         {
-            DecisionSource.ManualAction => ManualActionQueue.Allows(intent, currentWindow, state, decision.ClipGcd),
+            DecisionSource.ManualAction => ManualActionQueue.Allows(intent, currentWindow, state, decision.ClipGcd, decision.OverwriteQueuedGcd),
             DecisionSource.FrameworkAction or DecisionSource.DutyAction or DecisionSource.Mitigation or DecisionSource.TankBusterMitigation
                 => ExecutionWindowGates.AllowsFrameworkAction(intent, currentWindow, state),
             DecisionSource.HardSprint or DecisionSource.HardMobility
@@ -1941,12 +3016,36 @@ public sealed class CombatScheduler
         var frozen = decision.FrozenAction ?? decision.PrioritySource?.Frozen ?? host.Freeze(intent, frame);
         if (frozen.ErrorCode != ContractErrorCode.None || frozen.Target is null)
             return Fail(frozen.ErrorCode, intent);
+        // A queued attack can outlive the frame in which its target was selected.
+        ulong? targetObjectId = frozen.Target.Value.Kind == ResolvedActionTargetKind.ObjectId
+            ? frozen.Target.Value.ObjectId
+            : null;
+        var isHostileTarget = false;
+        if (targetObjectId is { } enemyId && enemyId != state.ActorId
+            && FrameQuery.TryFindEntity(in frame, enemyId, out var enemy))
+        {
+            isHostileTarget = enemy.IsHostile == true;
+            var isDamagingMobility = decision.Source is DecisionSource.ScheduledMobility or DecisionSource.HardMobility
+                && (_pendingMobility?.Tier == MobilityTier.Tier2Damaging
+                    || (JobMobilityProfile.TryGetAbility(frozen.ActualId, out var mobSpec) && mobSpec.DealsDamage));
+            if (enemy.IsInvincible && !intent.AllowInvincibleTarget
+                && (decision.Source is DecisionSource.Resolver or DecisionSource.Pull or DecisionSource.Plan
+                    || decision.PrioritySource?.SourceKind == InvocationKind.Resolver
+                    || isDamagingMobility)
+                && (isHostileTarget || enemy.Category == CombatEntityCategory.Hostile
+                    || enemy.Category == CombatEntityCategory.Friendly
+                        && rotation?.ActionCatalog.TryGetEntry(intent.ActionKey, out var entry) == true
+                        && entry.TargetCompatibility == ActionTargetCompatibility.Hostile))
+                return Fail(ContractErrorCode.TargetUnavailable, intent);
+        }
         // ACR 输出突进不经过机制预约。冻结后按实际技能与原生充能复核，手动和时间轴请求不受影响。
         if (frame.ReservedDashActionId != 0 && frozen.ActualId == frame.ReservedDashActionId
             && decision.Source is DecisionSource.Resolver or DecisionSource.Pull
             && (IsMobilityInFlight(frozen.ActualId, state.NowMs)
                 || (_actions is null ? !JobMobilityProfile.HasSpareDashCharge(in frame) : _actions.CurrentCharges(frozen.ActualId) <= 1u)))
             return Fail(ContractErrorCode.ActionUnavailable, intent);
+        if (decision.Source == DecisionSource.ManualAction)
+            castGate = castGate.ForManualHotbar(in frame, in state);
         // 优先请求排队期间瞬发状态可能改变，提交门和确认超时共用当前读条时长。
         var castTimeMs = decision.FrozenAction?.ExpectedCastTimeMs;
         if (decision.PrioritySource is not null || castGate.IsRestricted)
@@ -1969,19 +3068,73 @@ public sealed class CombatScheduler
             if (rejection != ContractErrorCode.None)
                 return Fail(rejection, intent);
         }
+        var exactId = 0u;
+        var exactHost = host as IExactActionExecutionHost;
+        if (decision.Source is DecisionSource.Resolver or DecisionSource.Pull && !intent.PrePull
+            && ((intent.Lane == ActionLane.Gcd && intent.Kind == ActionKind.Gcd)
+                || (intent.Lane == ActionLane.Ogcd && intent.Kind == ActionKind.Ogcd))
+            && rotation?.ActionCatalog.TryGetEntry(intent.ActionKey, out var exactEntry) == true
+            && exactEntry.RequiresExactActionId)
+        {
+            if (exactHost is null)
+                return Fail(ContractErrorCode.SourceUnavailable, intent);
+            if (exactEntry.CanonicalId == 0 || FrameQuery.Action(frame, intent.ActionKey)?.CanonicalId != exactEntry.CanonicalId)
+                return Fail(ContractErrorCode.ActionUnavailable, intent);
+            exactId = exactEntry.CanonicalId;
+        }
+        uint? observedId = exactId != 0 && frozen.ActualId != exactId ? frozen.ActualId : null;
         // 手动候选在同一调用栈内已实时验证，暂时不可用时选择器会继续看其他动作；
         // 自定义热键仍在提交阶段经 ValidateLive 复核（正常通过时不产生冗余诊断副作用）。
-        var liveError = decision.Source == DecisionSource.ManualAction
+        var liveError = decision.Source == DecisionSource.ManualAction || observedId.HasValue
             ? ContractErrorCode.None
             : host.ValidateLive(intent, frozen.ActualId, frozen.Target.Value);
-        if (liveError != ContractErrorCode.None)
+        if (liveError == ContractErrorCode.ActionUnavailable && exactId != 0
+            && _actions?.CheckActionChange(exactId) is { } liveId && liveId != exactId)
+            observedId = liveId;
+        if (liveError != ContractErrorCode.None && !observedId.HasValue)
             return Fail(liveError, intent);
+        // 共享请求配额在真正调用游戏请求前占用：返回 false 或抛错都不返还；同一 Update 的其他来源（暂停直发、P10 流程）不得再发。
+        if (!FrameworkUpdateScope.TryConsumeActionRequest(ActionRequestSource.Combat))
+            return Fail(ContractErrorCode.WindowUnavailable, intent);
         _submittedThisFrame = true;
-        if (!host.Request(intent, frozen.ActualId, frozen.Target.Value))
+        if (decision.OverwriteQueuedGcd)
+            _actions?.ClearActionQueue();
+        bool accepted;
+        if (observedId is { } changedId)
+        {
+            exactHost!.ReportExactActionIdChanged(intent, exactId, changedId, frozen.Target.Value);
+            accepted = false;
+        }
+        else
+        {
+            accepted = exactId != 0
+                ? exactHost!.RequestExactAction(intent, frozen.ActualId, frozen.Target.Value)
+                : host.Request(intent, frozen.ActualId, frozen.Target.Value);
+        }
+        if (!accepted)
+        {
+            // 若本次手动 GCD 覆盖前已清空原生队列但提交失败，同步作废被清掉的 ACR 预排队账本与排队硬读条冻结，避免残留僵死状态。
+            if (decision.OverwriteQueuedGcd)
+            {
+                _settleAtMs = frame.Header.SampledAtMs;
+                _settleRotation = rotation;
+                _settleFrame = frame;
+                _settleDeliver = true;
+                _settleHoldCasts = false;
+                _attempts.CancelSubmittedGcds(_onAttemptTransition, _settleAtMs);
+                _plan.ActivePlan?.Observe(_attempts.Attempts, state.NowMs);
+                ClearPendingQueuedCast();
+            }
+            // 记录常规 GCD 在本地提交被拒，或已确认技能 ID 错配。手动、计划和服务器回执均不参与。
+            if (decision.Source == DecisionSource.Resolver && intent.Lane == ActionLane.Gcd && !intent.PrePull
+                && targetObjectId is { } refusedTarget)
+                _resolvers.GcdRejections.Refused(in frame, intent.ActionKey, frozen.ActualId, refusedTarget);
             return Fail(ContractErrorCode.RequestNotAccepted, intent);
+        }
 
         if (intent.Lane == ActionLane.Gcd)
         {
+            _resolvers.GcdRejections.Reset();
             _settleAtMs = frame.Header.SampledAtMs;
             _settleRotation = rotation;
             _settleFrame = frame;
@@ -2027,12 +3180,19 @@ public sealed class CombatScheduler
             && ActionConfirmationRules.ShouldConfirmOnLocalDispatch(frozen.ActualId)
             ? ConfirmPolicy.LocalDispatch
             : intent.ConfirmPolicy;
-        // attempt 只保留锁定后的对象 ID；位置目标没有后续事件关联键。
-        ulong? targetObjectId = frozen.Target.Value.Kind == ResolvedActionTargetKind.ObjectId
-            ? frozen.Target.Value.ObjectId
-            : null;
         // 地面目标把锁定下来的坐标一并记账：ObjectId 目标没有位置，报 null。
         var resolvedCastTimeMs = castTimeMs ?? frozen.ExpectedCastTimeMs;
+        var queuedHardcastMs = resolvedCastTimeMs;
+        if (queuedHardcastMs <= 0L && intent.Lane == ActionLane.Gcd)
+        {
+            queuedHardcastMs = _actions?.GetCastTimeMs(frozen.ActualId)
+                ?? FrameQuery.Action(_callbackFrame, intent.ActionKey)?.CastTimeMs
+                ?? 0L;
+        }
+        if (JobMobilityProfile.TryGetAbility(frozen.ActualId, out _))
+            _lastAnyMobilitySubmittedAtMs = state.NowMs;
+        if (SprintJobGuardrails.IsMovementCancellingChannelActionId(frozen.ActualId))
+            _lastChannelActionSubmittedAtMs = state.NowMs;
         var expiresAt = state.NowMs + AttemptWindowMs(intent.Kind) + resolvedCastTimeMs;
         var attempt = new ActionAttempt(id, state.ActorId, intent.ActionKey, intent.Kind, frozen.ActualId, intent.Lane, targetObjectId, (long)maxBoundary, expiresAt, ActionAttemptState.Submitted, state.GcdCycle, intent.Source)
         {
@@ -2042,11 +3202,28 @@ public sealed class CombatScheduler
             ConfirmPolicy = confirmPolicy,
             ExpectedCastTimeMs = resolvedCastTimeMs
         };
-        var isHostileTarget = targetObjectId is { } enemyId && enemyId != state.ActorId
-            && FrameQuery.TryFindEntity(in frame, enemyId, out var enemy) && enemy.IsHostile == true;
-        _attempts.Add(attempt, boundaries with { IsHostileTarget = isHostileTarget });
+        var fromResolver = decision.Source == DecisionSource.Resolver;
+        if (fromResolver)
+            RetireMissedOgcd(in attempt, in frame, rotation);
+        _attempts.Add(attempt, boundaries with { IsHostileTarget = isHostileTarget, IsResolverAttempt = fromResolver });
         // 执行历史记录 Submitted 起点状态。
         _attempts.RecordSubmitted(attempt, state.NowMs);
+        // 受理后冻结：仅在 host.Request 成功且 attempt 已写入账本之后，才建立排队硬读条待发/冻结；
+        // 未获选、仅 Outlook 预告、请求拒绝都不经过这里。瞬发 GCD 受理则清掉旧待发，避免残留。
+        if (intent.Lane == ActionLane.Gcd && queuedHardcastMs > 0L)
+        {
+            _pendingQueuedCastAttemptId = id;
+            _pendingQueuedCastTotalMs = queuedHardcastMs;
+            _pendingQueuedCastStartsAtMs = state.NowMs + Math.Max(0L, (long)MathF.Ceiling(state.GcdRemainingMs));
+            _pendingQueuedCastExpiresAtMs = _pendingQueuedCastStartsAtMs + 250L;
+        }
+        else if (intent.Lane == ActionLane.Gcd)
+        {
+            ClearPendingQueuedCast();
+        }
+        // 受理事务：仅在请求成功且 attempt 已记账后，对获选候选通知恰好一次；随后才投递原 Submitted。
+        if (decision.Candidate is { } acceptedCandidate && rotation is not null)
+            NotifyCandidateAccepted(rotation, acceptedCandidate, in frozen, id, state.NowMs);
         // 完整的动作序列是复盘旋转的唯一依据，因此这一行不限流：它的出现频率等于动作频率（GCD 2.5 秒上下）。
         if (_diagnostics.Enabled)
         {
@@ -2082,6 +3259,44 @@ public sealed class CombatScheduler
         return ContractExecutionResult.Submitted(id);
     }
 
+    // 受理通知事务：异常或回调失败不回滚已发请求、不改账本终态、不重试、不重发；附带计划只随本次受理传递一次。
+    private void NotifyCandidateAccepted(
+        IRotationCallbackHost rotation,
+        ResolverCandidateSelection candidate,
+        in FrozenSubmission frozen,
+        AttemptId attemptId,
+        long submittedAtMs)
+    {
+        if (frozen.Target is not { } target)
+        {
+            _diagnostics.RecordCandidateAcceptNotificationFailed(candidate.ResolverKey, candidate.LocalId, "MissingTarget");
+            return;
+        }
+        var frozenTarget = target.Kind == ResolvedActionTargetKind.ObjectId
+            ? new FrozenTarget(target.ObjectId, null)
+            : new FrozenTarget(0UL, target.Location);
+        var accepted = new AcceptedCandidate(candidate.LocalId, attemptId, frozen.ActualId, frozenTarget, submittedAtMs)
+        {
+            Plan = candidate.Plan,
+        };
+        bool notified;
+        try
+        {
+            notified = rotation.NotifyCandidateAccepted(candidate.ResolverKey, in accepted);
+        }
+        catch (Exception exception)
+        {
+            _diagnostics.RecordCandidateAcceptNotificationFailed(candidate.ResolverKey, candidate.LocalId, exception.GetType().Name);
+            return;
+        }
+        if (!notified)
+        {
+            _diagnostics.RecordCandidateAcceptNotificationFailed(candidate.ResolverKey, candidate.LocalId, "Rejected");
+            return;
+        }
+        _diagnostics.RecordCandidateAccepted(candidate.ResolverKey, candidate.LocalId, attemptId);
+    }
+
     // 目标的日志表示：对象目标报 id，位置目标报坐标（两位小数，免得刷出一串浮点噪声）。
     private static string DescribeTarget(in ResolvedActionTarget target) => target.Kind == ResolvedActionTargetKind.ObjectId
         ? $"object:{target.ObjectId}"
@@ -2107,16 +3322,25 @@ public sealed class CombatScheduler
     }
 
     // 结算：事件关联 + 超时（状态变化副作用经 OnAttemptTransition），plan 观察随后。
-    private void Settle(in CombatFrame frame, long nowMs, IRotationCallbackHost? rotation, bool deliver, bool holdCasts = false)
+    private void Settle(in CombatFrame frame, in ExecutionHostState hostState, IRotationCallbackHost? rotation, bool deliver, bool holdCasts = false)
     {
+        var nowMs = hostState.NowMs;
         _settleAtMs = frame.Header.SampledAtMs;
         _settleRotation = rotation;
         _settleFrame = frame;
         _settleDeliver = deliver;
         _settleHoldCasts = holdCasts;
+        if (frame.Player.IsCasting == true)
+            ClearPendingQueuedCast();
+        ObserveViperActionEffects(in frame, in hostState);
         _attempts.Correlate(frame.Events, _epoch, _onAttemptTransition, IsServerActionEffectAvailable, _onAttemptLocallyDispatched, ActionEffectTargetSource);
         // 道具/药水没有动作事件，改看道具自己的复唱有没有起转——那是"喝下去了"的唯一证据。
         _attempts.ConfirmItems(frame, _onAttemptTransition);
+        if (_deferredCombatEndCast is { } deferred && deferred != hostState.PendingCastEffect)
+        {
+            _attempts.CancelAttempt(deferred, nowMs, _onAttemptTransition);
+            _deferredCombatEndCast = null;
+        }
         _plan.ActivePlan?.Observe(_attempts.Attempts, nowMs);
         var combatEnded = _observedInCombat
             && frame.Encounter.InCombat == false
@@ -2125,10 +3349,12 @@ public sealed class CombatScheduler
             _observedInCombat = true;
         else if (combatEnded)
             _observedInCombat = false;
-        // 玩家死亡、跨区读图或脱战收尾时，在途尚未确认的 attempt 无法再成立，提前静默结算为 Cancelled。
-        if (frame.Player.IsDead == true || frame.Encounter.IsBetweenAreas == true || combatEnded)
+        // Allow a late effect for the last target without keeping unrelated attempts open.
+        var interrupted = frame.Player.IsDead == true || frame.Encounter.IsBetweenAreas == true;
+        if (interrupted || combatEnded)
         {
-            _attempts.CancelSubmitted(_onAttemptTransition, _settleAtMs);
+            _deferredCombatEndCast = interrupted ? null : hostState.PendingCastEffect;
+            _attempts.CancelSubmitted(_onAttemptTransition, _settleAtMs, _deferredCombatEndCast);
             _plan.ActivePlan?.Observe(_attempts.Attempts, nowMs);
         }
         _attempts.Expire(nowMs, _onAttemptTransition);
@@ -2159,6 +3385,13 @@ public sealed class CombatScheduler
     private void OnAttemptTransition(int index, ActionAttemptState state, ContractErrorCode evidence)
     {
         var attempt = _attempts.Attempts[index];
+        if (attempt.Id == _pendingQueuedCastAttemptId)
+        {
+            ClearPendingQueuedCast();
+            if (state is ActionAttemptState.Rejected or ActionAttemptState.TimedOut or ActionAttemptState.Cancelled)
+                // 已受理的排队硬读条被拒/超时/取消：待发与纯预告一并撤销，不残留到下一帧 P11。
+                RevokeOutlookPreview("Attempt" + state);
+        }
         if (attempt.Id == _pendingLockAttemptId)
         {
             if (state is ActionAttemptState.Rejected or ActionAttemptState.TimedOut or ActionAttemptState.Cancelled)
@@ -2168,6 +3401,16 @@ public sealed class CombatScheduler
                 var duration = _pendingLockUntilMs - _pendingLockStartMs;
                 _pendingLockStartMs = _settleAtMs;
                 _pendingLockUntilMs = _settleAtMs + duration;
+            }
+        }
+        if (_inFlightMobilityAttemptId != default && attempt.Id == _inFlightMobilityAttemptId)
+        {
+            _inFlightMobilityAttemptId = default;
+            if (state is ActionAttemptState.Rejected or ActionAttemptState.TimedOut or ActionAttemptState.Cancelled)
+            {
+                _inFlightMobilityActionId = 0u;
+                _inFlightMobilityLockUntilMs = long.MinValue;
+                _mobilitySource?.NotifyMobilityAttemptTerminal(attempt.Id, state, _settleAtMs);
             }
         }
         var requestId = _priority.Queue.TakeBound(attempt.Id);
@@ -2242,6 +3485,7 @@ public sealed class CombatScheduler
         var jobChanged = _observedJob is { } job && currentJob is { } nextJob && job != nextJob;
         if (runtimeChanged || territoryChanged || jobChanged)
         {
+            _resolvers.GcdRejections.Reset();
             CancelPlan(runtimeChanged ? PlanCancellationReason.RuntimeSessionChanged : PlanCancellationReason.TerritoryChanged, frame.Header.SampledAtMs);
             BeginDetachedSettlement();
             _attempts.CancelSubmitted(_onAttemptTransition, _settleAtMs);
@@ -2251,6 +3495,7 @@ public sealed class CombatScheduler
             _priority.PendingMechanicAction = null;
             _pendingMobility = null;
             _inFlightMobilityActionId = 0u;
+            _inFlightMobilityAttemptId = default;
             _inFlightMobilityLockUntilMs = long.MinValue;
             _plan.ClearOpenerDedup();
             _mitigation?.Reset();
@@ -2260,6 +3505,7 @@ public sealed class CombatScheduler
             _pullWindow.Reset();
             _observedInCombat = false;
             ClearPendingAnimationLock();
+            RevokeOutlookPreview("ScopeChanged");
             _diagnostics.ResetGates();
             // 换 scope 会取消 plan、清空优先级请求、终止在途 attempt，记一条 Info 留痕。
             if (_diagnostics.Enabled)
@@ -2431,11 +3677,20 @@ public sealed class CombatScheduler
             throw new ArgumentException($"Duplicate or empty {kind}.");
     }
 
+    private void ClearPendingQueuedCast()
+    {
+        _pendingQueuedCastAttemptId = default;
+        _pendingQueuedCastTotalMs = 0L;
+        _pendingQueuedCastStartsAtMs = 0L;
+        _pendingQueuedCastExpiresAtMs = long.MinValue;
+    }
+
     private void ClearPendingAnimationLock()
     {
         _pendingLockAttemptId = default;
         _pendingLockStartMs = 0;
         _pendingLockUntilMs = long.MinValue;
+        ClearPendingQueuedCast();
     }
 
     private float PendingAnimationLockRemainingMs(long nowMs)
@@ -2454,6 +3709,21 @@ public sealed class CombatScheduler
     {
         var pending = PendingAnimationLockRemainingMs(state.NowMs);
         return pending > state.AnimationLockMs ? pending : state.AnimationLockMs;
+    }
+
+    // 实测移动判定：融合来源移动标志、速度向量（>= 0.5y/s）以及实时键鼠/手柄打断读条输入，
+    // 消除 AgentMap 滞后导致的 1-3 帧盲区；读条禁止移动锁激活时不因被屏蔽的误触误判。
+    private bool IsPlayerMeasuredMoving(in CombatFrame frame)
+    {
+        if (frame.Player.IsMoving == true)
+            return true;
+        if (frame.Player.VelocityYalmsPerSecond is { } velocity)
+        {
+            var speedSq = (velocity.X * velocity.X) + (velocity.Z * velocity.Z);
+            if (speedSq >= 0.25f)
+                return true;
+        }
+        return IsLiveManualCastInterruptInputActive(frame.Player.IsCasting == true);
     }
 
     private ExecutionHostState WithEffectiveAnimationLock(in ExecutionHostState state)
@@ -2570,8 +3840,8 @@ public sealed class CombatScheduler
     {
         MitigationHintSource.EnemyCast => "EnemyCast",
         MitigationHintSource.DamageMarker => "DamageMarker",
-        MitigationHintSource.BossModRaidwide => "BossModRaidwide",
-        MitigationHintSource.BossModTankBuster => "BossModTankBuster",
+        MitigationHintSource.WorldRaidwide => "WorldRaidwide",
+        MitigationHintSource.WorldTankBuster => "WorldTankBuster",
         MitigationHintSource.TimelineEvent => "TimelineEvent",
         MitigationHintSource.BossCast => "BossCast",
         _ => "Unknown",

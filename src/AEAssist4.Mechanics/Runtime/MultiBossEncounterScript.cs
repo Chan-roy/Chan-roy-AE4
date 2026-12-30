@@ -15,6 +15,7 @@ public abstract class MultiBossEncounterScript : IEncounterScript
         public readonly EncounterModule Module;
         public readonly uint[] BossDataIds;
         public readonly ArenaBoundsSpec TriggerBounds;
+        public readonly ArenaBounds CachedTriggerBounds;
         public readonly bool HasTriggerBounds;
 
         public BossStageEntry(EncounterModule module, uint[] bossDataIds, ArenaBoundsSpec? triggerBounds)
@@ -36,6 +37,9 @@ public abstract class MultiBossEncounterScript : IEncounterScript
                 TriggerBounds = ArenaBoundsSpec.Unbounded();
                 HasTriggerBounds = false;
             }
+
+            // 预构场地几何缓存，避免 CustomDiff 等复合边界在每帧 ResolveStageByPosition 反复堆分配。
+            CachedTriggerBounds = HasTriggerBounds ? TriggerBounds.ToArenaBounds() : ArenaBounds.CreateUnbounded();
         }
 
         public bool MatchesBossDataId(uint dataId)
@@ -52,11 +56,17 @@ public abstract class MultiBossEncounterScript : IEncounterScript
     }
 
     private const float ActiveStageBoundsHysteresisYalms = 2.0f;
+    private const int MaxTrackedStageMaskBits = 256;
 
     private readonly List<BossStageEntry> _stages = [];
     private DutyStrategySelection? _lastStrategySelection;
-    private ulong _completedStageMask;
+    private ulong _completedMask0;
+    private ulong _completedMask1;
+    private ulong _completedMask2;
+    private ulong _completedMask3;
     private int _activeIndex = -1;
+    // 记录最近一帧 CombatFrame.Player.InCombat 是否未知（null），使 Update 的 EncounterWorldView(!InCombat) 与 CombatFrame(== false) 语义一致。
+    private bool _lastFrameInCombatUnknown;
 
     /// <inheritdoc />
     public abstract string DutyKey { get; }
@@ -72,6 +82,12 @@ public abstract class MultiBossEncounterScript : IEncounterScript
 
     /// <summary>已注册的 Boss 阶段总数。</summary>
     public int BossStageCount => _stages.Count;
+
+    /// <summary>按索引读取已注册的 Boss 子模块（只读，零分配）。</summary>
+    public EncounterModule GetBossModule(int index) => _stages[index].Module;
+
+    /// <summary>按索引读取已注册的 Boss 触发场地边界（只读，零分配）。</summary>
+    public ArenaBoundsSpec GetBossTriggerBounds(int index) => _stages[index].TriggerBounds;
 
     /// <summary>注册一个子 Boss 阶段模块及其匹配的 Boss DataId 与可选触发场地边界。</summary>
     protected void RegisterBoss(EncounterModule module, uint[] bossDataIds, ArenaBoundsSpec? triggerBounds = null)
@@ -104,17 +120,18 @@ public abstract class MultiBossEncounterScript : IEncounterScript
             var stageIdx = FindStageByBossDataId(e.DataId);
             if (stageIdx >= 0)
             {
-                if (stageIdx < 64)
-                    _completedStageMask &= ~(1UL << stageIdx);
+                ClearStageCompleted(stageIdx);
                 matchedIdx = stageIdx;
                 break;
             }
         }
 
+        _lastFrameInCombatUnknown = frame.Player.InCombat is null;
+
         if (matchedIdx < 0 && frame.Player.PositionYalms is { } playerPos)
         {
             var playerXZ = new Vector2(playerPos.X, playerPos.Z);
-            matchedIdx = FindStageByBounds(playerXZ);
+            matchedIdx = ResolveStageByPosition(playerXZ, frame.Player.InCombat == false);
         }
 
         if (matchedIdx >= 0 && matchedIdx != _activeIndex)
@@ -139,15 +156,14 @@ public abstract class MultiBossEncounterScript : IEncounterScript
             var stageIdx = FindStageByBossDataId(a.DataId);
             if (stageIdx >= 0)
             {
-                if (stageIdx < 64)
-                    _completedStageMask &= ~(1UL << stageIdx);
+                ClearStageCompleted(stageIdx);
                 matchedIdx = stageIdx;
                 break;
             }
         }
 
         if (matchedIdx < 0 && world.Player.EntityId != 0UL)
-            matchedIdx = FindStageByBounds(world.Player.PosXZ);
+            matchedIdx = ResolveStageByPosition(world.Player.PosXZ, !world.Player.InCombat && !_lastFrameInCombatUnknown);
 
         if (matchedIdx >= 0 && matchedIdx != _activeIndex)
             ActivateStage(matchedIdx);
@@ -160,8 +176,16 @@ public abstract class MultiBossEncounterScript : IEncounterScript
     {
         for (var i = 0; i < _stages.Count; i++)
             _stages[i].Module.ResetRun();
-        _completedStageMask = 0UL;
+        ClearAllCompletedStages();
         _activeIndex = -1;
+        _lastFrameInCombatUnknown = false;
+    }
+
+    /// <summary>仅重置当前活跃阶段的瞬态危险与组件状态，保留已完成阶段位掩码与阶段索引（供非团灭脱战时同步时钟纪元）。</summary>
+    public void ResetActiveStageState()
+    {
+        if (ActiveBossModule is { } active)
+            active.ResetTransientCombatState();
     }
 
     /// <inheritdoc />
@@ -173,6 +197,13 @@ public abstract class MultiBossEncounterScript : IEncounterScript
     }
 
     /// <inheritdoc />
+    public virtual void AttachStrategyCatalog(DutyStrategyCatalog? catalog, DutyWaymarksDocument? waymarks = null)
+    {
+        for (var i = 0; i < _stages.Count; i++)
+            _stages[i].Module.AttachExternalStrategyCatalog(catalog, waymarks);
+    }
+
+    /// <inheritdoc />
     public virtual void Update(in EncounterWorldView world)
     {
         SyncActiveBoss(in world);
@@ -181,8 +212,7 @@ public abstract class MultiBossEncounterScript : IEncounterScript
             active.Update(in world);
             if (active.IsEncounterComplete(in world))
             {
-                if ((uint)_activeIndex < 64u)
-                    _completedStageMask |= 1UL << _activeIndex;
+                SetStageCompleted(_activeIndex);
                 active.ResetRun();
                 _activeIndex = -1;
             }
@@ -223,26 +253,86 @@ public abstract class MultiBossEncounterScript : IEncounterScript
         return -1;
     }
 
-    private int FindStageByBounds(Vector2 playerXZ)
+    private int ResolveStageByPosition(Vector2 playerXZ, bool outOfCombat)
     {
+        if (!float.IsFinite(playerXZ.X) || !float.IsFinite(playerXZ.Y))
+            return -1;
+
         if (_activeIndex >= 0
-            && (_activeIndex >= 64 || (_completedStageMask & (1UL << _activeIndex)) == 0UL)
+            && !IsStageCompleted(_activeIndex)
             && _stages[_activeIndex].HasTriggerBounds
-            && _stages[_activeIndex].TriggerBounds.ToArenaBounds().SignedDistanceInside(playerXZ, applyPlayerInset: false) >= -ActiveStageBoundsHysteresisYalms)
+            && _stages[_activeIndex].CachedTriggerBounds.SignedDistanceInside(playerXZ, applyPlayerInset: false) >= -ActiveStageBoundsHysteresisYalms)
         {
             return _activeIndex;
         }
 
         for (var i = 0; i < _stages.Count; i++)
         {
-            if (i < 64 && (_completedStageMask & (1UL << i)) != 0UL)
+            if (IsStageCompleted(i))
                 continue;
             if (_stages[i].HasTriggerBounds
-                && _stages[i].TriggerBounds.ToArenaBounds().ContainsRawPoint(playerXZ))
+                && _stages[i].CachedTriggerBounds.ContainsRawPoint(playerXZ))
             {
                 return i;
             }
         }
+
+        // 首领可能在战斗中暂时消失，脱战并离开场地后才释放禁打规则。
+        if (outOfCombat && _activeIndex >= 0 && _stages[_activeIndex].HasTriggerBounds)
+        {
+            _stages[_activeIndex].Module.ResetRun();
+            _activeIndex = -1;
+        }
         return -1;
+    }
+
+    private bool IsStageCompleted(int index)
+    {
+        if ((uint)index >= MaxTrackedStageMaskBits)
+            return false;
+        var bit = 1UL << (index & 63);
+        return (index >> 6) switch
+        {
+            0 => (_completedMask0 & bit) != 0UL,
+            1 => (_completedMask1 & bit) != 0UL,
+            2 => (_completedMask2 & bit) != 0UL,
+            _ => (_completedMask3 & bit) != 0UL
+        };
+    }
+
+    private void SetStageCompleted(int index)
+    {
+        if ((uint)index >= MaxTrackedStageMaskBits)
+            return;
+        var bit = 1UL << (index & 63);
+        switch (index >> 6)
+        {
+            case 0: _completedMask0 |= bit; break;
+            case 1: _completedMask1 |= bit; break;
+            case 2: _completedMask2 |= bit; break;
+            default: _completedMask3 |= bit; break;
+        }
+    }
+
+    private void ClearStageCompleted(int index)
+    {
+        if ((uint)index >= MaxTrackedStageMaskBits)
+            return;
+        var mask = ~(1UL << (index & 63));
+        switch (index >> 6)
+        {
+            case 0: _completedMask0 &= mask; break;
+            case 1: _completedMask1 &= mask; break;
+            case 2: _completedMask2 &= mask; break;
+            default: _completedMask3 &= mask; break;
+        }
+    }
+
+    private void ClearAllCompletedStages()
+    {
+        _completedMask0 = 0UL;
+        _completedMask1 = 0UL;
+        _completedMask2 = 0UL;
+        _completedMask3 = 0UL;
     }
 }

@@ -1134,7 +1134,7 @@ public sealed class DancerCombatRunTests
             var ui = Assert.IsAssignableFrom<IRotationUiSession>(App.Resolve<IRotationUiService>().Current);
             Assert.True(ui.SetSetting("saber-dance-threshold", SettingValue.FromOptionKey("85")));
             ui.PublishFrame();
-            combat.SelectTimeline("dnc-esprit.job");
+            combat.SelectTimeline("dnc-esprit");
             world.SetEncounter(world.Encounter with { InCombat = true, CombatElapsedMs = 0 });
             world.PutOnRecast(CascadeId, 1_000);
             combat.IsBurstEnabled = true;
@@ -1151,7 +1151,7 @@ public sealed class DancerCombatRunTests
                 Assert.Equal("85", ui.ContractSettings["saber-dance-threshold"].Text);
             }
 
-            Assert.Equal("dnc-esprit.job", combat.ActiveTimelineName);
+            Assert.Equal("dnc-esprit", combat.ActiveTimelineName);
             Assert.Equal(new[] { SaberDanceId, CascadeId },
                 world.UseLog.Where(a => a.ActionId is SaberDanceId or CascadeId).Select(a => a.ActionId).Take(2));
             return 0;
@@ -1165,19 +1165,18 @@ public sealed class DancerCombatRunTests
         WriteThresholdTimeline(directory.Path);
         var report = TimelineValidatorRunner.Run(new ValidationRequest
         {
-            EncounterPath = Path.Combine(directory.Path, "encounters", "default", "dnc-esprit.encounter.json"),
-            JobPath = Path.Combine(directory.Path, "jobs", "default", "ai.dnc", "dnc-esprit.job.json"),
+            EncounterPath = Path.Combine(directory.Path, "dnc-esprit", "timeline", "encounter.json"),
+            JobPath = Path.Combine(directory.Path, "dnc-esprit", "timeline", "jobs", "ai.dnc", "dnc-esprit.job.json"),
             Level = "L5",
             FastSimulation = true,
         });
         Assert.True(report.Passed, report.Summary + Environment.NewLine + string.Join(Environment.NewLine, report.Findings.Select(f => f.Message)));
     }
 
-    private static void WriteThresholdTimeline(string root)
+    private static void WriteThresholdTimeline(string dutiesRoot)
     {
-        var encounters = Directory.CreateDirectory(Path.Combine(root, "encounters", "default")).FullName;
-        var job = Path.Combine(root, "jobs", "default", "ai.dnc");
-        Directory.CreateDirectory(Path.Combine(job, "scripts"));
+        var timelineDir = Directory.CreateDirectory(Path.Combine(dutiesRoot, "dnc-esprit", "timeline")).FullName;
+        var job = Directory.CreateDirectory(Path.Combine(timelineDir, "jobs", "ai.dnc")).FullName;
         var graph = new TimelinePhaseGraph("p1",
         [
             new TimelinePhase("p1", "Phase 1", null, [], [], [new TimelinePhaseTransition("p2", TimelinePhaseTrigger.Time(2_500))], []),
@@ -1185,13 +1184,13 @@ public sealed class DancerCombatRunTests
         ]);
         var schedule = new TimelineSchedule(60_000, [], [], [], [], [], graph);
         var encounter = new EncounterGenerationResult("dnc-esprit", "Dancer", 1, 1, 1, 1, "7.5", schedule, [], []);
-        File.WriteAllText(Path.Combine(encounters, "dnc-esprit.encounter.json"), MultiLogPhaseAnalyzer.SerializeEncounterJson(encounter));
+        File.WriteAllText(Path.Combine(timelineDir, "encounter.json"), MultiLogPhaseAnalyzer.SerializeEncounterJson(encounter));
         File.WriteAllText(Path.Combine(job, "dnc-esprit.job.json"), JobTimelineSerializer.Serialize(new JobTimelineDocument
         {
             SchemaVersion = 4, Kind = "job", AcrId = "ai.dnc", Id = "dnc-esprit-job", Title = "Dancer",
-            EncounterId = "dnc-esprit", EncounterHash = TimelineScheduleHash.Of(schedule), Scripts = ["scripts/Threshold.cs"],
+            EncounterId = "dnc-esprit", EncounterHash = TimelineScheduleHash.Of(schedule), Scripts = ["Threshold.cs"],
         }));
-        File.WriteAllText(Path.Combine(job, "scripts", "Threshold.cs"), """
+        File.WriteAllText(Path.Combine(job, "Threshold.cs"), """
             using AEAssist4.CombatRoutine.Contracts;
             public sealed class Threshold : ITimelineJobScript
             {
@@ -1453,15 +1452,19 @@ public sealed class DancerCombatRunTests
         });
     }
 
-    [Fact]
-    public void DowntimeStartsStandardStepWithoutTargetableEnemyAndFinishesWhenTargetReturns()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DowntimeStartsStandardStepWithoutAttackableEnemyAndFinishesWhenTargetReturns(bool invincible)
     {
         var world = World(100);
         world.PutOnRecast(TechnicalStepId, 60_000);
         world.PutOnRecast(FlourishId, 30_000);
         world.PutOnRecast(DevilmentId, 60_000);
-        // Boss 上天（战斗中暂时不可选中）：仍应自动起舞，不必等玩家手按小舞。
-        world.SetEntities([Self(), UntargetableEnemy()]);
+        var enemy = Hostile(Enemy, 3, dummy: true);
+        world.SetEntities([Self(), invincible
+            ? enemy with { Snapshot = enemy.Snapshot with { IsInvincible = true } }
+            : UntargetableEnemy()]);
 
         InRotation(world, mitigate: false, (host, combat, _) =>
         {
@@ -1475,10 +1478,10 @@ public sealed class DancerCombatRunTests
 
             Assert.Contains(world.UseLog, x => x.ActionId == StandardStepId);
             Assert.DoesNotContain(world.UseLog, x => x.ActionId == TechnicalStepId);
+            Assert.DoesNotContain(world.UseLog, x => x.ActionId == DoubleStandardFinishId);
             Assert.True(world.TryGetStatus(DancerJobFacts.StandardStepStatus, (uint)world.Player.ObjectId, out long _));
 
-            // 首领回到可选中后立即收尾，标准舞步结束增益正常落地。
-            world.SetEntities([Self(), Hostile(Enemy, 3, dummy: true)]);
+            world.SetEntities([Self(), enemy]);
             for (var elapsed = 0; elapsed < 3_000; elapsed += 100)
             {
                 world.Advance(100);
@@ -2955,7 +2958,7 @@ public sealed class DancerCombatRunTests
 
     [Theory]
     [InlineData(2_500, 0, 1_000, SilkenSymmetryStatus, "reverse-cascade")]
-    [InlineData(2_500, 0, 1_000, TechnicalFinishStatus, "cascade")]
+    [InlineData(2_500, 0, 1_000, TechnicalFinishStatus, null)]
     [InlineData(2_500, 400, 1_900, 0, null)]
     [InlineData(2_500, 400, 1_901, 0, "cascade")]
     [InlineData(2_000, 400, 1_600, 0, null)]
@@ -3416,13 +3419,19 @@ public sealed class DancerCombatRunTests
     {
         var pack = JobCatalog.For(JobId.Dancer)!;
         using var directory = new TemporaryDirectory();
-        prepareTimeline?.Invoke(Path.Combine(directory.Path, "Timelines"));
+        if (prepareTimeline is not null)
+        {
+            prepareTimeline(TimelinePackTestFixture.DutiesRoot(directory.Path));
+            TimelinePackTestFixture.EnsureIndex(directory.Path);
+        }
         var host = new MockDalamudHost(world, directory.Path);
         var services = new ServiceCollection();
         services.AddSingleton<IDalamudHost>(host);
         using var core = CoreEntry.Initialize(services, overrides =>
         {
             SimulatorEnvironment.Apply(overrides, world);
+            if (prepareTimeline is not null)
+                overrides.AddSingleton(TimelinePackTestFixture.CreateLayout(directory.Path));
             overrides.AddSingleton<ICombatHotkeyInput>(new HeadlessHotkeyInput());
             if (timeline is not null)
             {

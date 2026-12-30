@@ -15,6 +15,7 @@ namespace AEAssist4.CombatRoutine.Tests.Mechanics;
 /// V2.0 黑魔炮台 P1-B 契约与闭环测试：MovementPlanIntent / CasterMoveCommitment 尺寸与零分配、
 /// 不可选中窗口重叠标记、门面白名单、EmergencyBreak 硬否决、脱靶回中与 FRU S2 脚本安全编译。
 /// </summary>
+[Collection(RuntimePerfCollection.Name)]
 public sealed class IntentCommitmentP1BTests
 {
     private const uint EntityDataIdLeyLines = 0x179u;
@@ -111,7 +112,7 @@ public sealed class IntentCommitmentP1BTests
         var mechChannel = new MechanicsWorldHintsChannel();
         var ctxNoDt = MechanicsSolverHintsContext.Create(sampledAtMs: 10_000L, isMovingToSafety: true) with { IsTurretMode = true };
         mechChannel.PublishFromSolver(in overlapping, in ctxNoDt);
-        var composite = new CompositeWorldHintsProvider(mechChannel, fallbackProvider: null);
+        var composite = new CompositeWorldHintsProvider(mechChannel);
         var frame = new CombatFrame
         {
             Header = new CombatFrameHeader { SampledAtMs = 10_000L },
@@ -405,7 +406,7 @@ public sealed class IntentCommitmentP1BTests
     public void FruEncounterScriptCompilesUnderTrustPolicyAndEmitsStochasticPriors()
     {
         var repoRoot = FindRepoRoot();
-        var scriptPath = Path.Combine(repoRoot, "data", "duties", "scripts", "fru", "FruEncounterScript.cs");
+        var scriptPath = Path.Combine(repoRoot, "data", "packs", "_official", "duties", "fru", "scripts", "FruEncounterScript.cs");
         var cacheDir = Path.Combine(Path.GetTempPath(), "ae4-p1b-fru-cache-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -489,7 +490,7 @@ public sealed class IntentCommitmentP1BTests
         config.Mechanics.Enabled = true;
         config.Mechanics.ControlMovement = true;
         config.Mechanics.AsyncSolverEnabled = false;
-        config.Mechanics.CustomDutiesDirectory = Path.Combine(FindRepoRoot(), "data", "duties");
+        config.Mechanics.CustomDutiesDirectory = Path.Combine(FindRepoRoot(), "data", "packs", "_official");
 
         var clock = new ZeroComputeClock();
         var host = new EncounterHost(config, computeClock: clock, scriptCacheDirectoryOverride: scriptCacheDirectory);
@@ -571,8 +572,8 @@ public sealed class IntentCommitmentP1BTests
         {
             if (actionId == 9001u)
             {
-                // CastType 2 = circle AoE centered on caster (radius 30y).
-                info = new AEAssist4.Framework.MemApi.ActionGeometryInfo(CastType: 2, EffectRange: 30, XAxisModifier: 0);
+                // CastType 2 = circle AoE centered on caster (radius 18y, below 24y unbounded raidwide threshold).
+                info = new AEAssist4.Framework.MemApi.ActionGeometryInfo(CastType: 2, EffectRange: 18, XAxisModifier: 0);
                 return true;
             }
 

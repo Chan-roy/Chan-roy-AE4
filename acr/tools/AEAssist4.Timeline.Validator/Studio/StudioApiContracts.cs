@@ -44,9 +44,39 @@ internal sealed record SaveRequest
     public string? JobPath { get; init; }
     public IReadOnlyList<ScriptDraftItem>? Scripts { get; init; }
     public bool? Backup { get; init; }
-    public string? Repository { get; init; }
-    public bool? AllowBaselineDeploy { get; init; }
-    public bool? AllowManagedRepoInPlace { get; init; }
+    /// <summary>部署目标受管包 id（导出带 Pack v2 <c>pack.json</c> 的包；禁止 <c>local</c> 与 <c>_official</c>）。</summary>
+    public string? PackId { get; init; }
+    /// <summary>可选部署目标草稿 id（发布到 <c>Packs/local/&lt;draftId&gt;/draft.json</c>）。</summary>
+    public string? DraftId { get; init; }
+    /// <summary>可选基包 id（发布草稿时默认为 <c>_official</c>）。</summary>
+    public string? BasePackId { get; init; }
+    /// <summary>可选包版本号（导出受管包时默认为 <c>1.0.0</c>）。</summary>
+    public string? Version { get; init; }
+    /// <summary>可选导出目录或 <c>.zip</c> 路径。</summary>
+    public string? OutputPath { get; init; }
+    /// <summary>是否导出为 <c>.zip</c>。</summary>
+    public bool? ExportAsZip { get; init; }
+}
+
+/// <summary>Studio 显式发布工作区为本地稿请求载荷。</summary>
+internal sealed record TimelinePublishDraftRequest
+{
+    public string? BasePackId { get; init; }
+    public string? DraftId { get; init; }
+    public string? EncounterJson { get; init; }
+    public string? JobJson { get; init; }
+    public IReadOnlyList<ScriptDraftItem>? Scripts { get; init; }
+}
+
+/// <summary>Studio 显式导出工作区为受管内容包请求载荷。</summary>
+internal sealed record TimelineExportPackRequest
+{
+    public string? PackId { get; init; }
+    public string? Version { get; init; }
+    public string? SourceId { get; init; }
+    public string? DisplayName { get; init; }
+    public string? OutputPath { get; init; }
+    public bool? ExportAsZip { get; init; }
 }
 
 /// <summary>Studio 草稿附带的 C# 脚本条目。</summary>
@@ -115,7 +145,7 @@ internal sealed record ParseJobResponse
 internal sealed record StudioStateResponse
 {
     public bool Ok { get; init; }
-    public string TimelinesDir { get; init; } = string.Empty;
+    public string PacksDir { get; init; } = string.Empty;
     public string DefaultLang { get; init; } = TimelineLocale.En;
     public string LangSource { get; init; } = "os";
     public StudioLocalizationBundle? Localization { get; init; }
@@ -157,7 +187,7 @@ internal sealed record StudioLocalizationBundle
         new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal);
 }
 
-/// <summary>多语言游戏词典载荷（映射自 <c>i18n/game-dict.json</c>）。</summary>
+/// <summary>多语言游戏词典载荷（映射自 <c>global/i18n/game-dict.json</c>）。</summary>
 internal sealed record StudioGameDictionary
 {
     [JsonPropertyName("actions")]
@@ -224,7 +254,7 @@ internal sealed record DiscoveredEncounterItem(
     uint? ContentId = null,
     string Tier = "custom",
     bool ReadOnly = false,
-    string? ManagedRepoId = null);
+    string? PackId = null);
 
 /// <summary>已扫描发现的职业时间轴摘要。</summary>
 internal sealed record DiscoveredJobItem(
@@ -236,7 +266,7 @@ internal sealed record DiscoveredJobItem(
     IReadOnlyDictionary<string, string>? TitleI18n = null,
     string Tier = "custom",
     bool ReadOnly = false,
-    string? ManagedRepoId = null);
+    string? PackId = null);
 
 /// <summary>当前会话已加载的副本时间轴状态。</summary>
 internal sealed record LoadedEncounterState(string Path, string Json, string? EncounterId, string? EncounterHash);

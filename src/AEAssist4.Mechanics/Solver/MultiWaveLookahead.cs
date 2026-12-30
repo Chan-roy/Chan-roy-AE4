@@ -23,6 +23,10 @@ internal static class MultiWaveLookahead
     private const float WaveClusterSpanSec = 1.35f;
     /// <summary>默认 Stage +1 Cost-to-Go 权重（未启用 CombatValueField 时使用）。</summary>
     public const float DefaultStage1CostToGoWeight = 0.85f;
+    /// <summary>非炮台职业温和场边回避起始距离（yalms）。</summary>
+    private const float GeneralOuterRimAvoidanceDistanceYalms = 3.0f;
+    /// <summary>非炮台职业温和场边回避权重（每贴边 1y 等效代价，最高 1.8y）。</summary>
+    private const float GeneralOuterRimAvoidanceWeight = 0.6f;
 
     /// <summary>
     /// 装载 Stage +1/+2 未来前瞻危险至 <see cref="SolverWorkspace.FutureHazards"/>（零堆分配），
@@ -60,9 +64,10 @@ internal static class MultiWaveLookahead
             for (var j = 0; j < count; j++)
             {
                 ref readonly var e = ref ws.FutureHazards[j];
-                if (e.Kind == h.Kind
-                    && ((e.Id != 0 && e.Id == h.Id)
-                        || (Vector2.DistanceSquared(e.Origin, h.Origin) <= 0.04f && MathF.Abs(e.StartSec - h.StartSec) <= 0.1f)))
+                var sameId = e.Id != 0 && e.Id == h.Id;
+                var sameOriginAndTime = Vector2.DistanceSquared(e.Origin, h.Origin) <= 0.04f
+                    && MathF.Abs(e.StartSec - h.StartSec) <= 0.1f;
+                if ((sameId || sameOriginAndTime) && e.HasSameForecastOrientation(in h))
                 {
                     dup = true;
                     break;
@@ -281,19 +286,22 @@ internal static class MultiWaveLookahead
         float singleStepCap,
         float maxRatchetCap,
         float hysteresisBonus,
-        out float combatValueCostOut)
+        out float combatValueCostOut,
+        bool suppressOuterRimAvoidance = false)
     {
         var chordDist = Vector2.Distance(candidate, selfPos);
         var effPathLen = pathLengthYalms >= 0f ? pathLengthYalms : chordDist;
         var hasPrimaryAnchor = player.ValueZones.TryGetPrimarySelfAnchor(out var primaryAnchor);
         var inAnchor = hasPrimaryAnchor && primaryAnchor.Contains(candidate);
+        var allowOuterRim = suppressOuterRimAvoidance
+            || ShouldSuppressOuterRimAvoidance(in domain, in legacyGoal, in hardConstraints, in combatValue, useLayeredObjective);
 
         var turretExtra = 0f;
         if (cfg.TurretModeEnabled)
         {
             if (hasPrimaryAnchor && anyInStationAnchor && !inAnchor)
                 turretExtra += primaryAnchor.LeaveCliffPenalty > 0f ? primaryAnchor.LeaveCliffPenalty : 50.0f;
-            if (!inAnchor && !domain.Arena.IsUnbounded)
+            if (!inAnchor && !allowOuterRim && !domain.Arena.IsUnbounded)
             {
                 var distToEdge = domain.Arena.SignedDistanceInside(candidate, applyPlayerInset: true);
                 if (distToEdge < 5.0f)
@@ -303,6 +311,12 @@ internal static class MultiWaveLookahead
                 turretExtra += 15.0f;
             if (effPathLen > maxRatchetCap)
                 turretExtra += 6.0f;
+        }
+        else if (!inAnchor && !allowOuterRim && !domain.Arena.IsUnbounded)
+        {
+            var distToEdge = domain.Arena.SignedDistanceInside(candidate, applyPlayerInset: true);
+            if (distToEdge < GeneralOuterRimAvoidanceDistanceYalms)
+                turretExtra += GeneralOuterRimAvoidanceWeight * (GeneralOuterRimAvoidanceDistanceYalms - distToEdge);
         }
 
         var waitCost = MathF.Max(0f, waitDurationSec) * WaitTimeCostWeight;
@@ -441,6 +455,71 @@ internal static class MultiWaveLookahead
             }
         }
 
+        // 4. 若单一/交替投影无法同时逃离多重叠未来威胁（如 4x 十字），在有界场地内补充同心环采样以给出朝向安全象限的真实距离梯度。
+        if (!found && !domain.Arena.IsUnbounded)
+        {
+            var arena = domain.Arena;
+            var rawRadius = arena.Kind == ArenaBoundsKind.Circle
+                ? arena.Param1
+                : MathF.Max(arena.Param1, arena.Param2);
+            var effectiveR = Math.Clamp(rawRadius - arena.PlayerEdgeInsetYalms - 0.25f, 2.0f, 40.0f);
+            Span<float> ringScales = [0.45f, 0.80f];
+
+            // 先评估场地中心
+            var centerCand = domain.ClampWalkable(arena.Center, waveStartSec);
+            if (domain.ContainsWalkable(centerCand, waveStartSec))
+            {
+                var sdf = EvaluateFutureWaveMinSdf(ws, centerCand, waveStartSec, waveEndSec, margin, out _);
+                if (!float.IsNaN(sdf) && sdf >= 0f)
+                {
+                    var d = Vector2.Distance(startPos, centerCand);
+                    var uptimeBias = 0f;
+                    if (combatValue.IsActive && combatValue.HasCombatTarget && !combatValue.IsWithinAttackRange(centerCand))
+                    {
+                        var excess = MathF.Max(0f, Vector2.Distance(centerCand, combatValue.TargetPositionXZ) - combatValue.EffectiveMaxAttackRangeYalms);
+                        uptimeBias = 2.0f + (excess * 0.5f);
+                    }
+                    var score = d + uptimeBias;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestEscapePos = centerCand;
+                        found = true;
+                    }
+                }
+            }
+
+            for (var ri = 0; ri < ringScales.Length; ri++)
+            {
+                var r = effectiveR * ringScales[ri];
+                for (var k = 0; k < 8; k++)
+                {
+                    var ang = k * (MathF.PI * 0.25f);
+                    var c = domain.ClampWalkable(arena.Center + (MechanicsMath.DirectionFromFacing(ang) * r), waveStartSec);
+                    if (!domain.ContainsWalkable(c, waveStartSec))
+                        continue;
+                    var sdf = EvaluateFutureWaveMinSdf(ws, c, waveStartSec, waveEndSec, margin, out _);
+                    if (float.IsNaN(sdf) || sdf < 0f)
+                        continue;
+
+                    var d = Vector2.Distance(startPos, c);
+                    var uptimeBias = 0f;
+                    if (combatValue.IsActive && combatValue.HasCombatTarget && !combatValue.IsWithinAttackRange(c))
+                    {
+                        var excess = MathF.Max(0f, Vector2.Distance(c, combatValue.TargetPositionXZ) - combatValue.EffectiveMaxAttackRangeYalms);
+                        uptimeBias = 2.0f + (excess * 0.5f);
+                    }
+                    var score = d + uptimeBias;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestEscapePos = c;
+                        found = true;
+                    }
+                }
+            }
+        }
+
         if (!found)
             return 16.0f + MathF.Min(10.0f, MathF.Max(0f, -worstSdf));
 
@@ -540,5 +619,53 @@ internal static class MultiWaveLookahead
                 return;
         }
         dest[count++] = pt;
+    }
+
+    /// <summary>外圈目标抑制边缘惩罚的场地边界距阈值（yalms）。</summary>
+    internal const float OuterRimGoalSuppressMarginYalms = 5.5f;
+
+    /// <summary>
+    /// 判断是否应抑制外圈贴边惩罚（当外圈目标、远离目标或外圈软风筝漂移区生效时，允许玩家贴边绕行风筝）。
+    /// </summary>
+    internal static bool ShouldSuppressOuterRimAvoidance(
+        in WalkableDomain domain,
+        in GoalSpec legacyGoal,
+        in HardConstraintBuffer hardConstraints,
+        in CombatValueField combatValue,
+        bool useLayeredObjective)
+    {
+        if (domain.Arena.IsUnbounded)
+            return false;
+
+        if (IsOuterRimGoal(in domain, in legacyGoal))
+            return true;
+
+        if (useLayeredObjective && !hardConstraints.IsEmpty)
+        {
+            for (var i = 0; i < hardConstraints.Count; i++)
+            {
+                var g = hardConstraints[i].Goal;
+                if (IsOuterRimGoal(in domain, in g))
+                    return true;
+            }
+        }
+
+        if (combatValue.IsActive
+            && combatValue.ValueZones.TryGetSoftDriftZone(out var sd)
+            && domain.Arena.SignedDistanceInside(sd.CenterXZ, applyPlayerInset: true) < OuterRimGoalSuppressMarginYalms)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsOuterRimGoal(in WalkableDomain domain, in GoalSpec goal)
+    {
+        if (goal.Kind == GoalKind.StayOutside)
+            return true;
+        if (goal.Kind is GoalKind.PointAnchor or GoalKind.SoakDisk or GoalKind.SoakCorridor)
+            return domain.Arena.SignedDistanceInside(goal.TargetPosition, applyPlayerInset: true) < OuterRimGoalSuppressMarginYalms;
+        return false;
     }
 }

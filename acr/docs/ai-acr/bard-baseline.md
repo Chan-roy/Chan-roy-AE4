@@ -34,7 +34,7 @@
 1. **倒计时预拉守卫**：`PrePullOpenMs > 0` 仅放行显式或尾窗（`<= 1500ms`）自动 `PrePull` 爆发药，其余能力技返回 `StopLane`。
 2. **爆发药**：响应手动/时间轴 `bard.potion`（允许停手期无主目标且支持空闲能力技窗），或自动对齐双团辅/起手猛者（`BurstPotionGuard.HasWeaveRoom` + 2000ms 防重交）。
 3. **切歌前完美音调泄栈**：放浪神临近切歌/到期（`<= 3s` 或切点前 800ms）、停手/终战 `<= 2.5s` 或强切命令时，`>= 1` 层诗心先打 `完美音调`。
-4. **战歌循环**：默认 `放浪神（43s）→ 贤者（43s）→ 军神（34s）`（`BardRuntimeState.ResyncThresholdMs = 3000ms`，长停手移位爆发时重锚实际放浪神起点，避免提前切断放浪神），支持 `bard.set_song_durations` 按阶段覆写切点与 `bard.set_song_mode("hold")` 暂停自动开唱/切歌；终战 `<= 3s` 跳过 0 威力自动起歌/切歌；无主目标或处于时间轴停手窗时自动循环暂停，仅响应显式 `bard.cut_song`（允许空闲能力技窗）。军神剩余 `> 12s` 且爆发已开或 `<= 3s` 将开时允许提前切放浪神；首选歌 CD 且当前歌 `<= 1.5s` 时回退其余战歌。
+4. **战歌循环**：默认 `放浪神（43s）→ 贤者（43s）→ 军神（34s）`（`BardRuntimeState.ResyncThresholdMs = 3000ms`，长停手移位爆发时重锚实际放浪神起点，避免提前切断放浪神），支持 `bard.set_song_durations` 按阶段覆写切点与 `bard.set_song_mode("hold")` 暂停自动开唱/切歌；终战 `<= 3s` 跳过 0 威力自动起歌/切歌；无主目标或处于时间轴停手窗时自动循环暂停，仅响应显式 `bard.cut_song`（允许空闲能力技窗）。终战剩余 `> 12s` 且爆发已开或 `<= 3s` 将开时，可从军神提前切入放浪神。默认循环中，若军神起唱偏晚、复唱剩余超过放浪神与贤者的计划总时长（86s），且战斗还将持续超过 86s，则保留军神至复唱剩余 `<= 86s` 或已唱满 34s。放浪神因原周期锚点提前切入贤者时，若军神复唱还剩超过 43s、战斗剩余超过 43s，则等到贤者能覆盖军神剩余冷却或放浪神已唱满 43s。`strict_wm` 模式下，仅当等待会错过当前时间轴的允许爆发窗，且提前切放浪神后猛者强击能在窗尾至少还剩 8s 时插入，才提前切歌。按猛者强击冷却、动画锁预算、延迟和剩余插槽估算最早插入时间，安全余量只在最后一插预留一次。首选歌尚未就绪且当前歌剩余 `<= 1.5s` 时回退其余战歌。
 5. **爆发窗头对齐**：`猛者强击 → 战斗之声 → 光明神的最终乐章 → 纷乱箭`（`1g100` / `compress_1g` 模式压缩 `战声 + 光明神` 与 `猛者 + 纷乱` 至首两 GCD；`strict_wm` 模式等待放浪神；停手 `<= 5s` 或终战 `<= 4s` 跳过 `纷乱箭`），受开关、抑制、单技能暂缓、时间轴与死亡恢复锁约束；停手前瞻综合时间轴与 `WorldHints.NextDowntimeInMs`。
 6. **完美音调**：放浪神满 3 层诗心泄出；2 层诗心且 `九天连箭` 就绪/临近并处于单插槽或临近 3s 诗心跳点时先泄 2 层防溢出。
 7. **九天连箭**：战歌期卡 CD（起手 1.3s + 16.3s 双九天进窗）；爆发头待齐时避让，贤者期与满爆发窗内 `碎心箭`/`死亡箭雨` 满 3 层先让路。
@@ -49,12 +49,6 @@
   - **ACR 总览与 `BardDebugPanel`**：含 `Changelog`、分段设置（`opener` 含 `1g100`~`4g100`、`dungeon-save-burst`、`ban`、`lock_seconds`、`iron_jaws_safety`，`BurstShot` 不可禁用）、三预设（`preset.restore`、`preset.high_end`、`preset.dungeon`）及 `BardDebugPanel`（战歌、爆发/CD、量谱、双目标 DoT、轨迹与采集开关）。
 - **时间轴、命令与事实（`AcrTimelineView` / `BardAiCommands` / `BardAiRotationEntry`）**：每帧引用对比零分配同步 `ICombatTimeline.Current`，消费 `BurstWindows`、`DotBlacklist` 与不可选中窗口；注册参数化命令（`bard.cut_song`、`bard.set_song_mode`、`bard.set_song_durations`、`bard.hold_action`、`bard.use_buff`、`bard.set_burst_mode`、`bard.force_iron_jaws`、`bard.dump_apex`、`bard.pool_heartbreak`、`bard.set_opener`、`bard.suppress_burst`、`bard.suppress_dot`、`bard.set_dot_mode`、`bard.hold_apex`、`bard.emergency_ceasefire`、`bard.restore_defaults`、`bard.potion`、`util.cleanse.wardens_paean`（支持 `target`/`slot`）、`mit.party.*`、`util.anti_kb`、`util.interrupt`）并发布 6 项事实：`bard.active_song`、`bard.song_remaining_ms`、`bard.soul_voice`、`bard.repertoire`、`bard.in_burst`、`bard.coda_count`。
 - **死亡恢复（`BardRuntimeState`）**：死前已开爆发或进入长 CD 时，复活后锁定爆发直至下一轮 120s 周期或新爆发窗。
-
-## Release x64 基准读数
-
-- `eval-acr`（6 场景，seeds 1,2,3）：rPPS `342.53`（vs 基线 `342.51`，`+0.02`），贡献 `159031.7`（`+11.3`），团辅占比 `30.30%`，`failed=0`；`--suite stress` rPPS `301.81`（`0.00`），`failed=0`。
-- `eval-bard`（15 场景，seeds 1,2,3,4,5）：rPPS `312.62`（vs 基线 `312.59`，`+0.03`，`m2s +0.49`），贡献 `129959.6`（`+18.7`），`failed=0`。
-- `audit-acr --scenario free-390 --horizon-sec 150 --beam-width 96 --potion true --grid`：rPPS `333.17`（Gap `-17.41%`），`20/20 PASS`，`failed=0`。
 
 ## 验证
 

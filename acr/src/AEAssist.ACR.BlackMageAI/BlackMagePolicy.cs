@@ -14,7 +14,7 @@ internal readonly record struct BlackMagePackState(
     bool PackDying);
 
 /// <summary>国服 7.58 黑魔法师跨帧运行态、共享前瞻查询与 GCD/oGCD 入口调度。</summary>
-internal sealed class BlackMagePolicy
+internal sealed partial class BlackMagePolicy
 {
     internal const byte BuffSwiftcast = 1 << 0;
     internal const byte BuffTriplecast = 1 << 1;
@@ -24,6 +24,7 @@ internal sealed class BlackMagePolicy
     internal const int TriplecastStacksShift = 5;
     internal const byte TriplecastStacksMask = 0b0110_0000;
     internal const byte BuffCircleOfPower = 1 << 7;
+    internal const long InstantExpirySafetyMarginMs = 150L;
 
     private readonly record struct AdviceEvalState(
         BlackMagePolicy Policy,
@@ -65,6 +66,7 @@ internal sealed class BlackMagePolicy
     private readonly ICasterMoveCommitmentChannel? _commitmentChannel;
     private readonly AcrTimelineView _timeline = new();
     private readonly BlackMageTracker _tracker = new();
+    private readonly BlackMageExperimentState _experiments = new();
     private bool _hasObservedCircleOfPowerStatus;
     private FrameSliceMemo<EntitySnapshot, DungeonPackMetrics> _packMemo;
     private FrameSliceMemo<StatusSnapshot, long> _raidMemo;
@@ -94,11 +96,15 @@ internal sealed class BlackMagePolicy
     /// <summary>是否已在本场战斗中观测到魔纹加速状态（738），供兼容旧纯旋转单测。</summary>
     internal bool HasObservedCircleOfPowerStatus => _hasObservedCircleOfPowerStatus;
 
+    /// <summary>B15b 独立实验状态（双锚点黑魔纹）；默认关闭，不影响既有规则。</summary>
+    internal BlackMageExperimentState Experiments => _experiments;
+
     /// <summary>重置跨帧运行态与单帧缓存。</summary>
     public void Reset()
     {
         _timeline.Reset();
         _tracker.Reset();
+        _experiments.Reset();
         _commitmentChannel?.Clear();
         _hasObservedCircleOfPowerStatus = false;
         _packMemo.Reset();
@@ -132,6 +138,7 @@ internal sealed class BlackMagePolicy
         }
 
         _tracker.Observe(frame, hasAttackTarget, _timeline, buffs, dotRemainingMs, inHighBuff);
+        _experiments.Observe(frame, buffs);
         var commitment = _tracker.LatestCommitment;
         if (commitment.IsValid)
             _commitmentChannel?.Publish(in commitment, frame.Header.SampledAtMs);
@@ -158,7 +165,7 @@ internal sealed class BlackMagePolicy
             return false;
 
         var buffs = GetPlayerBuffMask(frame);
-        var instantReady = (buffs & (BuffSwiftcast | BuffTriplecast)) != 0;
+        var instantReady = HasUsableInstantForNextGcd(frame, buffs);
         var firestarter = (buffs & BuffFirestarter) != 0;
         var thunderhead = (buffs & BuffThunderhead) != 0;
         var castMs = BlackMageContext.ResolveEffectiveCastTimeMs(
@@ -247,7 +254,7 @@ internal sealed class BlackMagePolicy
     public ResolverResult IdleOgcd(ICombatFrame frame, ICallbackContext? context, out string? matchedRuleId)
     {
         _timeline.Refresh(_timelineSource);
-        var rawResult = PickOgcd(frame, aimedAt: null, circleHits: null, context, out var rawRuleId);
+        var rawResult = PickOgcd(frame, aimedAt: null, circleHits: null, context, out var rawRuleId, idleOnly: true);
         var result = AcrResolverRouter.FilterIdleOgcd(in rawResult, rawRuleId, out matchedRuleId);
         _tracker.TrackPostDecision(frame, in result, matchedRuleId);
         PublishDecisionCommitment(frame);
@@ -372,7 +379,8 @@ internal sealed class BlackMagePolicy
         EntitySnapshot? aimedAt,
         int? circleHits,
         ICallbackContext? context,
-        out string? matchedRuleId)
+        out string? matchedRuleId,
+        bool idleOnly = false)
     {
         if (!TryState(frame, out var level, out var gauge))
         {
@@ -394,7 +402,7 @@ internal sealed class BlackMagePolicy
             aimedAt,
             circleHits,
             in snapshot);
-        return BlackMageOgcdRules.Evaluate(in ctx, out matchedRuleId);
+        return BlackMageOgcdRules.Evaluate(in ctx, out matchedRuleId, idleOnly);
     }
 
     private ResolverResult PickPull(ICombatFrame frame, ICallbackContext? context)
@@ -409,6 +417,9 @@ internal sealed class BlackMagePolicy
 
         if (gauge.InAstralFire)
         {
+            if (gauge.AstralFireStacks == ElementStackCap && _tracker.IsFreshPrecombatFire(frame.Header.SampledAtMs))
+                return ResolverResult.NoDecision;
+
             if ((level >= UmbralSoulLevel
                     || (level >= TransposeLevel && level < UmbralSoulLevel && frame.Player.CurrentMp < 9_000))
                 && (frame.ExecutionWindow.CanSubmitOgcd || frame.ExecutionWindow.CanSubmitIdleOgcd)
@@ -451,21 +462,27 @@ internal sealed class BlackMagePolicy
         for (var i = 0; i < statuses.Length; i++)
         {
             ref readonly var status = ref statuses[i];
-            if (status.TargetObjectId != playerId || status.SourceObjectId != playerId)
+            if (status.TargetObjectId != playerId || status.SourceObjectId != playerId || status.RemainingMs is < 0)
                 continue;
 
             switch (status.StatusId)
             {
                 case SwiftcastStatus:
+                    if (status.RemainingMs is <= 0)
+                        break;
                     mask |= BuffSwiftcast;
                     break;
                 case TriplecastStatus:
                 {
+                    if (status.RemainingMs is <= 0)
+                        break;
                     var stacks = Math.Clamp((int)(status.Stacks ?? 1), 1, 3);
                     mask = (byte)((mask & ~TriplecastStacksMask) | BuffTriplecast | (stacks << TriplecastStacksShift));
                     break;
                 }
                 case LeyLinesStatus:
+                    if (status.RemainingMs is <= 0)
+                        break;
                     mask |= BuffLeyLines;
                     break;
                 case CircleOfPowerStatus:
@@ -482,6 +499,30 @@ internal sealed class BlackMagePolicy
         }
 
         return _playerBuffMemo.Store(frame.Header, frame.Statuses, mask, playerId);
+    }
+
+    /// <summary>校验即刻/三连剩余时间是否足以覆盖当前 GCD 排队窗与安全余量，避免排队落地时过期导致硬读。</summary>
+    internal static bool HasUsableInstantForNextGcd(ICombatFrame frame, byte playerBuffs)
+    {
+        if ((playerBuffs & (BuffSwiftcast | BuffTriplecast)) == 0)
+            return false;
+
+        var playerId = frame.Player.ObjectId;
+        var minRemainingMs = Math.Max(0L, frame.ExecutionWindow.GcdRemainingMs ?? 0L) + InstantExpirySafetyMarginMs;
+        var statuses = frame.Statuses.Span;
+        for (var i = 0; i < statuses.Length; i++)
+        {
+            ref readonly var status = ref statuses[i];
+            if (status.TargetObjectId != playerId || status.SourceObjectId != playerId)
+                continue;
+            if (status.StatusId is SwiftcastStatus or TriplecastStatus
+                && (status.RemainingMs is null || status.RemainingMs > minRemainingMs))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal long GetDotRemainingMs(ICombatFrame frame, ulong targetId)
@@ -665,13 +706,20 @@ internal sealed class BlackMagePolicy
             && frame.JobGauge?.BlackMage is not null;
     }
 
-    /// <summary>统一检查技能就绪、AoE 禁用与原生目标准入（可选前瞻 GCD 窗）。</summary>
+    /// <summary>统一检查技能就绪、AoE 禁用与原生目标准入（可选前瞻 GCD 窗与显式退避目标）。</summary>
     internal static bool Ready(ICombatFrame frame, ActionCatalogEntry action, ulong? native = null, bool forecast = false,
-        bool ignoreAoeDisabled = false)
+        bool ignoreAoeDisabled = false, ulong? targetObjectId = null)
     {
         var state = FrameQuery.Action(frame, action.Key);
         var aoeDisabled = !ignoreAoeDisabled && frame.AoeDisabled;
-        if (ActionReadyQuery.TryReadyResolved(state, action, aoeDisabled, out var current)
+        if (ActionReadyQuery.TryReadyResolved(
+                frame,
+                state,
+                action,
+                aoeDisabled,
+                out var current,
+                targetObjectId: targetObjectId,
+                ignoreGcdRetryDeferral: forecast)
             && current == action.CanonicalId && ActionReadyQuery.AcceptsNativeTarget(state, native))
             return true;
         return forecast && ActionReadyQuery.TryReadyByResolved(state, action,

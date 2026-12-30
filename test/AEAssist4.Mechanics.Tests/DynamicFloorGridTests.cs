@@ -33,6 +33,37 @@ public sealed class DynamicFloorGridTests
     }
 
     [Fact]
+    public void ConfirmedExitOnlyExemptsStartAndChecksEveryCrossedEdge()
+    {
+        var grid = CreateAnchoredGrid(Vector2.Zero);
+        var start = grid.GetCellCenter(24, 24);
+        var end = grid.GetCellCenter(26, 24);
+        grid.SetCellState(24, 24, DynamicFloorCellState.Blocked, 0f);
+        grid.SetCellState(26, 24, DynamicFloorCellState.Walkable, 0f);
+        Assert.False(grid.CanExitToConfirmedFloor(start, end)); // 中间格未知
+        grid.SetCellState(25, 24, DynamicFloorCellState.Blocked, 0f);
+        Assert.True(grid.IsSegmentClearOfTerrain(start, end, isArenaUnbounded: true, allowExitStartBlocked: true));
+        Assert.False(grid.CanExitToConfirmedFloor(start, end));
+        grid.SetCellState(25, 24, DynamicFloorCellState.Walkable, 0f);
+        Assert.True(grid.CanExitToConfirmedFloor(start, end));
+        Assert.True(grid.SetBarrierBetween(25, 24, 26, 24, blocked: true));
+        Assert.False(grid.CanExitToConfirmedFloor(start, end));
+    }
+
+    [Fact]
+    public void ConfirmedExitCannotCutCornerOnFirstStep()
+    {
+        var grid = CreateAnchoredGrid(Vector2.Zero);
+        var start = grid.GetCellCenter(24, 24);
+        var end = grid.GetCellCenter(25, 25);
+        FillRectWalkable(grid, 24, 24, 25, 25);
+        grid.SetCellState(24, 24, DynamicFloorCellState.Blocked, 0f);
+        Assert.True(grid.CanExitToConfirmedFloor(start, end));
+        grid.SetCellState(25, 24, DynamicFloorCellState.Blocked, 0f);
+        Assert.False(grid.CanExitToConfirmedFloor(start, end));
+    }
+
+    [Fact]
     public void NarrowBridgeTwoCellsWide_PreservesWalkableMidlineAndEnforcesExactCliffInset()
     {
         var grid = CreateAnchoredGrid(Vector2.Zero);
@@ -135,10 +166,13 @@ public sealed class DynamicFloorGridTests
         var domain = new WalkableDomain(ArenaBounds.CreateUnbounded(), corridorPatch: null, floorGrid: grid);
         Assert.True(domain.ContainsWalkable(player, nowSec: 0f));
 
-        // 无界渐进扫描期间不把尚未采样到的 Unknown 格当作实心悬崖强裁剪，防止把玩家困死在已扫气泡内。
-        var unknownPt = grid.GetCellCenter(10, 10);
-        Assert.True(domain.ContainsWalkable(unknownPt, nowSec: 0f));
-        Assert.True(grid.ContainsPhysicalFloor(unknownPt, isArenaUnbounded: true));
+        // 无界渐进扫描期间仅放行可达区域边缘有界深度（<= 4 格）的开放前沿 Unknown 格，远端 Unknown 格拒绝。
+        var nearFrontierPt = grid.GetCellCenter(28, 24);
+        Assert.True(domain.ContainsWalkable(nearFrontierPt, nowSec: 0f));
+        Assert.True(grid.ContainsPhysicalFloor(nearFrontierPt, isArenaUnbounded: true));
+        var farUnknownPt = grid.GetCellCenter(10, 10);
+        Assert.False(domain.ContainsWalkable(farUnknownPt, nowSec: 0f));
+        Assert.False(grid.ContainsPhysicalFloor(farUnknownPt, isArenaUnbounded: true));
 
         // 已证实的 Blocked 格仍必须拒绝，且施加 0.45y 精确边缘净空。
         grid.SetCellState(21, 24, DynamicFloorCellState.Blocked);
@@ -146,15 +180,25 @@ public sealed class DynamicFloorGridTests
         var blockedPt = grid.GetCellCenter(21, 24);
         Assert.False(domain.ContainsWalkable(blockedPt, nowSec: 0f));
 
-        // GetSearchAabb 优先返回紧凑可达 AABB（5×5 格 = 6.25y×6.25y）。
+        // 未闭合无界网格的 GetSearchAabb 不将 L1 SIPP 困死在初始 6.25y×6.25y 气泡内，返回 fallback AABB。
+        domain.GetSearchAabb(Vector2.Zero, fallbackHalfExtent: 30f, out var openMin, out var openMax);
+        Assert.Equal(60.0f, openMax.X - openMin.X, precision: 3);
+        Assert.Equal(60.0f, openMax.Y - openMin.Y, precision: 3);
+
+        // 四边完全 Blocked 闭合后，GetSearchAabb 返回紧凑可达 AABB（5×5 格 = 6.25y×6.25y）。
+        FillRectBlocked(grid, 21, 22, 21, 26);
+        FillRectBlocked(grid, 27, 22, 27, 26);
+        FillRectBlocked(grid, 22, 21, 26, 21);
+        FillRectBlocked(grid, 22, 27, 26, 27);
+        grid.RecomputeConnectivity(player, isArenaUnbounded: true);
+        Assert.True(grid.IsUnboundedPerimeterClosed);
         domain.GetSearchAabb(Vector2.Zero, fallbackHalfExtent: 30f, out var min, out var max);
         Assert.Equal(6.25f, max.X - min.X, precision: 3);
         Assert.Equal(6.25f, max.Y - min.Y, precision: 3);
 
-        // 距左侧已证实 Blocked 邻格仅 0.25y (< 0.45y) 必须拒绝；Unknown 侧不强裁剪。
+        // 距左侧已证实 Blocked 邻格仅 0.25y (< 0.45y) 必须拒绝。
         var minEdgeX = min.X;
         Assert.False(domain.ContainsWalkable(new Vector2(minEdgeX + 0.25f, player.Y), nowSec: 0f));
-        Assert.True(domain.ContainsWalkable(new Vector2(max.X - 0.25f, player.Y), nowSec: 0f));
     }
 
     [Fact]
@@ -365,5 +409,28 @@ public sealed class DynamicFloorGridTests
         grid.SetAnchorCenteredAt(new Vector2(2.5f, 0f), elevationY: 0f, preserveOverlap: true);
         Assert.NotEqual(prevHash, grid.TopologyHash);
         Assert.True(grid.TopologyVersion > prevVer);
+    }
+
+    [Fact]
+    public void RecomputeConnectivity_PlayerOutsideBoundedGrid_SeedsNearestWalkableCell()
+    {
+        var grid = CreateAnchoredGrid(new Vector2(100f, 100f));
+        for (var gz = 0; gz < DynamicFloorGrid.GridSide; gz++)
+        {
+            for (var gx = 0; gx < DynamicFloorGrid.GridSide; gx++)
+                grid.SetCellState(gx, gz, DynamicFloorCellState.Blocked, floorY: 0f);
+        }
+        FillRectWalkable(grid, 10, 10, 38, 38);
+        // 复现 T1200 转场角落 NPC 坐标 (95.048, 136.889)，位于 [70,130]x[70,130] 网格之外。
+        var farOutsidePlayer = new Vector2(95.048f, 136.889f);
+
+        // 无界模式下远离网格仍不强行跨空连接。
+        grid.RecomputeConnectivity(farOutsidePlayer, isArenaUnbounded: true);
+        Assert.Equal(0, grid.ReachableCellCount);
+
+        // 有界模式下夹回并回退搜索最近可行走格，确保场内地板保持 Reachable。
+        grid.RecomputeConnectivity(farOutsidePlayer, isArenaUnbounded: false);
+        Assert.Equal(29 * 29, grid.ReachableCellCount);
+        Assert.True(grid.ContainsReachableWalkable(new Vector2(100f, 100f), isArenaUnbounded: false));
     }
 }

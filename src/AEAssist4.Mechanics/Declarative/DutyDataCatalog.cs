@@ -26,7 +26,7 @@ public sealed class DutyDataBundle
         _strategiesPath = strategiesPath;
         _waymarksPath = waymarksPath;
         HasCustomScript = hasCustomScript;
-        ScriptDirectory = !string.IsNullOrWhiteSpace(scriptDirectory) ? scriptDirectory : $"scripts/{dutyKey}";
+        ScriptDirectory = !string.IsNullOrWhiteSpace(scriptDirectory) ? scriptDirectory : $"duties/{dutyKey}/scripts";
     }
 
     /// <summary>统一副本键。</summary>
@@ -35,23 +35,23 @@ public sealed class DutyDataBundle
     public DutyMetadataEntry Metadata { get; }
     /// <summary>是否包含自定义 C# 机制脚本。</summary>
     public bool HasCustomScript { get; }
-    /// <summary>脚本相对目录（默认 <c>scripts/&lt;dutyKey&gt;</c>）。</summary>
+    /// <summary>脚本相对包根目录（默认 <c>duties/&lt;dutyKey&gt;/scripts</c>）。</summary>
     public string ScriptDirectory { get; }
     /// <summary>多攻略 JSON 解析路径（可空）。</summary>
     public string? StrategiesPath => _strategiesPath;
     /// <summary>标点预设 JSON 解析路径（可空）。</summary>
     public string? WaymarksPath => _waymarksPath;
     /// <summary>多攻略资产是否已完成懒加载。</summary>
-    public bool IsStrategiesLoaded => _strategiesLoaded;
+    public bool IsStrategiesLoaded => Volatile.Read(ref _strategiesLoaded);
     /// <summary>标点预设资产是否已完成懒加载。</summary>
-    public bool IsWaymarksLoaded => _waymarksLoaded;
+    public bool IsWaymarksLoaded => Volatile.Read(ref _waymarksLoaded);
 
     /// <summary>多攻略目录（首次访问时懒加载并缓存）。</summary>
     public DutyStrategyCatalog Strategies
     {
         get
         {
-            if (!_strategiesLoaded)
+            if (!Volatile.Read(ref _strategiesLoaded))
                 EnsureStrategiesLoaded(reportErrors: null);
             return _strategies;
         }
@@ -62,7 +62,7 @@ public sealed class DutyDataBundle
     {
         get
         {
-            if (!_waymarksLoaded)
+            if (!Volatile.Read(ref _waymarksLoaded))
                 EnsureWaymarksLoaded(reportErrors: null);
             return _waymarks;
         }
@@ -71,63 +71,97 @@ public sealed class DutyDataBundle
     /// <summary>强制加载并缓存本副本的攻略与标点 JSON 资产，可选收集解析错误。</summary>
     public void EnsureAssetsLoaded(List<string>? reportErrors = null)
     {
-        if (!_strategiesLoaded)
+        if (!Volatile.Read(ref _strategiesLoaded))
             EnsureStrategiesLoaded(reportErrors);
-        if (!_waymarksLoaded)
+        if (!Volatile.Read(ref _waymarksLoaded))
             EnsureWaymarksLoaded(reportErrors);
     }
 
-    private void EnsureStrategiesLoaded(List<string>? reportErrors)
+    /// <summary>纯静态解析多攻略 JSON 文件（不修改任何实例状态，可供后台预热线程安全调用）。</summary>
+    public static DutyStrategyCatalog LoadStrategiesFromFile(string dutyKey, string? strategiesPath, List<string>? reportErrors = null)
     {
-        _strategiesLoaded = true;
-        if (string.IsNullOrWhiteSpace(_strategiesPath))
-            return;
+        if (string.IsNullOrWhiteSpace(strategiesPath))
+            return DutyStrategyCatalog.Empty;
 
-        if (!File.Exists(_strategiesPath))
+        if (!File.Exists(strategiesPath))
         {
-            reportErrors?.Add($"[{DutyKey}] Missing strategies file '{_strategiesPath}'.");
-            return;
+            reportErrors?.Add($"[{dutyKey}] Missing strategies file '{strategiesPath}'.");
+            return DutyStrategyCatalog.Empty;
         }
 
         try
         {
-            var stratDoc = JsonSerializer.Deserialize(File.ReadAllText(_strategiesPath), MechanicsJsonContext.Default.DutyStrategiesDocument);
+            var stratDoc = JsonSerializer.Deserialize(File.ReadAllText(strategiesPath), MechanicsJsonContext.Default.DutyStrategiesDocument);
             if (stratDoc?.Strategies is not null)
             {
+                var valid = new List<DutyStrategyProfile>(stratDoc.Strategies.Count);
                 foreach (var s in stratDoc.Strategies)
                 {
+                    if (s is null)
+                        continue;
                     if (string.IsNullOrWhiteSpace(s.DutyKey))
-                        s.DutyKey = DutyKey;
+                        s.DutyKey = dutyKey;
+                    valid.Add(s);
                 }
-                _strategies = new DutyStrategyCatalog(stratDoc.Strategies);
+                return new DutyStrategyCatalog(valid);
             }
         }
         catch (Exception ex)
         {
-            reportErrors?.Add($"[{DutyKey}] Failed to parse strategies '{_strategiesPath}': {ex.Message}");
+            reportErrors?.Add($"[{dutyKey}] Failed to parse strategies '{strategiesPath}': {ex.Message}");
         }
+
+        return DutyStrategyCatalog.Empty;
     }
 
-    private void EnsureWaymarksLoaded(List<string>? reportErrors)
+    /// <summary>纯静态解析标点预设 JSON 文件（不修改任何实例状态，可供后台预热线程安全调用）。</summary>
+    public static DutyWaymarksDocument? LoadWaymarksFromFile(string dutyKey, string? waymarksPath, List<string>? reportErrors = null)
     {
-        _waymarksLoaded = true;
-        if (string.IsNullOrWhiteSpace(_waymarksPath))
-            return;
+        if (string.IsNullOrWhiteSpace(waymarksPath))
+            return null;
 
-        if (!File.Exists(_waymarksPath))
+        if (!File.Exists(waymarksPath))
         {
-            reportErrors?.Add($"[{DutyKey}] Missing waymarks file '{_waymarksPath}'.");
-            return;
+            reportErrors?.Add($"[{dutyKey}] Missing waymarks file '{waymarksPath}'.");
+            return null;
         }
 
         try
         {
-            _waymarks = JsonSerializer.Deserialize(File.ReadAllText(_waymarksPath), MechanicsJsonContext.Default.DutyWaymarksDocument);
+            return JsonSerializer.Deserialize(File.ReadAllText(waymarksPath), MechanicsJsonContext.Default.DutyWaymarksDocument);
         }
         catch (Exception ex)
         {
-            reportErrors?.Add($"[{DutyKey}] Failed to parse waymarks '{_waymarksPath}': {ex.Message}");
+            reportErrors?.Add($"[{dutyKey}] Failed to parse waymarks '{waymarksPath}': {ex.Message}");
+            return null;
         }
+    }
+
+    /// <summary>在主线程提交后台预解析完成的攻略与标点资产（先写入值再发布加载标记）。</summary>
+    public void ApplyPreloadedAssets(DutyStrategyCatalog? strategies, DutyWaymarksDocument? waymarks)
+    {
+        if (strategies is not null && !Volatile.Read(ref _strategiesLoaded))
+        {
+            _strategies = strategies;
+            Volatile.Write(ref _strategiesLoaded, true);
+        }
+        if (!Volatile.Read(ref _waymarksLoaded))
+        {
+            _waymarks = waymarks;
+            Volatile.Write(ref _waymarksLoaded, true);
+        }
+    }
+
+    private void EnsureStrategiesLoaded(List<string>? reportErrors)
+    {
+        _strategies = LoadStrategiesFromFile(DutyKey, _strategiesPath, reportErrors);
+        Volatile.Write(ref _strategiesLoaded, true);
+    }
+
+    private void EnsureWaymarksLoaded(List<string>? reportErrors)
+    {
+        _waymarks = LoadWaymarksFromFile(DutyKey, _waymarksPath, reportErrors);
+        Volatile.Write(ref _waymarksLoaded, true);
     }
 }
 
@@ -143,16 +177,26 @@ public sealed class DutyCatalogLoadReport
 }
 
 /// <summary>
-/// 副本机制数据目录：以 <c>manifest.json</c> + <c>metadata/duties.json</c> 进行高速急切索引加载，
-/// 按副本 TerritoryId/DutyKey 懒加载 <c>strategies</c> 与 <c>waymarks</c>，并支持原子热重载与全量校验。
+/// 副本机制数据目录：以包根下的 <c>global/duties/manifest.json</c> + <c>global/duties/metadata.json</c> 进行高速急切索引加载，
+/// 按副本 TerritoryId/DutyKey 懒加载 <c>duties/&lt;dutyKey&gt;/strategies.json</c> 与 <c>duties/&lt;dutyKey&gt;/waymarks.json</c>，
+/// 并支持可选 <c>global/overworld/overworld.json</c>、原子热重载与全量校验。
 /// </summary>
 public sealed class DutyDataCatalog
 {
+    /// <summary>清单相对包根路径（<c>global/duties/manifest.json</c>）。</summary>
+    public const string ManifestRelativePath = "global/duties/manifest.json";
+
+    /// <summary>野外注册表相对包根路径（<c>global/overworld/overworld.json</c>）。</summary>
+    public const string OverworldRelativePath = "global/overworld/overworld.json";
     private sealed class CatalogSnapshot
     {
         public static readonly CatalogSnapshot Empty = new(
             new Dictionary<string, DutyDataBundle>(StringComparer.OrdinalIgnoreCase),
             [],
+            [],
+            [],
+            new Dictionary<string, OverworldEntry>(StringComparer.OrdinalIgnoreCase),
+            Array.Empty<OverworldEntry>(),
             null,
             null,
             null,
@@ -161,6 +205,10 @@ public sealed class DutyDataCatalog
 
         public readonly Dictionary<string, DutyDataBundle> ByKey;
         public readonly Dictionary<uint, DutyDataBundle> ByTerritory;
+        public readonly Dictionary<uint, DutyDataBundle> ByCfcId;
+        public readonly Dictionary<uint, OverworldEntry> OverworldByDataId;
+        public readonly Dictionary<string, OverworldEntry> OverworldByKey;
+        public readonly IReadOnlyList<OverworldEntry> OverworldEntries;
         public readonly DutyManifest? Manifest;
         public readonly string? RootDirectory;
         public readonly string? BundledRootDirectory;
@@ -170,6 +218,10 @@ public sealed class DutyDataCatalog
         public CatalogSnapshot(
             Dictionary<string, DutyDataBundle> byKey,
             Dictionary<uint, DutyDataBundle> byTerritory,
+            Dictionary<uint, DutyDataBundle> byCfcId,
+            Dictionary<uint, OverworldEntry> overworldByDataId,
+            Dictionary<string, OverworldEntry> overworldByKey,
+            IReadOnlyList<OverworldEntry> overworldEntries,
             DutyManifest? manifest,
             string? rootDirectory,
             string? bundledRootDirectory,
@@ -178,6 +230,10 @@ public sealed class DutyDataCatalog
         {
             ByKey = byKey;
             ByTerritory = byTerritory;
+            ByCfcId = byCfcId;
+            OverworldByDataId = overworldByDataId;
+            OverworldByKey = overworldByKey;
+            OverworldEntries = overworldEntries;
             Manifest = manifest;
             RootDirectory = rootDirectory;
             BundledRootDirectory = bundledRootDirectory;
@@ -201,7 +257,10 @@ public sealed class DutyDataCatalog
     /// <summary>热重载版本号（每次成功加载递增）。</summary>
     public int ReloadVersion => Volatile.Read(ref _snapshot).ReloadVersion;
 
-    /// <summary>从单目录急切加载索引（<c>manifest.json</c> + <c>duties.json</c>），攻略与标点按需懒加载。</summary>
+    /// <summary>已索引野外/开放区域条目只读列表。</summary>
+    public IReadOnlyList<OverworldEntry> OverworldEntries => Volatile.Read(ref _snapshot).OverworldEntries;
+
+    /// <summary>从单个包根目录急切加载索引（<c>global/duties/manifest.json</c> + <c>global/duties/metadata.json</c>），攻略与标点按需懒加载。</summary>
     public DutyCatalogLoadReport LoadFromDirectory(string rootDirectory, IMechanicLogger? logger = null)
     {
         var report = new DutyCatalogLoadReport();
@@ -215,11 +274,16 @@ public sealed class DutyDataCatalog
 
         var nextByKey = new Dictionary<string, DutyDataBundle>(StringComparer.OrdinalIgnoreCase);
         var nextByTerritory = new Dictionary<uint, DutyDataBundle>();
+        var nextByCfcId = new Dictionary<uint, DutyDataBundle>();
+        var nextOverworldByDataId = new Dictionary<uint, OverworldEntry>();
+        var nextOverworldByKey = new Dictionary<string, OverworldEntry>(StringComparer.OrdinalIgnoreCase);
+        var nextOverworldList = new List<OverworldEntry>();
         var manifest = LoadManifestLayer(
             rootDirectory,
             overrideRoot: null,
             nextByKey,
             nextByTerritory,
+            nextByCfcId,
             inheritedMetadata: null,
             report,
             required: true,
@@ -227,9 +291,12 @@ public sealed class DutyDataCatalog
         if (manifest is null)
             return report;
 
+        LoadOptionalOverworldLayer(rootDirectory, nextOverworldByDataId, nextOverworldByKey, nextOverworldList, report);
+
         var nextVersion = Volatile.Read(ref _snapshot).ReloadVersion + 1;
         Volatile.Write(ref _snapshot, new CatalogSnapshot(
-            nextByKey, nextByTerritory, manifest, rootDirectory, null, rootDirectory, nextVersion));
+            nextByKey, nextByTerritory, nextByCfcId, nextOverworldByDataId, nextOverworldByKey, nextOverworldList,
+            manifest, rootDirectory, null, rootDirectory, nextVersion));
         report.LoadedDutyCount = nextByKey.Count;
 
         if (!report.IsSuccess)
@@ -241,8 +308,8 @@ public sealed class DutyDataCatalog
     }
 
     /// <summary>
-    /// 从只读内置目录与可写用户目录合并急切加载索引：
-    /// 先载内置基线索引；再叠加用户目录下的 <c>manifest.json</c> 条目及同相对路径覆写路径（攻略与标点仍按需懒加载）。
+    /// 从只读内置包根目录与可写用户包根目录合并急切加载索引：
+    /// 先载内置基线索引；再叠加用户目录下的 <c>global/duties/manifest.json</c> 条目及同相对路径覆写路径（攻略与标点仍按需懒加载）。
     /// </summary>
     public DutyCatalogLoadReport LoadFromDirectories(
         string? bundledRootDirectory,
@@ -268,9 +335,9 @@ public sealed class DutyDataCatalog
         var report = new DutyCatalogLoadReport();
         var log = logger ?? NullMechanicLogger.Instance;
 
-        var hasBundled = Directory.Exists(normalizedBundled) && File.Exists(Path.Combine(normalizedBundled, "manifest.json"));
+        var hasBundled = Directory.Exists(normalizedBundled) && File.Exists(GetManifestFilePath(normalizedBundled));
         var hasUser = normalizedUser is not null && Directory.Exists(normalizedUser);
-        var hasUserManifest = hasUser && File.Exists(Path.Combine(normalizedUser!, "manifest.json"));
+        var hasUserManifest = hasUser && File.Exists(GetManifestFilePath(normalizedUser!));
         if (!hasBundled && !hasUserManifest)
         {
             report.Errors.Add($"Manifest root directory not found: {normalizedBundled}");
@@ -279,6 +346,10 @@ public sealed class DutyDataCatalog
 
         var nextByKey = new Dictionary<string, DutyDataBundle>(StringComparer.OrdinalIgnoreCase);
         var nextByTerritory = new Dictionary<uint, DutyDataBundle>();
+        var nextByCfcId = new Dictionary<uint, DutyDataBundle>();
+        var nextOverworldByDataId = new Dictionary<uint, OverworldEntry>();
+        var nextOverworldByKey = new Dictionary<string, OverworldEntry>(StringComparer.OrdinalIgnoreCase);
+        var nextOverworldList = new List<OverworldEntry>();
         var mergedEntries = new List<DutyManifestEntry>();
         var entryIndexByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, DutyMetadataEntry>? bundledMetadata = null;
@@ -291,10 +362,12 @@ public sealed class DutyDataCatalog
                 hasUser ? normalizedUser : null,
                 nextByKey,
                 nextByTerritory,
+                nextByCfcId,
                 inheritedMetadata: null,
                 report,
                 required: true,
                 out bundledMetadata);
+            LoadOptionalOverworldLayer(normalizedBundled, nextOverworldByDataId, nextOverworldByKey, nextOverworldList, report);
             if (bundledManifest is not null)
             {
                 effectiveManifest = bundledManifest;
@@ -316,10 +389,12 @@ public sealed class DutyDataCatalog
                 overrideRoot: null,
                 nextByKey,
                 nextByTerritory,
+                nextByCfcId,
                 inheritedMetadata: bundledMetadata,
                 report,
                 required: !hasBundled,
                 out _);
+            LoadOptionalOverworldLayer(normalizedUser!, nextOverworldByDataId, nextOverworldByKey, nextOverworldList, report);
             if (userManifest is not null)
             {
                 effectiveManifest ??= userManifest;
@@ -354,6 +429,10 @@ public sealed class DutyDataCatalog
         Volatile.Write(ref _snapshot, new CatalogSnapshot(
             nextByKey,
             nextByTerritory,
+            nextByCfcId,
+            nextOverworldByDataId,
+            nextOverworldByKey,
+            nextOverworldList,
             mergedManifest,
             normalizedUser ?? normalizedBundled,
             normalizedBundled,
@@ -506,11 +585,56 @@ public sealed class DutyDataCatalog
         }
     }
 
+    private static void LoadOptionalOverworldLayer(
+        string rootDirectory,
+        Dictionary<uint, OverworldEntry> nextByDataId,
+        Dictionary<string, OverworldEntry> nextByKey,
+        List<OverworldEntry> nextEntries,
+        DutyCatalogLoadReport report)
+    {
+        var path = Path.Combine(rootDirectory, "global", "overworld", "overworld.json");
+        if (!File.Exists(path))
+            return;
+
+        try
+        {
+            var doc = JsonSerializer.Deserialize(File.ReadAllText(path), MechanicsJsonContext.Default.OverworldRegistryDocument);
+            if (doc?.Entries is null)
+                return;
+
+            foreach (var entry in doc.Entries)
+            {
+                if (entry is null || entry.DataId == 0u)
+                    continue;
+                if (nextByDataId.TryGetValue(entry.DataId, out var existing))
+                {
+                    var idx = nextEntries.IndexOf(existing);
+                    if (idx >= 0)
+                        nextEntries[idx] = entry;
+                    else
+                        nextEntries.Add(entry);
+                }
+                else
+                {
+                    nextEntries.Add(entry);
+                }
+                nextByDataId[entry.DataId] = entry;
+                if (!string.IsNullOrWhiteSpace(entry.EntryKey))
+                    nextByKey[entry.EntryKey] = entry;
+            }
+        }
+        catch (Exception ex)
+        {
+            report.Errors.Add($"Failed to parse optional overworld registry '{path}': {ex.Message}");
+        }
+    }
+
     private static DutyManifest? LoadManifestLayer(
         string rootDirectory,
         string? overrideRoot,
         Dictionary<string, DutyDataBundle> nextByKey,
         Dictionary<uint, DutyDataBundle> nextByTerritory,
+        Dictionary<uint, DutyDataBundle> nextByCfcId,
         Dictionary<string, DutyMetadataEntry>? inheritedMetadata,
         DutyCatalogLoadReport report,
         bool required,
@@ -520,11 +644,11 @@ public sealed class DutyDataCatalog
             ? new Dictionary<string, DutyMetadataEntry>(inheritedMetadata, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, DutyMetadataEntry>(StringComparer.OrdinalIgnoreCase);
 
-        var manifestPath = Path.Combine(rootDirectory, "manifest.json");
+        var manifestPath = GetManifestFilePath(rootDirectory);
         if (!File.Exists(manifestPath))
         {
             if (required)
-                report.Errors.Add($"Missing manifest.json at: {manifestPath}");
+                report.Errors.Add($"Missing {ManifestRelativePath} at: {manifestPath}");
             return null;
         }
 
@@ -536,13 +660,19 @@ public sealed class DutyDataCatalog
         }
         catch (Exception ex)
         {
-            report.Errors.Add($"Failed to parse manifest.json: {ex.Message}");
+            report.Errors.Add($"Failed to parse {ManifestRelativePath}: {ex.Message}");
             return null;
         }
 
         if (manifest is null)
         {
-            report.Errors.Add("manifest.json deserialized to null.");
+            report.Errors.Add($"{ManifestRelativePath} deserialized to null.");
+            return null;
+        }
+
+        if (manifest.Entries is null || manifest.Entries.Exists(static entry => entry is null))
+        {
+            report.Errors.Add($"{ManifestRelativePath} entries must be an array of non-null duty definitions.");
             return null;
         }
 
@@ -556,7 +686,7 @@ public sealed class DutyDataCatalog
                 {
                     foreach (var d in doc.Duties)
                     {
-                        if (!string.IsNullOrWhiteSpace(d.DutyKey))
+                        if (d is not null && !string.IsNullOrWhiteSpace(d.DutyKey))
                             loadedMetadata[d.DutyKey.Trim()] = d;
                     }
                 }
@@ -612,12 +742,18 @@ public sealed class DutyDataCatalog
                 var prevTid = prevBundle.Metadata.TerritoryId;
                 if (prevTid != 0u && nextByTerritory.TryGetValue(prevTid, out var mapped) && ReferenceEquals(mapped, prevBundle))
                     nextByTerritory.Remove(prevTid);
+                var prevCfc = prevBundle.Metadata.ContentFinderConditionId;
+                if (prevCfc != 0u && nextByCfcId.TryGetValue(prevCfc, out var mappedCfc) && ReferenceEquals(mappedCfc, prevBundle))
+                    nextByCfcId.Remove(prevCfc);
             }
 
             nextByKey[key] = bundle;
             var tid = meta.TerritoryId != 0u ? meta.TerritoryId : entry.TerritoryId;
             if (tid != 0u)
                 nextByTerritory[tid] = bundle;
+            var cfcId = meta.ContentFinderConditionId != 0u ? meta.ContentFinderConditionId : entry.ContentFinderConditionId;
+            if (cfcId != 0u)
+                nextByCfcId[cfcId] = bundle;
         }
 
         return manifest;
@@ -671,6 +807,9 @@ public sealed class DutyDataCatalog
             : null;
     }
 
+    private static string GetManifestFilePath(string packRoot)
+        => Path.Combine(packRoot, "global", "duties", "manifest.json");
+
     private static string? NormalizeOptionalDirectory(string? path)
         => string.IsNullOrWhiteSpace(path) ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(path.Trim()));
 
@@ -709,6 +848,45 @@ public sealed class DutyDataCatalog
             return true;
         }
         bundle = null!;
+        return false;
+    }
+
+    /// <summary>按真实 ContentFinderConditionId 查询副本束（不会主动加载未访问过的策略/标点 JSON）。</summary>
+    public bool TryGetByCfcId(uint cfcId, out DutyDataBundle bundle)
+    {
+        var snap = Volatile.Read(ref _snapshot);
+        if (cfcId != 0u && snap.ByCfcId.TryGetValue(cfcId, out var found))
+        {
+            bundle = found;
+            return true;
+        }
+        bundle = null!;
+        return false;
+    }
+
+    /// <summary>按野外/开放区域敌对目标 DataId/OID 查询可选注册条目。</summary>
+    public bool TryGetOverworldByDataId(uint dataId, out OverworldEntry entry)
+    {
+        var snap = Volatile.Read(ref _snapshot);
+        if (dataId != 0u && snap.OverworldByDataId.TryGetValue(dataId, out var found))
+        {
+            entry = found;
+            return true;
+        }
+        entry = null!;
+        return false;
+    }
+
+    /// <summary>按野外遭遇 entryKey 查询可选注册条目。</summary>
+    public bool TryGetOverworldByKey(string? entryKey, out OverworldEntry entry)
+    {
+        var snap = Volatile.Read(ref _snapshot);
+        if (!string.IsNullOrWhiteSpace(entryKey) && snap.OverworldByKey.TryGetValue(entryKey, out var found))
+        {
+            entry = found;
+            return true;
+        }
+        entry = null!;
         return false;
     }
 }

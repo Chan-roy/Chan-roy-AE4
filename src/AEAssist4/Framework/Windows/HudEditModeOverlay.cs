@@ -18,7 +18,6 @@ internal sealed class HudEditModeOverlay : IUiOverlayRenderer
 {
     private const string ToolbarWindowId = "###aeassist-hud-edit-toolbar";
     private const float ToolbarTopMargin = 18f;
-    private const float GridPointRadius = 1.2f;
 
     private readonly HudEditModeService _service;
 
@@ -56,13 +55,14 @@ internal sealed class HudEditModeOverlay : IUiOverlayRenderer
 
         if (_service.SnapToGrid)
         {
+            // 用 O(W+H) 条半透明网格线替代 O(W*H) 个填充圆点，避免 2K/4K 屏产生数万三角形。
             var step = MathF.Max(16f, _service.GridStep * scale * 2f);
-            var dotColor = ImGui.GetColorU32(UiColors.TextPrimary with { W = 0.14f });
+            var gridColor = ImGui.GetColorU32(UiColors.TextPrimary with { W = 0.08f });
+            var gridThick = MathF.Max(1f, scale);
             for (var x = min.X + step; x < max.X; x += step)
-            {
-                for (var y = min.Y + step; y < max.Y; y += step)
-                    drawList.AddCircleFilled(new Vector2(x, y), GridPointRadius * scale, dotColor, 6);
-            }
+                drawList.AddLine(new Vector2(x, min.Y), new Vector2(x, max.Y), gridColor, gridThick);
+            for (var y = min.Y + step; y < max.Y; y += step)
+                drawList.AddLine(new Vector2(min.X, y), new Vector2(max.X, y), gridColor, gridThick);
         }
 
         var guideColor = ImGui.GetColorU32(UiColors.Accent() with { W = 0.45f });
@@ -104,6 +104,7 @@ internal sealed class HudEditModeOverlay : IUiOverlayRenderer
             var snapOn = _service.SnapToGrid;
             if (IslandButton.Draw("##hud-edit-snap", App.Loc("hud_edit.snap_grid"), IslandButtonKind.Check, UiColors.Accent(), isOn: snapOn, rowHeight: rowH)) // 网格吸附
                 _service.SnapToGrid = !snapOn;
+            SettingSearch.MarkLastItem("hud_edit.snap_grid");
 
             ImGui.SameLine(0f, 8f * scale);
             if (IslandButton.Draw("##hud-edit-reset", App.Loc("hud_edit.reset_all"), IslandButtonKind.Bordered, UiColors.Accent(), rowHeight: rowH)) // 重置全部位置

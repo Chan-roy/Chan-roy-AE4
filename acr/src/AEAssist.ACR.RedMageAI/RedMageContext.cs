@@ -286,11 +286,6 @@ internal readonly ref struct RedMageContext
 
     public bool EmboldenReady => !IsPrecombatGcd && !Frame.BurstDisabled && Level >= EmboldenLevel && RedMagePolicy.Ready(Frame, Embolden);
 
-    public bool WaitForAllyEmbolden =>
-        !IsPrecombatGcd
-        && !Frame.BurstDisabled
-        && PartyBuffOverlapQuery.HasOtherPartyMemberBuff(Frame, EmboldenPartyStatus, EmboldenReady ? 0 : EmboldenCdMs);
-
     public bool Sustained => !IsPrecombatGcd && TrackerSnapshot.IsSustained(Frame);
     public bool ThirdBlade => ManaStacks >= ManaStacksCap;
     public bool SecondBlade => ManaStacks == 2 && (Combo == Zwerchhau.CanonicalId || Combo == EnchantedZwerchhau.CanonicalId);
@@ -301,23 +296,18 @@ internal readonly ref struct RedMageContext
         && SecondBlade
         && EmboldenReady
         && !HoldDungeonBurst
-        && !WaitForAllyEmbolden
         && !TimelineBurstHold
         && !DowntimeBurstHold
         && FightRemainingMs > 8_000;
 
-    public bool PairedWindow
-    {
-        get
-        {
-            if (IsPrecombatGcd || !IsRepeatBurstWindow || !ThirdBlade)
-                return false;
+    private bool JustEmboldened => FrameQuery.Action(Frame, Embolden.Key) is
+        { IsUnlocked: true, CooldownRemainingMs: > EmboldenRecastMs - 2_200 and <= EmboldenRecastMs };
 
-            var justEmboldened = FrameQuery.Action(Frame, Embolden.Key) is
-                { IsUnlocked: true, CooldownRemainingMs: > EmboldenRecastMs - 2_200 and <= EmboldenRecastMs };
-            return EmboldenLeftMs > 0 || justEmboldened;
-        }
-    }
+    public bool PairedWindow =>
+        !IsPrecombatGcd
+        && IsRepeatBurstWindow
+        && ThirdBlade
+        && (EmboldenLeftMs > 0 || JustEmboldened);
 
     public bool CanAttemptManafication
     {
@@ -332,10 +322,15 @@ internal readonly ref struct RedMageContext
 
             var manaHigh = Math.Min(WhiteMana, BlackMana) >= 50
                 && Math.Max(WhiteMana, BlackMana) >= (int)Math.Round(RedMageTuning.Active.ManaficationHighManaMax);
-            var recoverAfterFinisher = IsRepeatBurstWindow && !InCombo && EmboldenLeftMs > 0;
+            // 魔元化会打断进行中的连击，但不消耗已攒魔元层数；仅当存在未完连击步（含待释放核爆/神圣）时暂缓。
+            var hasComboToProtect = ManaStacks >= ManaStacksCap
+                || Combo == Riposte.CanonicalId || Combo == EnchantedRiposte.CanonicalId
+                || Combo == Zwerchhau.CanonicalId || Combo == EnchantedZwerchhau.CanonicalId
+                || Combo == EnchantedMoulinet.CanonicalId || Combo == EnchantedMoulinetDeux.CanonicalId
+                || Combo == Verflare.CanonicalId || Combo == Verholy.CanonicalId || Combo == Scorch.CanonicalId;
+            var recoverAfterFinisher = IsRepeatBurstWindow && !hasComboToProtect && (EmboldenLeftMs > 0 || JustEmboldened);
             var paired = PairedWindow;
-            return ((!IsRepeatBurstWindow && !InCombo && !manaHigh) || paired || recoverAfterFinisher)
-                && (!WaitForAllyEmbolden || paired || recoverAfterFinisher);
+            return (!IsRepeatBurstWindow && !hasComboToProtect && !manaHigh) || paired || recoverAfterFinisher;
         }
     }
 
@@ -369,6 +364,7 @@ internal readonly ref struct RedMageContext
     public bool ReserveCorps => SettingQuery.ReadBoolOrDefault(CallbackContext, RedMageSettings.ReserveCorps, false);
     public bool ReserveDisplace => SettingQuery.ReadBoolOrDefault(CallbackContext, RedMageSettings.ReserveDisplace, false);
     public bool HoldDisplacementWhileMoving => SettingQuery.ReadBoolOrDefault(CallbackContext, RedMageSettings.HoldDisplacementWhileMoving, true);
+    public bool AutoReprise => SettingQuery.ReadBoolOrDefault(CallbackContext, RedMageSettings.AutoReprise, true);
 
     /// <summary>
     /// 开启“魔三连打不到时等待”且附魔连击下一步仅因距离够不到、魔元或魔法剑术足以继续时返回 true，
@@ -397,14 +393,19 @@ internal readonly ref struct RedMageContext
         }
     }
 
-    // 当前连击步是否为附魔魔法剑/魔划圆斩连击（远程动作已归一为附魔 ID）。
+    // 当前连击步是否为附魔魔法剑/魔划圆斩连击（远程动作已归一为附魔 ID；
+    // 游戏原生 Combo.Action 对魔回刺/魔交击斩记录基础 ID 7504/7512，68 级及以上以魔元层数区分普通连击）。
     private bool EnchantedMeleeComboInProgress
     {
         get
         {
             var combo = Combo;
-            return combo == EnchantedRiposte.CanonicalId || combo == EnchantedZwerchhau.CanonicalId
-                || combo == EnchantedMoulinet.CanonicalId || combo == EnchantedMoulinetDeux.CanonicalId;
+            if (combo == EnchantedRiposte.CanonicalId || combo == EnchantedZwerchhau.CanonicalId
+                || combo == EnchantedMoulinet.CanonicalId || combo == EnchantedMoulinetDeux.CanonicalId)
+                return true;
+
+            return (combo == Riposte.CanonicalId || combo == Zwerchhau.CanonicalId)
+                && (ManaStacks > 0 || Level < VerflareLevel);
         }
     }
 
@@ -443,6 +444,9 @@ internal readonly ref struct RedMageContext
 
     public bool AutoHeal => SettingQuery.ReadBoolOrDefault(CallbackContext, RedMageSettings.Heal, false);
     public int HealHpThreshold => RedMagePolicy.ReadHealThresholdPercent(CallbackContext);
+    public bool AutoRaise => SettingQuery.ReadBoolOrDefault(CallbackContext, RedMageSettings.AutoRaise, true);
+    public long RaiseDelayMs => RedMagePolicy.ReadRaiseDelayMs(CallbackContext);
+    public bool RaiseSkipMeleeCombo => SettingQuery.ReadBoolOrDefault(CallbackContext, RedMageSettings.RaiseSkipMeleeCombo, true);
 
     /// <summary>判断对敌技能在当前帧（或前瞻窗）与原生目标准入下是否就绪（含 AoE 禁用校验）。</summary>
     public bool CanUse(ActionCatalogEntry action) =>

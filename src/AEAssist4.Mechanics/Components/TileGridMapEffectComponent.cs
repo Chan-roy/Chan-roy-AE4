@@ -16,9 +16,9 @@ public readonly struct TileGridCellDef(
     public byte MapEffectIndex { get; init; } = mapEffectIndex;
     /// <summary>地砖中心世界 XZ 坐标。</summary>
     public Vector2 CenterXZ { get; init; } = centerXZ;
-    /// <summary>地砖半宽（沿局部 X 轴，雅尔姆）。</summary>
+    /// <summary>地砖半宽（沿局部 X 轴，yalms）。</summary>
     public float HalfWidth { get; init; } = MathF.Max(0f, halfWidth);
-    /// <summary>地砖半高/半长（沿局部 Z 轴，雅尔姆）。</summary>
+    /// <summary>地砖半高/半长（沿局部 Z 轴，yalms）。</summary>
     public float HalfHeight { get; init; } = MathF.Max(0f, halfHeight);
     /// <summary>地砖旋转弧度（0 表示轴对齐）。</summary>
     public float RotationRad { get; init; } = rotationRad;
@@ -238,6 +238,8 @@ public sealed class TileGridMapEffectComponent : EncounterComponent
     {
         if (_config.HazardActionId != 0u)
             sink.RegisterOwnedActionId(_config.HazardActionId);
+        if (_config.ResetAllOnCastFinishedActionId != 0u)
+            sink.RegisterOwnedActionId(_config.ResetAllOnCastFinishedActionId);
     }
 
     /// <inheritdoc />
@@ -347,12 +349,13 @@ public sealed class TileGridMapEffectComponent : EncounterComponent
             }
             else if (_config.EmitWarnAsHazard && _warnUntilSec[i] > world.NowSec)
             {
+                var warnStartSec = MathF.Max(world.NowSec, _warnUntilSec[i] - 0.35f);
                 sink.SubmitHazard(HazardSpec.Rect(
                     originXZ: cell.CenterXZ,
                     facingRad: cell.RotationRad,
                     lengthYalms: cell.HalfHeight,
                     halfWidthYalms: cell.HalfWidth,
-                    startSec: world.NowSec,
+                    startSec: warnStartSec,
                     endSec: _warnUntilSec[i],
                     backLengthYalms: cell.HalfHeight,
                     id: WarnIdBase + (uint)i,

@@ -9,13 +9,10 @@ namespace AEAssist4.Mechanics;
 /// </summary>
 internal sealed class BossArenaGate
 {
-    // 进场容忍 1.0y、出场滞回容忍 2.5y：避免在门口或被击退至边界外缘附近反复翻转触发场地切换与 P0 抢占。
+    // 进场容忍 1.0y、同场地出场容忍 20.0y：统一覆盖缩圈/裂谷切开与转场/机制击退至外圈出血区，避免误降级为 Unbounded。
     internal const float EnterOutsideToleranceYalms = 1.0f;
-    internal const float ExitOutsideToleranceYalms = 2.5f;
-    // 同场地缩圈/裂谷连续性：场地中心位移 <= 25y 且玩家仍处于原场地可容忍范围内（>= -20y）时，
-    // 不把已生效的有界场地静默降级为 Unbounded，避免大十字缩圆或裂谷切开瞬间把玩家带出场外。
+    internal const float ExitOutsideToleranceYalms = 20.0f;
     internal const float SameArenaCenterToleranceYalms = 25.0f;
-    internal const float SameArenaShrinkOutsideToleranceYalms = 20.0f;
 
     private bool _bossEngaged;
     private bool _wasAllowedForBoundedArena;
@@ -69,7 +66,7 @@ internal sealed class BossArenaGate
     }
 
     /// <summary>给定场地对当前玩家位置是否生效（带进/出滞回）。</summary>
-    public bool Allows(in ArenaBounds arena, Vector2 playerXZ)
+    public bool Allows(in ArenaBounds arena, Vector2 playerXZ, bool allowOverworldUnengaged = false)
     {
         var signed = arena.SignedDistanceInside(playerXZ, applyPlayerInset: false);
         LastSignedDistanceInside = signed;
@@ -78,27 +75,19 @@ internal sealed class BossArenaGate
             _wasAllowedForBoundedArena = false;
             _hasLastAllowedArena = false;
             _lastAllowedArena = default;
-            LastAllows = _bossEngaged;
-            return _bossEngaged;
+            var unboundedAllowed = _bossEngaged || allowOverworldUnengaged;
+            LastAllows = unboundedAllowed;
+            return unboundedAllowed;
         }
 
-        var outsideTolerance = _wasAllowedForBoundedArena
+        var isSameArena = _wasAllowedForBoundedArena
+            && (!_hasLastAllowedArena || Vector2.Distance(arena.Center, _lastAllowedArena.Center) <= SameArenaCenterToleranceYalms);
+        var outsideTolerance = isSameArena
             ? ExitOutsideToleranceYalms
             : EnterOutsideToleranceYalms;
-        var withinNormalTolerance = _bossEngaged && signed >= -outsideTolerance;
-        var allowed = withinNormalTolerance;
-        if (!allowed
-            && _bossEngaged
-            && _wasAllowedForBoundedArena
-            && _hasLastAllowedArena
-            && signed >= -SameArenaShrinkOutsideToleranceYalms
-            && Vector2.Distance(arena.Center, _lastAllowedArena.Center) <= SameArenaCenterToleranceYalms
-            && _lastAllowedArena.SignedDistanceInside(playerXZ, applyPlayerInset: false) >= -ExitOutsideToleranceYalms)
-        {
-            allowed = true;
-        }
+        var allowed = (_bossEngaged || allowOverworldUnengaged) && signed >= -outsideTolerance;
         _wasAllowedForBoundedArena = allowed;
-        if (withinNormalTolerance)
+        if (allowed && signed >= -EnterOutsideToleranceYalms)
         {
             _lastAllowedArena = arena;
             _hasLastAllowedArena = true;

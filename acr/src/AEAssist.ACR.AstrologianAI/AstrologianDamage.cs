@@ -298,10 +298,10 @@ internal static class AstrologianDamage
         if (divinationInFlight)
             return false;
 
-        // 若未来 8s 内有时间轴/读条团伤且巨星在伤害落地后仍不会过期，则留到吃伤后再炸掉这口 720 威力群抬。
+        // 若未来 8s 内有时间轴/读条团伤（覆盖至落地 0ms）且巨星在伤害落地后仍不会过期，则留到吃伤后再炸掉这口 720 威力群抬。
         if (!divinationActive
             && !hasPartySupport
-            && HealerThreatQuery.HasIncomingPartyDamage(frame, timeline, timelineNowMs, 8_000, out var soonestImpactInMs, out _, out _)
+            && HealerThreatQuery.HasActivePartyDamageUntilImpact(frame, timeline, timelineNowMs, 8_000, out var soonestImpactInMs, out _, out _)
             && starRemaining > soonestImpactInMs + 1_200)
         {
             return false;
@@ -411,7 +411,7 @@ internal static class AstrologianDamage
         if (dotRemaining > 0 && (fightRemainingMs <= dotRemaining || nextDowntimeInMs <= dotRemaining))
             return false;
 
-        if (timeline.TargetDespawnMs(target.DataId) is { } despawn && despawn - timelineNowMs < requiredFightLifeMs)
+        if (timeline.TargetDespawnMs(target.DataId, timelineNowMs) is { } despawn && despawn - timelineNowMs < requiredFightLifeMs)
             return false;
 
         var hpPercent = FrameQuery.HpPercent(in target);
@@ -692,7 +692,7 @@ internal static class AstrologianDamage
         private long DivinationCd => DivinationReady
             ? 0L
             : (FrameQuery.Action(Frame, Divination.Key)?.CooldownRemainingMs ?? long.MaxValue);
-        private bool DivinationActive => HasStatus(Frame, SelfId, DivinationStatus);
+        private bool DivinationActive => FrameQuery.OwnedStatusRemaining(Frame, SelfId, DivinationStatus) is > 0;
         private bool DivinationInFlight => IsDivinationInFlight(Frame);
         private long ActiveRaidRemainingMs => HasTarget
             ? RaidBuffQuery.ActiveRemainingMs(Frame, Target.ObjectId, excludePlayerSource: true)

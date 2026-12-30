@@ -88,6 +88,9 @@ internal readonly ref struct DragoonOgcdContext(
 
     public AcrTimelineView Timeline => Policy.RefreshTimeline();
     public float? Distance => FrameQuery.HitboxDistanceYalms(Frame.Player, Target);
+    public bool WithinMelee => DragoonPolicy.CanReach(Frame, TrueThrust, in Target, Distance, MeleeRange);
+    public bool ApproachingMeleeSoon =>
+        Policy.TrackerSnapshot.MeleeEngagement.IsApproachingMeleeSoon(in Target, Distance, MeleeRange);
     public int Hits => DragoonPolicy.LineHits(Frame, in Target, LineHitsInput);
     public bool Aoe => !Frame.AoeDisabled && Level >= DoomSpikeLevel && Hits >= 3;
 
@@ -115,6 +118,8 @@ internal readonly ref struct DragoonOgcdContext(
     public bool HoldLongTrashBurst => (TrashSave && !Pack.HasHealthyPack()) || BossNearlyDead;
     public bool HoldShortTrashBurst => (TrashSave && Pack.IsDyingPack()) || BossNearlyDead;
     public bool IsDyingPack => Pack.IsDyingPack() || BossNearlyDead;
+    public bool IsDyingNonBossTarget => TargetQuery.IsDyingNonBossTarget(in Target);
+    public bool IsDyingSingleNonBossAdd => IsDyingNonBossTarget && Hits <= 1;
 
     public long PowerSurgeLeft => DragoonPolicy.Remaining(Frame, PowerSurgeStatus);
 
@@ -163,6 +168,22 @@ internal readonly ref struct DragoonOgcdContext(
         && BurstClock.OwnBurstCount <= 1
         && (BurstClock.SinceBurstStartMs is null || BurstClock.SinceBurstStartMs < DragoonPolicy.OpenerWindowMs);
 
+    public bool CanRefreshPowerSurgeSoon =>
+        ComboAction is 0 or TrueThrustId or RaidenThrustId or DoomSpikeId or DraconianFuryId
+        && (WithinMelee
+            || (Level >= SonicThrustLevel && DragoonPolicy.CanReach(Frame, DoomSpike, in Target, Distance, DoomSpikeLineLength)));
+
+    /// <summary>开场或停手/复活后缺失龙枪增伤（+10%）且 1–2 个 GCD 内可补齐时，暂缓交出核心爆发与独立能力技。</summary>
+    public bool WaitingForPowerSurge =>
+        Level >= DisembowelLevel
+        && PowerSurgeLeft <= 0
+        && Frame.Encounter.InCombat == true
+        && !FightEnding
+        && !DowntimeImminent
+        && !HoldShortTrashBurst
+        && !IsDyingSingleNonBossAdd
+        && (OpenerWaitingPowerSurge || CanRefreshPowerSurgeSoon);
+
     public bool OpenerEarlyForLitany =>
         Frame.Encounter.InCombat == true
         && NowMs < DragoonPolicy.OpenerLitanyMinElapsedMs
@@ -179,7 +200,6 @@ internal readonly ref struct DragoonOgcdContext(
     public long LanceChargeCd => DragoonPolicy.Cooldown(Frame, LanceCharge);
     public long BattleLitanyCd => DragoonPolicy.Cooldown(Frame, BattleLitany);
     public long GeirskogulCd => DragoonPolicy.Cooldown(Frame, Geirskogul);
-    public bool HasPartyLitany => DragoonPolicy.HasStatus(Frame, BattleLitanyStatus);
     public long LifeSurgeLeft => DragoonPolicy.Remaining(Frame, LifeSurgeStatus);
     public long StarcrossLeft => DragoonPolicy.Remaining(Frame, StarcrossReadyStatus);
     public long NastrondLeft => DragoonPolicy.Remaining(Frame, NastrondReadyStatus);
@@ -224,12 +244,26 @@ internal readonly ref struct DragoonOgcdContext(
         Frame.WorldHints.IsDashSafe != false
         && Frame.WorldHints.ImminentSpecialMode != WorldSpecialMode.NoMovement;
 
+    public bool PositionUnsafe =>
+        Frame.WorldHints.IsAvailable && Frame.WorldHints.IsPositionSafe == false;
+
+    public bool TargetCastingOutOfMelee =>
+        !WithinMelee
+        && Target.IsCasting == true
+        && Frame.WorldHints.IsDashSafe != true;
+
+    public bool CanGapCloseDive =>
+        AutoDamageDashEnabled
+        && DashSafe
+        && (!PositionUnsafe || FightEnding)
+        && !TargetCastingOutOfMelee
+        && DamageDashRangeGuard.Allows(Frame, Distance);
+
     public bool WaitForLitany =>
         Level >= BattleLitanyLevel
         && !Frame.BurstDisabled
         && !HoldLongTrashBurst
         && !LitanyBurstHold
-        && !HasPartyLitany
         && FightRemainingMs > 8_000
         && BattleLitanyLeft == 0
         && BattleLitanyCd is > 0 and <= 6_000;
@@ -262,7 +296,6 @@ internal readonly ref struct DragoonOgcdContext(
         && !HoldLongTrashBurst
         && !DowntimeBurstHold
         && !LitanyBurstHold
-        && !HasPartyLitany
         && FightRemainingMs > 8_000
         && BattleLitanyLeft == 0
         && BattleLitanyWaitUntilReadyMs <= DragoonPolicy.CoreBuffWaitMs;

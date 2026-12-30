@@ -72,7 +72,7 @@ public readonly struct DutyFlowActor
     /// <summary>是否处于战斗状态。</summary>
     public bool InCombat { get; init; }
 
-    /// <summary>碰撞箱半径（雅尔姆）。</summary>
+    /// <summary>碰撞箱半径（yalms）。</summary>
     public float HitboxRadiusYalms { get; init; }
 
     /// <summary>是否为首领单位。</summary>
@@ -315,6 +315,12 @@ public readonly struct DutyFlowContext
 
     /// <summary>上一帧宏观寻路是否实际驱动了角色移动。</summary>
     public bool WasMacroMovingLastFrame { get; init; }
+
+    /// <summary>上一帧是否由宏观 SetPos 实际执行了坐标传送（用于抑制提前转场单帧跳变误判）。</summary>
+    public bool WasMacroTeleportedLastFrame { get; init; }
+
+    /// <summary>当前是否处于 SetPos 传送模式且启用了自动高空拉取亲信 NPC。</summary>
+    public bool EnableSetPosPullNpc { get; init; }
 }
 
 /// <summary>战斗保持或首领场地阶段的战斗站位锚点快照（纯值类型）。</summary>
@@ -369,7 +375,10 @@ public enum DutyFlowCapabilities : byte
     UseReturn = 2,
 
     /// <summary>可以执行自定义流程脚本节点。</summary>
-    RunScripts = 4
+    RunScripts = 4,
+
+    /// <summary>可以使用副本内直接坐标传送（SetPos）。</summary>
+    DirectTeleport = 8
 }
 
 /// <summary>宿主解耦端口接口：除移动外的游戏动作均经此端口执行并显式回报三态结果；移动只通过 <see cref="DutyFlowStepResult.MoveRequest"/> 声明。</summary>

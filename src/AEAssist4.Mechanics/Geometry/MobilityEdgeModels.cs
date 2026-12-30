@@ -25,7 +25,7 @@ public enum MobilityEdgeKinematics : byte
 {
     /// <summary>直线滑步/冲刺（须校验整条起止线段不穿越致命威胁、空洞与死亡墙）。</summary>
     SlideDash = 0,
-    /// <summary>瞬移（仅校验落点在可行走台面内且无生效威胁覆盖）。</summary>
+    /// <summary>瞬移须安全落地，可以跨越普通地面危险和空洞，但不能穿过生效中的瞬移屏障。</summary>
     Blink = 1
 }
 
@@ -67,32 +67,88 @@ public readonly struct MobilityEdgeOption
     public uint ActionId { get; init; }
     /// <summary>关联实体 ObjectId（用于突进敌人或跳队友）。</summary>
     public ulong TargetEntityId { get; init; }
+    /// <summary>Stack carrier when this ally is an optional route into the stack.</summary>
+    public ulong StackTargetId { get; init; }
     /// <summary>固定目标或锚点坐标 XZ（用于敌方目标、友方队友或魔纹/回归锚点）。</summary>
     public Vector2 FixedTargetPosXZ { get; init; }
-    /// <summary>目标实体目标圈半径（雅尔姆；用于 <see cref="MobilityEdgeTargetMode.TargetEnemy"/> 计算落点贴边位置）。</summary>
+    /// <summary>Target radius for a dash that stops at the near edge.</summary>
     public float TargetHitboxRadiusYalms { get; init; }
     /// <summary>目标指向模式。</summary>
     public MobilityEdgeTargetMode TargetMode { get; init; }
     /// <summary>运动学类别（直线滑步或瞬移）。</summary>
     public MobilityEdgeKinematics KinematicsKind { get; init; }
-    /// <summary>技能最小施放距离（雅尔姆）。</summary>
+    /// <summary>技能最小施放距离（yalms）。</summary>
     public float MinRangeYalms { get; init; }
-    /// <summary>技能最大施放距离（雅尔姆）。</summary>
+    /// <summary>技能最大施放距离（yalms）。</summary>
     public float MaxRangeYalms { get; init; }
-    /// <summary>固定方向前冲/后跳位移距离（雅尔姆）。</summary>
+    /// <summary>固定方向前冲/后跳位移距离（yalms）。</summary>
     public float FixedDistanceYalms { get; init; }
     /// <summary>动作僵直/后摇时长（秒；&lt;= 0 时取默认 0.60s）。</summary>
     public float AnimationLockSec { get; init; }
     /// <summary>触发位移前的前摇延迟（秒）。</summary>
     public float ActivationDelaySec { get; init; }
-    /// <summary>宿主按 Tier 0/1/2 与充能余量换算的使用代价折算（雅尔姆等效，避免纯库硬编码职业）。</summary>
+    /// <summary>宿主按 Tier 0/1/2 与充能余量换算的使用代价折算（yalms 等效，避免纯库硬编码职业）。</summary>
     public float UsageCostPenaltyYalms { get; init; }
     /// <summary>释放该位移技能是否允许/会导致打断当前读条。</summary>
     public bool CanBreakCast { get; init; }
     /// <summary>是否仅限生存救命危局使用（如未获租约的带威力突进）。</summary>
     public bool IsSurvivalOnly { get; init; }
+    /// <summary>Use an optional ally dash only when the landing supports melee attacks.</summary>
+    public bool PreferMeleeUptime { get; init; }
     /// <summary>允许参与规划的用途标志位。</summary>
     public MobilityEdgeUsageFlags UsageFlags { get; init; }
+
+    internal bool IsEnemyBackstep => TargetMode == MobilityEdgeTargetMode.TargetEnemy
+        && (UsageFlags & MobilityEdgeUsageFlags.Backstep) != 0;
+
+    public static bool CanMaintainMelee(in CombatValueField combatValue, Vector2 landing) =>
+        combatValue.IsActive && combatValue.IsMelee && combatValue.HasCombatTarget
+        && combatValue.IsWithinAttackRange(landing) && !combatValue.IsInsideDirectionalParry(landing);
+
+    /// <summary>按目标中心和碰撞半径检查射程，再按位移方向计算落点。</summary>
+    public bool TryGetTargetLanding(Vector2 player, out Vector2 landing)
+    {
+        landing = default;
+        if (TargetEntityId == 0UL || TargetMode is not (MobilityEdgeTargetMode.TargetEnemy or MobilityEdgeTargetMode.TargetAlly))
+            return false;
+
+        var away = player - FixedTargetPosXZ;
+        var distance = away.Length();
+        if (!float.IsFinite(distance) || !IsWithinRange(distance))
+            return false;
+
+        if (IsEnemyBackstep)
+        {
+            if (distance <= 0.001f || !(FixedDistanceYalms > 0f) || !(MaxRangeYalms > 0f))
+                return false;
+            landing = player + (away / distance) * FixedDistanceYalms;
+        }
+        else
+        {
+            landing = FixedTargetPosXZ;
+            if (TargetHitboxRadiusYalms > 0f && distance > TargetHitboxRadiusYalms && distance > 0.001f)
+                landing += (away / distance) * TargetHitboxRadiusYalms;
+        }
+        return float.IsFinite(landing.X) && float.IsFinite(landing.Y);
+    }
+
+    internal bool IsWithinRange(float distance)
+    {
+        if (TargetMode is MobilityEdgeTargetMode.SelfForward or MobilityEdgeTargetMode.SelfBackward)
+        {
+            var fixedDist = FixedDistanceYalms > 0f ? FixedDistanceYalms : MaxRangeYalms;
+            return fixedDist > 0.25f && MathF.Abs(distance - fixedDist) <= 0.15f;
+        }
+
+        if (MinRangeYalms > 0f && distance < MinRangeYalms - 0.05f)
+            return false;
+
+        var maxRange = MaxRangeYalms > 0f ? MaxRangeYalms : 25.0f;
+        if (TargetMode == MobilityEdgeTargetMode.TargetEnemy && TargetHitboxRadiusYalms > 0f)
+            maxRange += TargetHitboxRadiusYalms;
+
+        return distance <= maxRange + 0.05f;
+    }
 
     /// <summary>是否为有效位移能力条目。</summary>
     public bool IsValid => ActionId != 0u;
@@ -183,9 +239,11 @@ public readonly struct PlannedMobilityAction
     public bool RequiresPreFacing { get; init; }
     /// <summary>位移目标实体 ObjectId（仅指向敌人/队友时非 0）。</summary>
     public ulong TargetEntityId { get; init; }
+    /// <summary>Stack carrier to revalidate before the optional dash.</summary>
+    public ulong StackTargetId { get; init; }
     /// <summary>建议执行位移的绝对逻辑时刻（秒；支持等待余波结算后立刻返场突进）。</summary>
     public float ExecuteAtSec { get; init; }
-    /// <summary>相对纯步行方案净节省的移动距离（雅尔姆）。</summary>
+    /// <summary>相对纯步行方案净节省的移动距离（yalms）。</summary>
     public float NetSavedWalkYalms { get; init; }
     /// <summary>相对纯步行方案净挽回的 GCD 当量。</summary>
     public float NetSavedGcds { get; init; }

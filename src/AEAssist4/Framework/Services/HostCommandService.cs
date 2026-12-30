@@ -47,6 +47,7 @@ internal sealed class HostCommandService : IDisposable
     private readonly DutyFlowEngine? _flowEngine;
     private readonly MovementArbiter? _movementArbiter;
     private readonly EncounterHost? _encounterHost;
+    private readonly MechanicsPluginConflictGuard? _mechanicsConflictGuard;
     private bool _registered;
     private bool _disposed;
 
@@ -66,7 +67,8 @@ internal sealed class HostCommandService : IDisposable
         DutyCycleOrchestrator? dutyCycle = null,
         DutyFlowEngine? flowEngine = null,
         MovementArbiter? movementArbiter = null,
-        EncounterHost? encounterHost = null)
+        EncounterHost? encounterHost = null,
+        MechanicsPluginConflictGuard? mechanicsConflictGuard = null)
     {
         _commandManager = commandManager;
         _chatGui = chatGui;
@@ -84,6 +86,7 @@ internal sealed class HostCommandService : IDisposable
         _flowEngine = flowEngine;
         _movementArbiter = movementArbiter;
         _encounterHost = encounterHost;
+        _mechanicsConflictGuard = mechanicsConflictGuard;
     }
 
     /// <summary>向 Dalamud 命令管理器注册宿主命令。</summary>
@@ -271,14 +274,27 @@ internal sealed class HostCommandService : IDisposable
             || string.Equals(action, "start", StringComparison.OrdinalIgnoreCase)
             || string.Equals(action, "1", StringComparison.Ordinal)))
         {
-            mechSettings.Enabled = true;
+            var mechBlocked = _mechanicsConflictGuard?.EnforceAutoDisableIfBlocked(_configuration) == true;
+            if (mechBlocked)
+            {
+                _mechanicsCoordinator?.DeactivateIfConflictBlocked();
+                HostChatFormatter.PrintError(
+                    _chatGui,
+                    _localization.Translate("command.trust_mechanics_blocked_by_plugin", _mechanicsConflictGuard!.ConflictingPluginName)); // 检测到已启用冲突插件 {0}，不允许开启机制避险，已自动关闭。
+            }
+            else
+            {
+                mechSettings.Enabled = true;
+            }
+
             if (_dutyFlowService is not null)
                 _dutyFlowService.StartCycle();
             else
                 flowSettings.Enabled = true;
 
             _configuration.Save(_pluginInterface);
-            HostChatFormatter.Print(_chatGui, _localization.Translate("command.trust_enabled")); // 副本流程与自动避险：已开启
+            if (!mechBlocked)
+                HostChatFormatter.Print(_chatGui, _localization.Translate("command.trust_enabled")); // 副本流程与自动避险：已开启
             return;
         }
 
@@ -316,6 +332,15 @@ internal sealed class HostCommandService : IDisposable
             else
             {
                 PrintTrustUsage();
+                return;
+            }
+
+            if (nextRadar && _mechanicsConflictGuard?.EnforceAutoDisableIfBlocked(_configuration) == true)
+            {
+                _mechanicsCoordinator?.DeactivateIfConflictBlocked();
+                HostChatFormatter.PrintError(
+                    _chatGui,
+                    _localization.Translate("command.trust_mechanics_blocked_by_plugin", _mechanicsConflictGuard!.ConflictingPluginName)); // 检测到已启用冲突插件 {0}，不允许开启机制避险，已自动关闭。
                 return;
             }
 
@@ -491,7 +516,7 @@ internal sealed class HostCommandService : IDisposable
         string? canonicalGlobal = globalArg.ToLowerInvariant() switch
         {
             "game8" => MechanicsSettings.StrategyProfileGame8,
-            "moogle" => MechanicsSettings.StrategyProfileMoogle,
+            "moogle" or "cn_moogle" or "cn-moogle" => MechanicsSettings.StrategyProfileMoogle,
             "wildunified" or "wild" => MechanicsSettings.StrategyProfileWildUnified,
             "napf" or "na" => MechanicsSettings.StrategyProfileNaPf,
             _ => null
@@ -655,7 +680,7 @@ internal sealed class HostCommandService : IDisposable
                 return;
             }
 
-            if (TryParsePriority(mode, out var priority))
+            if (TargetSelectorPriorityExtensions.TryParse(mode, out var priority))
             {
                 SetTargetPriority(settings, priority);
                 return;
@@ -703,36 +728,6 @@ internal sealed class HostCommandService : IDisposable
 
     private void PrintTargetUsage() =>
         HostChatFormatter.Print(_chatGui, _localization.Translate("command.target_usage")); // 目标选择器命令用法提示
-
-    private static bool TryParsePriority(string token, out TargetSelectorPriority priority)
-    {
-        var normalized = token
-            .Replace("_", string.Empty, StringComparison.Ordinal)
-            .Replace("-", string.Empty, StringComparison.Ordinal)
-            .ToLowerInvariant();
-        switch (normalized)
-        {
-            case "nearest":
-            case "near":
-                priority = TargetSelectorPriority.Nearest;
-                return true;
-            case "highestmaxhp":
-                priority = TargetSelectorPriority.HighestMaxHp;
-                return true;
-            case "lowestmaxhp":
-                priority = TargetSelectorPriority.LowestMaxHp;
-                return true;
-            case "highestcurrenthp":
-                priority = TargetSelectorPriority.HighestCurrentHp;
-                return true;
-            case "lowestcurrenthp":
-                priority = TargetSelectorPriority.LowestCurrentHp;
-                return true;
-            default:
-                priority = default;
-                return false;
-        }
-    }
 
     public void Dispose()
     {

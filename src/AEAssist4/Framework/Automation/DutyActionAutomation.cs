@@ -1,3 +1,4 @@
+using AEAssist4.Actions;
 using AEAssist4.CombatRoutine;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Config;
@@ -38,7 +39,7 @@ internal sealed class DutyActionAutomation(Configuration configuration, IMemApiA
         if (OccultCrescentActionRules.InOccultCrescent(frame.Header.TerritoryId)
             && configuration.DutyActions is { AutoUseOccultCrescentActions: true } settings)
             foreach (var action in OccultCrescentCatalog.Actions.Values)
-                if (action.Mitigation != PhantomMitigation.None && settings.IsActionEnabled(action.Id))
+                if (action.Mitigation != PhantomMitigation.None && settings.IsActionEnabled(action.Id, action.OptInOnly))
                     return true;
         return _variantDungeon.IsMitigationEnabled();
     }
@@ -65,7 +66,9 @@ internal sealed class DutyActionAutomation(Configuration configuration, IMemApiA
         for (var index = 0; index < PhantomActionSlots.Count; index++)
         {
             var id = active[index];
-            if (!settings.IsActionEnabled(id) || !OccultCrescentCatalog.Actions.TryGetValue(id, out var rule)
+            if (!OccultCrescentCatalog.Actions.TryGetValue(id, out var rule)
+                || !settings.IsActionEnabled(id, rule.OptInOnly)
+                || rule.IsRisky
                 || (rule.TargetsDead && !configuration.CombatRoutine.AutoRaise)
                 || (rule.IsGcd ? !gcdOpen : !ogcdOpen) || pending(id)
                 || _retryAt.TryGetValue(id, out var retryAt) && frame.Header.SampledAtMs < retryAt)
@@ -145,9 +148,19 @@ internal sealed class DutyActionAutomation(Configuration configuration, IMemApiA
         if (target.Kind != ResolvedActionTargetKind.ObjectId
             || !source.TryReadLiveEntity(target.ObjectId, out var live) || live.IsTargetable != true
             || live.IsDead != rule.TargetsDead || live.DataId != target.FrozenDataId
-            || rule.TargetsDead && !ActionTargetResolver.AllowsRaiseTarget(frame, live, configuration.CombatRoutine.EffectiveRaiseScope))
+            || TargetsInvincibleEnemy(frame, live) && OccultCrescentActionRules.RequiresDamageableEnemy(frame, rule, settings)
+            || rule.TargetsDead && !ActionTargetResolver.AllowsRaiseTarget(frame, live, configuration.CombatRoutine.EffectiveRaiseScope)
+            || rule.TargetsDead && FrameworkRaiseDecision.HasPendingRaiseStatus(frame, live.ObjectId))
             return ErrorCode.TargetUnavailable;
         return CanSubmit(rule, target) ? ErrorCode.None : ErrorCode.ActionUnavailable;
+    }
+
+    // Native live reads do not include the frame's status projection. Self-cast attacks use the current enemy.
+    internal static bool TargetsInvincibleEnemy(in CombatFrame frame, in EntitySnapshot live)
+    {
+        var id = live.ObjectId == frame.Player.ObjectId ? frame.CurrentTarget.ObjectId : live.ObjectId;
+        return live.IsInvincible || id is { } targetId
+            && TargetSelection.TryFindEntity(frame, targetId, out var target) && target.IsInvincible;
     }
 
     private bool CanSubmit(PhantomAction rule, in ResolvedActionTarget target) =>

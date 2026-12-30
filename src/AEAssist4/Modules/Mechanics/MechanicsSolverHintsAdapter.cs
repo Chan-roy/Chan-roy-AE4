@@ -34,6 +34,9 @@ public readonly struct MechanicsSolverHintsContext
     /// <summary>Tank buster warning lead time in milliseconds.</summary>
     public long TankBusterLeadMs { get; init; }
 
+    /// <summary>距离下次必然命中本地玩家的个人/分摊/点名伤害判定的剩余秒数（无提示时为 null）。</summary>
+    public float? NextPersonalDamageInSec { get; init; }
+
     /// <summary>Bitmask of party slots requiring Esuna/cleanse.</summary>
     public byte ShouldCleanseMask { get; init; }
 
@@ -88,6 +91,9 @@ public readonly struct MechanicsSolverHintsContext
     /// <summary>Whether to suppress actions that force facing the target (gaze).</summary>
     public bool SuppressTargetFacingActions { get; init; }
 
+    /// <summary>本帧有效方向约束快照（多眼/反向/薄冰/强制移动/显式锁向/格挡/全局禁向）；无来源时为 null。</summary>
+    public FacingConstraintSnapshot? FacingGate { get; init; }
+
     /// <summary>Imminent special mode (pyretic, no-movement, freezing).</summary>
     public WorldSpecialMode ImminentSpecialMode { get; init; }
 
@@ -112,6 +118,8 @@ public readonly struct MechanicsSolverHintsContext
     /// <summary>Whether the recommended teleport target landing is safe.</summary>
     public bool IsTeleportLandingSafe { get; init; }
 
+    internal bool IsAutoStackApproach { get; init; }
+
     /// <summary>Whether an active player station anchor center is known.</summary>
     public bool HasActiveStationAnchor { get; init; }
 
@@ -132,6 +140,8 @@ public readonly struct MechanicsSolverHintsContext
 
     /// <summary>当前脚下站位未来安全停留时长（毫秒；0 表示未计算，-1 表示当前已不安全）。</summary>
     public int ExpectedSafeDwellAtCurrentMs { get; init; }
+
+    internal bool IsCurrentDwellLimitedByUnknownFloor { get; init; }
 
     /// <summary>目标点（活跃黑魔纹圆心或求解目标点）未来安全停留时长（毫秒；0 表示未计算，-1 表示当前已不安全）。</summary>
     public int ExpectedSafeDwellAtTargetMs { get; init; }
@@ -154,6 +164,12 @@ public readonly struct MechanicsSolverHintsContext
     /// <summary>External prior mean instant GCD demand.</summary>
     public float ExpectedInstantDemandMeanGcds { get; init; }
 
+    /// <summary>
+    /// External prior 共同可证视界（毫秒；0 表示未知/未声明，不得当作零覆盖或无限覆盖）。
+    /// 与求解器分支视界同时存在时按共同覆盖取较早者；任一方未知则合并结果为 0。
+    /// </summary>
+    public int StochasticWindowHorizonMs { get; init; }
+
     /// <summary>Milliseconds until the next untargetable/downtime window (-1 if unknown/none).</summary>
     public int NextUntargetableInMs { get; init; } = -1;
 
@@ -168,6 +184,9 @@ public readonly struct MechanicsSolverHintsContext
 
     /// <summary>Whether movement is driven solely by add range rather than a lethal mechanic.</summary>
     public bool IsMoveToAddOnly { get; init; }
+
+    /// <summary>本帧近战身位可行性与全局真北规划器输出的统一反馈（默认 IsAvailable=false 安全降级）。</summary>
+    public MeleePositionalFeedback MeleePositional { get; init; }
 
     /// <summary>Creates a context with default lead windows.</summary>
     public static MechanicsSolverHintsContext Create(long sampledAtMs, bool isMovingToSafety = false) => new()
@@ -223,13 +242,74 @@ public static class MechanicsSolverHintsAdapter
             maxCastTimeMs = null;
         }
 
+        // 若脚下站位已不安全且无显式移动死线，或将在 4.0s 内被当前/前瞻危险覆盖（例如 L0Stay 尚无需移动但短时后必移），
+        // 收紧 MaxCastTimeMs 以防近战短读条（居合术/奥义斩浪/团契 1.3s）与忍者天地人（3.2s 定身）刚起手即被强制打断。
+        var terrainOnlyCastLimit = false;
+        if (!result.MustInterruptCast)
+        {
+            if (context.ExpectedSafeDwellAtCurrentMs < 0 && !maxCastTimeMs.HasValue)
+            {
+                maxCastTimeMs = 0L;
+                terrainOnlyCastLimit = context.IsCurrentDwellLimitedByUnknownFloor
+                    && !result.NeedsMove && !result.PlanNeedsMove && !context.IsMovingToSafety
+                    && float.IsPositiveInfinity(result.TimeUntilMandatoryMoveSec)
+                    && float.IsPositiveInfinity(result.EarliestThreatSec);
+            }
+            else if (context.ExpectedSafeDwellAtCurrentMs is > 0 and <= 4_000)
+                maxCastTimeMs = MinNullable(maxCastTimeMs, context.ExpectedSafeDwellAtCurrentMs);
+        }
+
+        var freezingMode = context.ImminentSpecialMode == WorldSpecialMode.Freezing;
         var forceCancelCast = result.MustInterruptCast;
         var immediateMoveRequired = result.NeedsMove
             && float.IsFinite(result.TimeUntilMandatoryMoveSec)
             && result.TimeUntilMandatoryMoveSec <= ImmediateMoveHoldThresholdSec;
-        var holdCasts = context.IsTurretMode
-            ? (result.Regime is CasterMovementRegime.PlannedInstant or CasterMovementRegime.EmergencyBreak || forceCancelCast)
-            : (context.IsMovingToSafety || forceCancelCast || immediateMoveRequired);
+        var subDeadbandStationary = !context.IsMovingToSafety
+            && !result.MovePermittedNow
+            && result.RequiredMoveDistanceYalms <= 0.35f;
+        var holdCasts = freezingMode
+            || (context.IsTurretMode
+                ? ((result.Regime == CasterMovementRegime.PlannedInstant && !subDeadbandStationary)
+                    || result.Regime == CasterMovementRegime.EmergencyBreak
+                    || forceCancelCast)
+                : (context.IsMovingToSafety || forceCancelCast || immediateMoveRequired));
+
+        if (freezingMode)
+        {
+            // 冻结/保持移动仅阻止硬读条与定身引导，绝不触发全面停手（SuppressActions）。
+            maxCastTimeMs = 0L;
+            terrainOnlyCastLimit = false;
+        }
+
+        // 同源当前运动约束：纯驻留、安全停留、逃生与旧保守上限统一由 MotionConstraintBudget 计算；
+        // 求解器净 slack 已是扣除行程/必等/退出余量的结果，直接作为净余量输入，绝不重复扣除；
+        // 若由静态 SafeDwellHereMs 主导（无净截止或比净截止更紧），则扣除估算撤离行程耗时。
+        var netDeadlineMs = ResolveMotionConstraintDeadlineMs(in result, in context);
+        var adjustedSafeDwellMs = AdjustSafeDwellForEvacuationTravel(context.ExpectedSafeDwellAtCurrentMs, in result, in context, netDeadlineMs);
+        if (!result.MustInterruptCast)
+        {
+            if (adjustedSafeDwellMs < 0 && context.ExpectedSafeDwellAtCurrentMs > 0)
+                maxCastTimeMs = 0L;
+            else if (adjustedSafeDwellMs is > 0 and <= 4_000)
+                maxCastTimeMs = MinNullable(maxCastTimeMs, adjustedSafeDwellMs);
+        }
+
+        var constraintContext = new MotionConstraintContext
+        {
+            SampledAtMs = context.SampledAtMs,
+            DeadlineAtMs = netDeadlineMs,
+            DeadlineIsNetSlack = netDeadlineMs.HasValue,
+            SafeDwellHereMs = adjustedSafeDwellMs,
+            TriggeredEscape = result.MustInterruptCast || result.Regime == CasterMovementRegime.EmergencyBreak,
+            NoSolution = result.Tier == SolveTier.Unavoidable,
+            Unreachable = result.Tier == SolveTier.Unavoidable,
+            IsIndefiniteSoftPreference = !float.IsFinite(result.TimeUntilMandatoryMoveSec),
+            ActionLocked = context.SuppressActions,
+            HoldCasts = holdCasts,
+            LegacyMaxCastTimeMs = maxCastTimeMs
+        };
+        var motionConstraints = MotionConstraintBudget.Compute(in constraintContext);
+        var maxStationaryMs = motionConstraints.MaxStationaryMs;
 
         long? knockbackAtMs = null;
         if (context.AntiKnockbackPlan != AntiKnockbackPlanMode.PlanBIntentionalPosition)
@@ -250,13 +330,16 @@ public static class MechanicsSolverHintsAdapter
         var nextDispelInMs = ToRelativeMs(context.NextDispelInSec);
         var nextHealCheckInMs = ToRelativeMs(context.NextHealCheckInSec);
         var nextMitigationInMs = ToRelativeMs(context.NextMitigationInSec);
+        var nextRaidwideInMs = ToRelativeMs(context.NextRaidwideInSec);
+        var nextTankBusterInMs = ToRelativeMs(context.NextTankBusterInSec);
+        var nextPersonalDamageInMs = ToRelativeMs(context.NextPersonalDamageInSec);
         var directionalParryActive = nextDirectionalParryInMs is >= 0;
 
         var isPositionSafe = context.CurrentPositionSafeOverride
-            ?? (!result.NeedsMove && result.Tier != SolveTier.Unavoidable);
+            ?? ((context.IsMoveToAddOnly || !result.NeedsMove) && result.Tier != SolveTier.Unavoidable);
         var noMoveMode = context.ImminentSpecialMode == WorldSpecialMode.NoMovement;
         var suppressActions = context.SuppressActions
-            || context.ImminentSpecialMode is WorldSpecialMode.Pyretic or WorldSpecialMode.Freezing;
+            || context.ImminentSpecialMode == WorldSpecialMode.Pyretic;
         var suppressTargetFacingActions = context.SuppressTargetFacingActions
             || (directionalParryActive && context.IsPlayerInDirectionalParryArc);
 
@@ -287,6 +370,7 @@ public static class MechanicsSolverHintsAdapter
         var stochCvarGcds = 0f;
         var stochDwellProb = 0f;
         var stochMeanGcds = 0f;
+        var stochHorizonMs = 0;
         if (hasStochastic)
         {
             mobilityFlags |= CasterMobilityFlags.HasStochasticPrior;
@@ -298,6 +382,10 @@ public static class MechanicsSolverHintsAdapter
                 stochCvarGcds = MathF.Max(result.StochasticMoveDemandCvarGcds, context.StochasticMoveDemandCvarGcds);
                 stochDwellProb = MathF.Min(result.StochasticStationDwellProb, context.StochasticStationDwellProb);
                 stochMeanGcds = MathF.Max(result.ExpectedInstantDemandMeanGcds, context.ExpectedInstantDemandMeanGcds);
+                // 共同覆盖取交集：只有双方都声明了真实窗口才取较早者；任一方未知（0/负）则结果未知。
+                stochHorizonMs = result.StochasticWindowHorizonMs > 0 && context.StochasticWindowHorizonMs > 0
+                    ? Math.Min(result.StochasticWindowHorizonMs, context.StochasticWindowHorizonMs)
+                    : 0;
             }
             else if (result.HasStochasticPrior)
             {
@@ -306,6 +394,7 @@ public static class MechanicsSolverHintsAdapter
                 stochCvarGcds = result.StochasticMoveDemandCvarGcds;
                 stochDwellProb = result.StochasticStationDwellProb;
                 stochMeanGcds = result.ExpectedInstantDemandMeanGcds;
+                stochHorizonMs = result.StochasticWindowHorizonMs > 0 ? result.StochasticWindowHorizonMs : 0;
             }
             else
             {
@@ -314,6 +403,7 @@ public static class MechanicsSolverHintsAdapter
                 stochCvarGcds = context.StochasticMoveDemandCvarGcds;
                 stochDwellProb = context.StochasticStationDwellProb;
                 stochMeanGcds = context.ExpectedInstantDemandMeanGcds;
+                stochHorizonMs = context.StochasticWindowHorizonMs > 0 ? context.StochasticWindowHorizonMs : 0;
             }
         }
 
@@ -337,6 +427,7 @@ public static class MechanicsSolverHintsAdapter
             StochasticStationDwellProb = stochDwellProb,
             ExpectedInstantDemandMeanGcds = stochMeanGcds,
             StochasticMoveDistanceP95Yalms = stochDistP95,
+            StochasticWindowHorizonMs = stochHorizonMs,
             TimeUntilMandatoryMoveMs = mandatoryMoveMs,
             RequiredMoveDurationMs = moveDurationMs,
             ExpectedSafeDwellAtCurrentMs = context.ExpectedSafeDwellAtCurrentMs,
@@ -363,6 +454,7 @@ public static class MechanicsSolverHintsAdapter
         {
             IsAvailable = true,
             MaxCastTimeMs = maxCastTimeMs,
+            MaxStationaryMs = maxStationaryMs,
             NextDowntimeInMs = context.NextUntargetableInMs >= 0 ? context.NextUntargetableInMs : null,
             NextDowntimeEndInMs = context.NextUntargetableInMs >= 0 && context.NextUntargetableDurationMs > 0
                 ? (long)context.NextUntargetableInMs + context.NextUntargetableDurationMs
@@ -373,6 +465,9 @@ public static class MechanicsSolverHintsAdapter
             NextDispelInMs = nextDispelInMs,
             NextHealCheckInMs = nextHealCheckInMs,
             NextMitigationInMs = nextMitigationInMs,
+            NextRaidwideInMs = nextRaidwideInMs,
+            NextTankBusterInMs = nextTankBusterInMs,
+            NextPersonalDamageInMs = nextPersonalDamageInMs,
             HealCheckPlayersMask = context.HealCheckPlayersMask,
             ImminentSpecialMode = context.ImminentSpecialMode,
             ForbiddenDirectionsActive = context.ForbiddenDirectionsActive,
@@ -382,6 +477,7 @@ public static class MechanicsSolverHintsAdapter
             IsFixedDashSafe = noMoveMode ? false : context.IsFixedDashSafe,
             IsBackdashSafe = noMoveMode ? false : context.IsBackdashSafe,
             CasterMobility = casterMobility,
+            MeleePositional = context.MeleePositional,
             MovementPlan = movementPlan,
             MovementDirections = movementDirections,
             AntiKnockbackPlan = context.AntiKnockbackPlan
@@ -400,7 +496,11 @@ public static class MechanicsSolverHintsAdapter
             ShouldCleanseMask: context.ShouldCleanseMask,
             TankBusterPlayersMask: context.TankBusterPlayersMask,
             HasActiveModule: context.HasActiveModule,
-            IsExclusive: true);
+            IsExclusive: true,
+            FacingGate: context.FacingGate)
+        {
+            IsTerrainOnlyCastLimit = terrainOnlyCastLimit
+        };
     }
 
     private static MovementPlanIntent BuildMovementPlan(
@@ -428,6 +528,8 @@ public static class MechanicsSolverHintsAdapter
         var intentFlags = MovementIntentFlags.IsAvailable;
         if (hasStochastic)
             intentFlags |= MovementIntentFlags.HasStochasticBranches;
+        if (context.IsAutoStackApproach)
+            intentFlags |= MovementIntentFlags.IsAutoStackApproach;
 
         Span<MovementSegment> segments = stackalloc MovementSegment[MovementPlanIntent.MaxSegments];
         Span<float> dirRadians = stackalloc float[MovementPlanIntent.MaxSegments];
@@ -770,6 +872,54 @@ public static class MechanicsSolverHintsAdapter
             return null;
 
         return (long)MathF.Floor(sec * 1000f);
+    }
+
+    // 静态安全停留时间未扣除撤离行程耗时：当无净截止时刻或静态停留比净截止更紧且存在明确撤离距离时，
+    // 减去估算撤离耗时（不足时返回 -1 表示已不安全，绝不返回 0 以免被当成未知）。
+    private static int AdjustSafeDwellForEvacuationTravel(
+        int safeDwellMs,
+        in SolverResult result,
+        in MechanicsSolverHintsContext context,
+        long? netDeadlineMs)
+    {
+        if (safeDwellMs <= 0 || (!result.NeedsMove && !result.PlanNeedsMove))
+            return safeDwellMs;
+
+        var dwellIsBinding = !netDeadlineMs.HasValue
+            || safeDwellMs < (netDeadlineMs.Value - context.SampledAtMs);
+        if (!dwellIsBinding)
+            return safeDwellMs;
+
+        var evacDist = MathF.Max(
+            float.IsFinite(result.PathLengthYalms) ? MathF.Max(0f, result.PathLengthYalms) : 0f,
+            float.IsFinite(result.RequiredMoveDistanceYalms) ? MathF.Max(0f, result.RequiredMoveDistanceYalms) : 0f);
+        if (evacDist <= 0f)
+            return safeDwellMs;
+
+        var speed = float.IsFinite(context.EffectiveMoveSpeedYalmsPerSec) && context.EffectiveMoveSpeedYalmsPerSec > 0.1f
+            ? context.EffectiveMoveSpeedYalmsPerSec
+            : 6.0f;
+        var evacTravelMs = (long)MathF.Ceiling((evacDist / speed) * 1000f);
+        if (evacTravelMs >= safeDwellMs)
+            return -1;
+
+        return (int)(safeDwellMs - evacTravelMs);
+    }
+
+    // 求解器净 slack 已扣除行程、必等与退出余量；优先把净余量折算为绝对时刻并标记 DeadlineIsNetSlack，
+    // 避免适配层再扣一次路径/退出预算。缺少 net slack 时退回旧 TimeUntilMandatoryMoveSec 保守时刻。
+    private static long? ResolveMotionConstraintDeadlineMs(in SolverResult result, in MechanicsSolverHintsContext context)
+    {
+        if (!float.IsFinite(result.TimeUntilMandatoryMoveSec))
+            return null;
+
+        if (float.IsFinite(result.SlackToDeadlineSec))
+            return context.SampledAtMs + (long)MathF.Floor(result.SlackToDeadlineSec * 1000f);
+
+        var relativeMs = result.TimeUntilMandatoryMoveSec <= 0f
+            ? 0L
+            : (long)MathF.Floor(result.TimeUntilMandatoryMoveSec * 1000f);
+        return context.SampledAtMs + relativeMs;
     }
 
     private static long? MinNullable(long? left, long? right) => (left, right) switch

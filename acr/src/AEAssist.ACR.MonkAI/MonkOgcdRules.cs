@@ -16,6 +16,7 @@ internal static class MonkOgcdRules
         new("mnk.ogcd.brotherhood", OgcdBrotherhood),
         new("mnk.ogcd.riddle-of-fire", OgcdRiddleOfFire),
         new("mnk.ogcd.chakra-overcap", OgcdChakraOvercap),
+        new("mnk.ogcd.true-north-early", OgcdEarlyTrueNorth),
         new("mnk.ogcd.potion", OgcdPotion),
         new("mnk.ogcd.perfect-balance", OgcdPerfectBalance),
         new("mnk.ogcd.true-north", OgcdTrueNorth),
@@ -29,6 +30,10 @@ internal static class MonkOgcdRules
         PriorityPhase<MonkOgcdContext>.Rule(
             "mnk.ogcd.personal-defense",
             OgcdPersonalDefense),
+        PriorityPhase<MonkOgcdContext>.Rule(
+            "mnk.ogcd.true-north-approach",
+            OgcdApproachTrueNorth,
+            guard: static (in MonkOgcdContext ctx) => !ctx.HasUptime && !ctx.IsDowntimeQueueBlocked),
         PriorityPhase<MonkOgcdContext>.Rule(
             "mnk.ogcd.howling-fist-ranged",
             OgcdHowlingFistRanged,
@@ -93,20 +98,12 @@ internal static class MonkOgcdRules
     // 1b. 离开近战且无 5 码范围命中时：满足直线群攻收益、开启自动斗气且停滞达到防抖窗、高斗气防溢出或终战/停手倾泻时，以空闲能力技释放空鸣拳/万象斗气圈。
     private static ResolverResult OgcdHowlingFistRanged(in MonkOgcdContext ctx)
     {
-        var rofUrgentRanged = ctx.RofActive && MonkPolicy.Remaining(ctx.Frame, RiddleOfFireStatus) <= 2_000;
-        var bhUrgentRanged = ctx.BrotherhoodActive && MonkPolicy.Remaining(ctx.Frame, BrotherhoodStatus) <= 2_000;
         if (!ctx.Frame.AoeDisabled
             && ctx.Level >= HowlingFistLevel
             && ctx.Gauge.Chakra >= ChakraCost
             && !MonkPolicy.IsChakraSpenderOnDebounce(ctx.Frame)
             && !ctx.YieldChakraForBurst
-            && (ctx.ChakraLineHits * ctx.AoePotency > ctx.SinglePotency
-                || ctx.RangedChakraStallMs >= MonkPolicy.RangedChakraStallDebounceMs
-                || rofUrgentRanged
-                || bhUrgentRanged
-                || ctx.Gauge.Chakra >= MonkPolicy.ChakraHardOvercapThreshold
-                || ctx.FightEnding
-                || ctx.DowntimeSoon)
+            && CanUseOutOfMeleeHowlingFist(in ctx)
             && MonkPolicy.ReadyOnTarget(ctx.Frame, HowlingFist, ctx.Target, ctx.Distance is <= EnlightenmentLineLength))
         {
             var ogcd = IntentBuild.Ogcd(HowlingFist.Key, target: ctx.Hostile);
@@ -114,6 +111,27 @@ internal static class MonkOgcdRules
         }
 
         return ResolverResult.NoDecision;
+    }
+
+    private static bool CanUseOutOfMeleeHowlingFist(in MonkOgcdContext ctx)
+    {
+        if (ctx.ChakraLineHits * ctx.AoePotency > ctx.SinglePotency)
+            return true;
+
+        if (ctx.ApproachingMeleeSoon && !ctx.FightEnding)
+            return false;
+
+        if (ctx.ChakraLineHits >= 2)
+            return true;
+
+        var rofUrgentRanged = ctx.RofActive && MonkPolicy.Remaining(ctx.Frame, RiddleOfFireStatus) <= 2_000;
+        var bhUrgentRanged = ctx.BrotherhoodActive && MonkPolicy.Remaining(ctx.Frame, BrotherhoodStatus) <= 2_000;
+        return ctx.RangedChakraStallMs >= MonkPolicy.RangedChakraStallDebounceMs
+            || rofUrgentRanged
+            || bhUrgentRanged
+            || ctx.Gauge.Chakra >= MonkPolicy.ChakraHardOvercapThreshold
+            || ctx.FightEnding
+            || ctx.DowntimeSoon;
     }
 
     // 2a. 义结金兰（对齐开场团辅窗）
@@ -127,7 +145,6 @@ internal static class MonkOgcdRules
             && ctx.Level >= BrotherhoodLevel
             && ctx.OpenerSettled
             && !ctx.WaitForExpectedSupport
-            && !PartyBuffOverlapQuery.HasOtherPartyMemberBuff(ctx.Frame, BrotherhoodStatus)
             && ctx.FightRemainingMs > 5L * ctx.GcdMs
             && ctx.DowntimeInMs > 5L * ctx.GcdMs
             && MonkPolicy.Ready(ctx.Frame, Brotherhood))
@@ -231,9 +248,11 @@ internal static class MonkOgcdRules
 
     private static ResolverResult PickChakraSpender(in MonkOgcdContext ctx)
     {
+        var allowHowlingFist = ctx.ChakraLineHits * ctx.AoePotency > ctx.SinglePotency
+            || (!ctx.MeleeReachable && CanUseOutOfMeleeHowlingFist(in ctx));
         if (ctx.Level >= HowlingFistLevel
             && !ctx.Frame.AoeDisabled
-            && (!ctx.MeleeReachable || ctx.ChakraLineHits * ctx.AoePotency > ctx.SinglePotency)
+            && allowHowlingFist
             && MonkPolicy.ReadyOnTarget(ctx.Frame, HowlingFist, ctx.Target, ctx.Distance is <= EnlightenmentLineLength))
         {
             return IntentBuild.Ogcd(HowlingFist.Key, target: ctx.Hostile);
@@ -329,6 +348,7 @@ internal static class MonkOgcdRules
                 ? ctx.RofCd <= preBurstLeadMs
                 : ctx.RofCd == 0);
         var pbAllowedInTrash = !ctx.BossNearlyDead
+            && !(ctx.IsDyingNonBossTarget && !nearCap && !ctx.FightEnding)
             && (!ctx.TrashSave
                 || (!ctx.Pack.IsDyingPack()
                     && ((pbState?.MaximumCharges ?? 1) < 2 || nearCap)));
@@ -338,23 +358,51 @@ internal static class MonkOgcdRules
         return ResolverResult.NoDecision;
     }
 
-    // 7. 可选自动真北（目标非全向、下一发真实 GCD 需要背/侧身位，且末段插槽玩家仍未站对身位时开启）
-    private static ResolverResult OgcdTrueNorth(in MonkOgcdContext ctx)
+    // 1a. 脱离近战但在 8 码趋近范围或规划器下发指令时允许提前穿插自身增益真北（不受 HasUptime 阶段门控阻断）。
+    private static ResolverResult OgcdApproachTrueNorth(in MonkOgcdContext ctx) =>
+        ctx.Target is { } target ? EvaluateTrueNorthCore(in ctx, in target) : ResolverResult.NoDecision;
+
+    // 3a. 爆发拥挤提前真北：仅当宿主全局真北规划器确认身位锁窗并下发 EarlyWeaveNow 时抢先穿插。
+    private static ResolverResult OgcdEarlyTrueNorth(in MonkOgcdContext ctx)
     {
-        if (ctx.MeleeReachable
-            && ctx.Target is { } target
-            && ctx.Level >= TrueNorthLevel
-            && MeleePositionalQuery.CanWeaveTrueNorth(
-                ctx.Frame,
-                in TrueNorth,
-                in target,
-                debounceMs: MonkPolicy.TrueNorthDebounceMs,
-                downtimeInMs: ctx.DowntimeInMs)
-            && ctx.Policy.ForecastGcd(ctx.Frame, ctx.Context, GcdEvalMode.ForecastConstrained, out _) is { Outcome: ResolverOutcome.Execute, Intent.Kind: ActionKind.Gcd } nextGcd
-            && MeleePositionalQuery.NeedsTrueNorth(
-                ctx.Frame,
-                in target,
-                MeleePositionalQuery.FromPredictedGcd(ctx.Frame, TrueNorthStatus, in nextGcd)))
+        if (ctx.Target is not { } target
+            || !MeleePositionalQuery.IsEarlyWeaveTrueNorthRequested(ctx.Frame, in target, ctx.Frame.WorldHints.MeleePositional))
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        return EvaluateTrueNorthCore(in ctx, in target);
+    }
+
+    // 7. 可选自动真北（遵循宿主全局真北指令，无反馈时回退末段插槽几何判定）
+    private static ResolverResult OgcdTrueNorth(in MonkOgcdContext ctx) =>
+        ctx.Target is { } target ? EvaluateTrueNorthCore(in ctx, in target) : ResolverResult.NoDecision;
+
+    private static ResolverResult EvaluateTrueNorthCore(in MonkOgcdContext ctx, in EntitySnapshot target)
+    {
+        if (ctx.Level < TrueNorthLevel)
+            return ResolverResult.NoDecision;
+
+        var feedback = ctx.Frame.WorldHints.MeleePositional;
+        if (!MeleePositionalQuery.CanWeaveSelfBuffTrueNorthInRange(
+            ctx.MeleeReachable,
+            ctx.Distance,
+            ctx.ApproachingMeleeSoon,
+            in feedback,
+            target.ObjectId))
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        var plan = ctx.Policy.EvaluatePositionalPlan(ctx.Frame, ctx.Context);
+        if (MeleePositionalQuery.ShouldWeaveTrueNorth(
+            ctx.Frame,
+            in TrueNorth,
+            in target,
+            in plan,
+            in feedback,
+            downtimeInMs: ctx.DowntimeInMs,
+            debounceMs: MonkPolicy.TrueNorthDebounceMs))
         {
             return MonkPolicy.SelfOgcd(TrueNorth);
         }

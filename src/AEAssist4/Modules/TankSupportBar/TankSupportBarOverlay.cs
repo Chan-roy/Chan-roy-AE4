@@ -20,7 +20,7 @@ namespace AEAssist4.TankSupportBar;
 
 // 四坦统一的支援减热键栏：宿主级独立浮层，只负责绘制、命中与配置读写。
 [Service(typeof(IUiOverlayRenderer))]
-public sealed class TankSupportBarOverlay : IUiOverlayRenderer
+public sealed class TankSupportBarOverlay : IUiOverlayRenderer, IDisposable
 {
     private const string WindowName = "###ae-tank-support-bar";
     private const float PanelPadding = 8f;
@@ -37,11 +37,15 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
     private readonly Configuration _configuration;
     private readonly TankSupportBarService _bar;
     private readonly IMemApiIcon _icons;
+    private readonly IMemApiAura _aura;
+    private readonly IMemApiDuty _duty;
+    private readonly HudEditModeService _hudEditMode;
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly HotkeyIconSkin _skin;
     private readonly Action _contextMenuAction;
 
     private bool _geometryInitialized;
+    private Vector2 _dragStart;
     private float? _lastX;
     private float? _lastY;
 
@@ -49,14 +53,35 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
         Configuration configuration,
         TankSupportBarService bar,
         IMemApiIcon icons,
-        IDalamudPluginInterface pluginInterface)
+        IDalamudPluginInterface pluginInterface,
+        IMemApiAura aura,
+        IMemApiDuty duty,
+        HudEditModeService hudEditMode)
     {
         _configuration = configuration;
         _bar = bar;
         _icons = icons;
+        _aura = aura;
+        _duty = duty;
+        _hudEditMode = hudEditMode;
         _pluginInterface = pluginInterface;
         _skin = new HotkeyIconSkin(icons);
         _contextMenuAction = DrawContextMenuCore;
+        _hudEditMode.ResetAllRequested += ResetPosition;
+    }
+
+    public void Dispose() => _hudEditMode.ResetAllRequested -= ResetPosition;
+
+    private void ResetPosition()
+    {
+        _geometryInitialized = false;
+        var settings = _configuration.TankSupportBar;
+        if (settings.X is null && settings.Y is null)
+            return;
+
+        settings.X = null;
+        settings.Y = null;
+        _configuration.Save(_pluginInterface);
     }
 
     public void Draw()
@@ -67,6 +92,11 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
             _geometryInitialized = false;
             return;
         }
+
+        if (!_configuration.OverlayVisibility.TankSupportBar.Allows(
+                _aura.IsInCombat(), _duty.IsInDutyCondition(), _hudEditMode.IsActive,
+                _configuration.OverlayVisibility.HideDuringQuestEvent && _aura.IsInQuestEventOrCutscene()))
+            return;
 
         var scale = ImGuiHelpers.GlobalScale;
         var iconSize = float.IsFinite(settings.IconSize)
@@ -94,8 +124,9 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
             _lastY = settings.Y;
         }
 
+        var editing = !settings.Locked || _hudEditMode.IsActive;
         var flags = IslandPanel.WindowFlags | ImGuiWindowFlags.NoFocusOnAppearing;
-        if (settings.Locked)
+        if (!editing)
             flags |= ImGuiWindowFlags.NoMove;
 
         var accent = UiColors.Accent();
@@ -105,33 +136,46 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
         if (!window.Visible)
             return;
 
-        var editing = !settings.Locked;
         var outline = UiAnim.Toggle(ImGui.GetID("##ts-outline"), editing, UiAnim.StateSeconds);
         using (IslandPanel.Begin(panel with { Outline = outline > 0f ? accent with { W = outline } : null }))
         {
             var contentOrigin = ImGui.GetCursorPos();
-            DrawHeader(selection, contentWidth, headerCell, scale);
+            var actionSnapshot = _bar.CaptureActionSnapshot(selection);
+            var actionIcon = ResolveIcon(actionSnapshot.ActionId);
+            DrawHeader(selection, contentWidth, headerCell, scale, actionSnapshot.Mode, actionIcon);
             ImGui.SetCursorPos(new Vector2(contentOrigin.X, contentOrigin.Y + headerCell.Y + 4f * scale));
             DrawDivider(contentWidth, scale);
             var rowsTop = contentOrigin.Y + headerCell.Y + 4f * scale + MathF.Max(1f, scale) + 4f * scale;
             var rowStep = cell.Y + SlotVerticalGap * scale;
-            var actionName = _bar.ResolveActionName(selection.Mode);
             for (byte slot = TankSupportBarSettings.FirstSlot;
                  slot < TankSupportBarSettings.FirstSlot + TankSupportBarSettings.SlotCount;
                  slot++)
             {
                 var row = slot - TankSupportBarSettings.FirstSlot;
                 ImGui.SetCursorPos(new Vector2(contentOrigin.X, rowsTop + row * rowStep));
-                DrawSlot(slot, cell, slotColumn, scale, settings, iconSize, actionName);
+                DrawSlot(slot, cell, slotColumn, scale, settings, iconSize, in actionSnapshot, actionIcon);
             }
         }
 
         if (editing)
         {
-            IslandPanel.DragSurfaceAt("##ts-drag", IslandPanel.LastBackingMin,
+            var before = ImGui.GetWindowPos();
+            var active = IslandPanel.DragSurfaceAt("##ts-drag", IslandPanel.LastBackingMin,
                 IslandPanel.LastBackingMax - IslandPanel.LastBackingMin, out var released);
-            if (released)
+            if (active && ImGui.IsMouseClicked(ImGuiMouseButton.Left))
             {
+                _dragStart = before;
+                // Ignore pointer motion that preceded the press.
+                if (ImGui.GetWindowPos() != before)
+                    ImGui.SetWindowPos(before);
+            }
+            if (released && before != _dragStart)
+            {
+                if (_hudEditMode.IsActive)
+                {
+                    var snapped = _hudEditMode.Snap(before, scale);
+                    ImGui.SetWindowPos(UiWindow.ClampPositionToViewport(snapped, ImGui.GetWindowSize()));
+                }
                 var position = ImGui.GetWindowPos();
                 settings.X = position.X;
                 settings.Y = position.Y;
@@ -153,31 +197,32 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
             settings.Y is { } y && float.IsFinite(y) ? y : fallback.Y);
     }
 
-    private void DrawHeader(TankSupportActionSelection selection, float contentWidth, Vector2 headerCell, float scale)
+    private void DrawHeader(TankSupportActionSelection selection, float contentWidth, Vector2 headerCell, float scale,
+        TankSupportMode activeMode, ImTextureID? activeIcon)
     {
         var startX = ImGui.GetCursorPosX();
         if (selection.SupportsCover)
         {
             var total = headerCell.X * 2f + 4f * scale;
             ImGui.SetCursorPosX(startX + MathF.Max(0f, (contentWidth - total) * 0.5f));
-            DrawModeButton(TankSupportMode.Primary, headerCell);
+            DrawModeButton(TankSupportMode.Primary, headerCell, activeMode == TankSupportMode.Primary ? activeIcon : null);
             ImGui.SameLine(0f, 4f * scale);
-            DrawModeButton(TankSupportMode.Cover, headerCell);
+            DrawModeButton(TankSupportMode.Cover, headerCell, activeMode == TankSupportMode.Cover ? activeIcon : null);
         }
         else
         {
             ImGui.SetCursorPosX(startX + MathF.Max(0f, (contentWidth - headerCell.X) * 0.5f));
-            DrawPrimaryHeaderIcon(headerCell);
+            DrawPrimaryHeaderIcon(headerCell, activeIcon);
         }
 
     }
 
-    private void DrawModeButton(TankSupportMode mode, Vector2 cell)
+    private void DrawModeButton(TankSupportMode mode, Vector2 cell, ImTextureID? cachedIcon)
     {
         var active = _bar.Mode == mode;
-        var icon = ResolveIcon(_bar.ResolveActionId(mode));
+        var icon = cachedIcon ?? ResolveIcon(_bar.ResolveActionId(mode));
         var result = _skin.Draw(
-            mode == TankSupportMode.Cover ? "ts-mode-cover" : "ts-mode-primary",
+            mode == TankSupportMode.Cover ? "##ts-mode-cover" : "##ts-mode-primary",
             cell,
             icon,
             null,
@@ -203,10 +248,9 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
         UiTooltip.ForLast($"{name}\n{App.Loc(hintKey)}");
     }
 
-    private void DrawPrimaryHeaderIcon(Vector2 cell)
+    private void DrawPrimaryHeaderIcon(Vector2 cell, ImTextureID? icon)
     {
-        var icon = ResolveIcon(_bar.ResolveActionId(TankSupportMode.Primary));
-        _skin.Draw("ts-header-action", cell, icon, null, string.Empty,
+        _skin.Draw("##ts-header-action", cell, icon, null, string.Empty,
             enabled: true, active: false, troubled: false, unavailable: false, clickBlocked: true, allowFrameOverflow: true);
         if (!ImGui.IsItemHovered())
             return;
@@ -225,13 +269,12 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
     }
 
     private void DrawSlot(byte slot, Vector2 cell, float slotColumn, float scale, TankSupportBarSettings settings,
-        float iconSize, string actionName)
+        float iconSize, in TankSupportActionSnapshot actionSnapshot, ImTextureID? icon)
     {
         var index = slot - TankSupportBarSettings.FirstSlot;
-        var state = _bar.GetSlotState(slot);
+        var state = _bar.GetSlotState(slot, in actionSnapshot);
         var chord = settings.GetChord(index);
         var key = SlotKeys[index];
-        var icon = ResolveIcon(state.ActionId);
         var skillReady = state.TargetReady;
         var coolingBlocked = RotationOverlayRenderer.IsClickBlockedByCooldown(state.CooldownMs);
         var canClick = state.CanActivate && !coolingBlocked;
@@ -271,7 +314,7 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
             DrawCooldownAndCharges(result, state, scale, iconSize);
 
         if (ImGui.IsItemHovered())
-            ShowSlotTooltip(state, chord, actionName, slot);
+            ShowSlotTooltip(state, chord, _bar.ResolveActionName(state.Mode), slot);
 
     }
 
@@ -367,11 +410,7 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
         }
 
         if (UiSelect.Selectable(App.Loc("tank_support.context_reset"), false)) // 恢复默认位置
-        {
-            settings.X = null;
-            settings.Y = null;
-            _configuration.Save(_pluginInterface);
-        }
+            ResetPosition();
 
         if (UiSelect.Selectable(App.Loc("tank_support.context_hide"), false)) // 隐藏支援减热键栏
         {
@@ -384,7 +423,7 @@ public sealed class TankSupportBarOverlay : IUiOverlayRenderer
     {
         var values = new string[TankSupportBarSettings.SlotCount];
         for (var i = 0; i < values.Length; i++)
-            values[i] = $"ts-slot-{TankSupportBarSettings.FirstSlot + i}";
+            values[i] = $"##ts-slot-{TankSupportBarSettings.FirstSlot + i}";
         return values;
     }
 

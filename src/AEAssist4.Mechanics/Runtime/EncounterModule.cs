@@ -20,8 +20,11 @@ public abstract class EncounterModule
 
     private IMechanicLogger _logger = NullMechanicLogger.Instance;
     private DutyStrategyCatalog? _strategyCatalog;
+    private DutyStrategyCatalog? _externalStrategyCatalog;
+    private DutyWaymarksDocument? _externalWaymarks;
     private DutyStrategyRuntime _activeStrategy = DutyStrategyRuntime.Default;
     private bool _strategiesInitialized;
+    private bool _usingExternalStrategyCatalog;
 
     private const int MaxModuleArenaModifiers = 16;
     private struct ModuleArenaModifierEntry
@@ -104,11 +107,20 @@ public abstract class EncounterModule
     /// <summary>策略切换后的扩展钩子。</summary>
     protected virtual void OnStrategyChanged(DutyStrategyRuntime activeStrategy) { }
 
+    /// <summary>注入宿主已加载的声明式攻略目录与标点集（未覆写 BuildStrategyCatalog 的模块自动采用）。</summary>
+    public void AttachExternalStrategyCatalog(DutyStrategyCatalog? catalog, DutyWaymarksDocument? waymarks = null)
+    {
+        _externalStrategyCatalog = catalog;
+        _externalWaymarks = waymarks;
+        if (_strategiesInitialized && (_usingExternalStrategyCatalog || _strategyCatalog is null || !_strategyCatalog.HasStrategies))
+            _strategiesInitialized = false;
+    }
+
     /// <summary>应用指定副本攻略选择。</summary>
     public void ApplyStrategySelection(DutyStrategySelection? selection)
     {
         EnsureStrategiesInitialized();
-        _activeStrategy = _strategyCatalog!.CreateRuntime(selection);
+        _activeStrategy = _strategyCatalog!.CreateRuntime(selection, _externalWaymarks);
         OnStrategyChanged(_activeStrategy);
     }
 
@@ -188,6 +200,66 @@ public abstract class EncounterModule
                 effective = m.Bounds;
             }
         }
+
+        // 与 ArenaCompositionSystem 保持一致：先采集基础场地挖空洞，再叠加全部活跃 AddCutout 修改器。
+        Span<ArenaCutout> cutouts = stackalloc ArenaCutout[ArenaBoundsSpec.MaxCutouts];
+        var cutoutCount = 0;
+        if (effective.Shape == ArenaShape.CustomDiff)
+        {
+            if (effective.CutoutCount > 0)
+            {
+                var baseBuf = effective.Cutouts;
+                var baseCount = Math.Min(effective.CutoutCount, (byte)ArenaBoundsSpec.MaxCutouts);
+                for (var b = 0; b < baseCount && cutoutCount < ArenaBoundsSpec.MaxCutouts; b++)
+                    cutouts[cutoutCount++] = baseBuf[b];
+            }
+            else if (effective.CutoutRadiusOrHalfWidth > 0f)
+            {
+                cutouts[cutoutCount++] = effective.CutoutHalfLength > 0f
+                    ? ArenaCutout.Rect(effective.CutoutCenterXZ, effective.CutoutRadiusOrHalfWidth, effective.CutoutHalfLength)
+                    : ArenaCutout.Circle(effective.CutoutCenterXZ, effective.CutoutRadiusOrHalfWidth);
+            }
+        }
+
+        for (var i = 0; i < _arenaModifiers.Length; i++)
+        {
+            ref readonly var m = ref _arenaModifiers[i];
+            if (!m.Active || m.Op != ArenaModifierOp.AddCutout)
+                continue;
+            if (!float.IsNaN(m.RequiredPlayerYBelow) && _lastFoldPlayerY >= m.RequiredPlayerYBelow)
+                continue;
+            if (cutoutCount >= ArenaBoundsSpec.MaxCutouts)
+                break;
+
+            if (m.Bounds.Shape == ArenaShape.CustomDiff)
+            {
+                if (m.Bounds.CutoutCount > 0)
+                {
+                    var mbuf = m.Bounds.Cutouts;
+                    var mcount = Math.Min(m.Bounds.CutoutCount, (byte)ArenaBoundsSpec.MaxCutouts);
+                    for (var c = 0; c < mcount && cutoutCount < ArenaBoundsSpec.MaxCutouts; c++)
+                        cutouts[cutoutCount++] = mbuf[c];
+                }
+                else if (m.Bounds.CutoutRadiusOrHalfWidth > 0f)
+                {
+                    cutouts[cutoutCount++] = m.Bounds.CutoutHalfLength > 0f
+                        ? ArenaCutout.Rect(m.Bounds.CutoutCenterXZ, m.Bounds.CutoutRadiusOrHalfWidth, m.Bounds.CutoutHalfLength)
+                        : ArenaCutout.Circle(m.Bounds.CutoutCenterXZ, m.Bounds.CutoutRadiusOrHalfWidth);
+                }
+            }
+            else if (m.Bounds.Shape == ArenaShape.Rect || m.Bounds.HalfLength > 0f)
+            {
+                cutouts[cutoutCount++] = ArenaCutout.Rect(m.Bounds.CenterXZ, m.Bounds.HalfWidthOrRadius, m.Bounds.HalfLength, m.Bounds.RotationRad);
+            }
+            else if (m.Bounds.Shape == ArenaShape.Circle && m.Bounds.HalfWidthOrRadius > 0f)
+            {
+                cutouts[cutoutCount++] = ArenaCutout.Circle(m.Bounds.CenterXZ, m.Bounds.HalfWidthOrRadius);
+            }
+        }
+
+        if (cutoutCount > 0)
+            effective = effective.WithCutouts(cutouts[..cutoutCount]);
+
         CurrentBounds = effective;
     }
 
@@ -273,6 +345,15 @@ public abstract class EncounterModule
         OnInitializeComponents();
     }
 
+    /// <summary>清空全部活跃组件的瞬态危险与运行缓冲（保留当前状态机阶段，供非团灭脱战同步时钟纪元）。</summary>
+    public virtual void ResetTransientCombatState()
+    {
+        for (var i = 0; i < _persistentCount; i++)
+            _persistentComponents[i].Reset();
+        for (var i = 0; i < _stageCount; i++)
+            _stageComponents[i].Reset();
+    }
+
     /// <summary>每帧推进状态机与全部激活组件（零堆分配）。</summary>
     public virtual void Update(in EncounterWorldView world)
     {
@@ -335,9 +416,24 @@ public abstract class EncounterModule
         if (_strategiesInitialized)
             return;
         _strategiesInitialized = true;
-        _strategyCatalog = BuildStrategyCatalog() ?? DutyStrategyCatalog.Empty;
+        var built = BuildStrategyCatalog();
+        if (built is { HasStrategies: true })
+        {
+            _strategyCatalog = built;
+            _usingExternalStrategyCatalog = false;
+        }
+        else if (_externalStrategyCatalog is not null)
+        {
+            _strategyCatalog = _externalStrategyCatalog;
+            _usingExternalStrategyCatalog = true;
+        }
+        else
+        {
+            _strategyCatalog = built ?? DutyStrategyCatalog.Empty;
+            _usingExternalStrategyCatalog = false;
+        }
         _activeStrategy = _strategyCatalog.HasStrategies
-            ? _strategyCatalog.CreateRuntime(null)
+            ? _strategyCatalog.CreateRuntime(null, _externalWaymarks)
             : DutyStrategyRuntime.Default;
     }
 
@@ -487,6 +583,14 @@ public abstract class EncounterModule
         for (var i = 0; i < _stageCount; i++) _stageComponents[i].OnCastFinished(in caster, in cast, nowSec);
     }
 
+    /// <summary>派发咏唱打断/取消事件。</summary>
+    public void DispatchCastCancelled(in EncounterActor caster, in ActorCastInfo cast, float nowSec)
+    {
+        OnEcsDispatch(new MechEvent { Kind = MechEventKind.CastInterrupted, TimeSec = nowSec, SourceEntityId = caster.EntityId, TargetEntityId = cast.TargetEntityId, Id = cast.ActionId, PosXZ = cast.LocationXZ, HasPos = cast.HasLocation, FacingRad = cast.RotationRad });
+        for (var i = 0; i < _persistentCount; i++) _persistentComponents[i].OnCastCancelled(in caster, in cast, nowSec);
+        for (var i = 0; i < _stageCount; i++) _stageComponents[i].OnCastCancelled(in caster, in cast, nowSec);
+    }
+
     /// <summary>派发战果结算事件。</summary>
     public void DispatchEventCast(in EncounterActor caster, in ActorCastInfo cast, float nowSec)
     {
@@ -531,6 +635,13 @@ public abstract class EncounterModule
         for (var i = 0; i < _stageCount; i++) _stageComponents[i].OnActorPlayActionTimeline(in actor, timelineId, nowSec);
     }
 
+    /// <summary>派发同步动作时间轴事件。</summary>
+    public void DispatchActorPlayActionTimelineSync(in EncounterActor actor, ushort timelineId, float nowSec)
+    {
+        for (var i = 0; i < _persistentCount; i++) _persistentComponents[i].OnActorPlayActionTimelineSync(in actor, timelineId, nowSec);
+        for (var i = 0; i < _stageCount; i++) _stageComponents[i].OnActorPlayActionTimelineSync(in actor, timelineId, nowSec);
+    }
+
     /// <summary>派发 NPC 喊话事件。</summary>
     public void DispatchActorNpcYell(in EncounterActor actor, ushort yellId, float nowSec)
     {
@@ -573,5 +684,12 @@ public abstract class EncounterModule
         OnEcsDispatch(new MechEvent { Kind = MechEventKind.DirectorUpdate, TimeSec = directorUpdate.ObservedAtSec, Id = directorUpdate.UpdateId, AuxParam = directorUpdate.Param1, AuxParam2 = directorUpdate.Param2 });
         for (var i = 0; i < _persistentCount; i++) _persistentComponents[i].OnDirectorUpdate(in directorUpdate);
         for (var i = 0; i < _stageCount; i++) _stageComponents[i].OnDirectorUpdate(in directorUpdate);
+    }
+
+    /// <summary>派发系统日志消息事件。</summary>
+    public void DispatchSystemLogMessage(uint messageId, uint param1, uint param2, uint param3, float nowSec)
+    {
+        for (var i = 0; i < _persistentCount; i++) _persistentComponents[i].OnSystemLogMessage(messageId, param1, param2, param3, nowSec);
+        for (var i = 0; i < _stageCount; i++) _stageComponents[i].OnSystemLogMessage(messageId, param1, param2, param3, nowSec);
     }
 }

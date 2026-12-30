@@ -61,7 +61,7 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
             return;
         }
 
-        // M-03: 消费外部显式承诺提示，使同步核与异步核共享唯一权威目标承诺源。
+        // M-03: 消费外部显式承诺提示，使同步核与异步核共享唯一权威目标承诺源（含 Wait 与层级状态）。
         if (input.HasCommittedTarget || input.HasCommittedEmergencyTarget)
         {
             _solver.ApplyExternalCommitment(
@@ -70,7 +70,9 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
                 input.CommittedTargetTimestampSec,
                 input.HasCommittedEmergencyTarget,
                 input.CommittedEmergencyTargetXZ,
-                input.CommittedEmergencyTimestampSec);
+                input.CommittedEmergencyTimestampSec,
+                input.CommittedTargetHasWait,
+                input.CommittedTargetTier);
         }
 
         var player = input.ToSolverPlayerState(useExtrapolatedPosition: true);
@@ -102,8 +104,9 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
         {
             var corridor = input.ArenaSummary.HasCorridorPatch && input.CorridorPatch.HasAnchor ? input.CorridorPatch : null;
             var floorGrid = input.ArenaSummary.HasFloorGrid && input.FloorGrid.HasData ? input.FloorGrid : null;
-            domain = corridor is not null || floorGrid is not null
-                ? new WalkableDomain(input.ArenaSummary.Arena, corridor, floorGrid)
+            var learned = input.ArenaSummary.LearnedDeathwall;
+            domain = corridor is not null || floorGrid is not null || !learned.IsUnbounded
+                ? new WalkableDomain(input.ArenaSummary.Arena, corridor, floorGrid, learned)
                 : WalkableDomain.FromArena(input.ArenaSummary.Arena);
         }
         else
@@ -228,6 +231,7 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
         output.TimeUntilMandatoryMoveSec = res.TimeUntilMandatoryMoveSec;
         output.SlackToDeadlineSec = res.SlackToDeadlineSec;
         output.EarliestThreatSec = res.EarliestThreatSec;
+        output.ArenaReturnThreatSec = res.ArenaReturnThreatSec;
         output.PathLengthYalms = res.PathLengthYalms;
         output.EstimatedTravelSec = res.EstimatedTravelSec;
         output.UrgencyTier = res.UrgencyTier;
@@ -241,6 +245,7 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
         output.StochasticMoveDemandCvarGcds = res.StochasticMoveDemandCvarGcds;
         output.StochasticStationDwellProb = res.StochasticStationDwellProb;
         output.ExpectedInstantDemandMeanGcds = res.ExpectedInstantDemandMeanGcds;
+        output.StochasticWindowHorizonMs = res.StochasticWindowHorizonMs;
         output.TargetPointXZ = res.TargetPoint;
         output.NextWaypointXZ = res.NextWaypoint;
         output.HasSippWait = res.HasSippWait;
@@ -352,6 +357,18 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
             }
         }
 
+        // 确保携带离散位移计划（如 TargetAlly 以太步救命或 AnchorReturn）的短距轨迹不会因 EndSec 过短在下一帧被护栏提前过期清除。
+        if (res.PlannedMobility.HasAction && segCount > 0)
+        {
+            var minMobilityEndSec = MathF.Max(startSec + 0.5f, res.PlannedMobility.ExecuteAtSec + 0.5f);
+            if (output.Segments[segCount - 1].DepartAtSec < minMobilityEndSec)
+            {
+                output.Segments[segCount - 1] = output.Segments[segCount - 1] with { DepartAtSec = minMobilityEndSec };
+                if (curSec < minMobilityEndSec)
+                    curSec = minMobilityEndSec;
+            }
+        }
+
         // 多段链式前瞻（Stage +1 / +2）：仅在 4.8s 视野内存在后续威胁、延迟序列波、次阶段槽位或击退落点时触发。
         segCount = AppendFutureLookaheadStages(
             input,
@@ -377,7 +394,7 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
         var effectiveMode = input.StillnessWindow.Mode != AEAssist4.CombatRoutine.Contracts.WorldSpecialMode.None
             ? input.StillnessWindow.Mode
             : AEAssist4.CombatRoutine.Contracts.WorldSpecialMode.Pyretic;
-        var suppressActions = effectiveMode != AEAssist4.CombatRoutine.Contracts.WorldSpecialMode.NoMovement;
+        var suppressActions = effectiveMode == AEAssist4.CombatRoutine.Contracts.WorldSpecialMode.Pyretic;
         var flags = TacticalSpecialModeFlags.Stillness | TacticalSpecialModeFlags.HoldCasts;
         if (effectiveMode == AEAssist4.CombatRoutine.Contracts.WorldSpecialMode.Pyretic)
             flags |= TacticalSpecialModeFlags.Pyretic;
@@ -396,6 +413,7 @@ public sealed class TacticalPipelineKernel : ITacticalSolveKernel
         output.TimeUntilMandatoryMoveSec = float.PositiveInfinity;
         output.SlackToDeadlineSec = float.PositiveInfinity;
         output.EarliestThreatSec = float.PositiveInfinity;
+        output.ArenaReturnThreatSec = null;
         output.UrgencyTier = GuideUrgencyTier.None;
         output.Urgency01 = 0f;
         output.TargetPointXZ = holdPos;

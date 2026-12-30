@@ -39,25 +39,35 @@ public sealed class ArenaPhysicsValidator
     private const float OutsideMarginYalms = 0.5f;
     private const float InsideBlockedMarginYalms = 1.5f;
     private const float PlayerOnMissingFloorMarginYalms = 1.0f;
-    private const int MinInsideBlockedCellsForMismatch = 3;
     private const float CutoutSolidMarginYalms = 0.5f;
     private const float VoidzoneCoverMarginYalms = 0.1f;
 
     private MismatchTracker _outsideSolid;
     private MismatchTracker _walkableMissing;
     private MismatchTracker _cutoutSolid;
+    private bool _outsideSolidSustained;
+    private bool _cutoutSolidSustained;
     private bool _hasCachedInsideBlocked;
     private uint _cachedTopologyVersion;
     private ulong _cachedTopologyHash;
     private ulong _cachedArenaHash;
     private ulong _cachedVoidzoneHash;
-    private int _cachedInsideBlockedCells;
+    private (int Count, bool HasConnectedTriple) _cachedInsideBlockedCells;
 
     /// <summary>累计上报的场地不一致告警次数。</summary>
     public int MismatchCount { get; private set; }
 
     /// <summary>最近一次上报的不一致类型名称（无告警时为空串）。</summary>
     public string LastMismatchKind { get; private set; } = string.Empty;
+
+    /// <summary>脚本判界外但玩家脚下物理地面实心是否已持续超阈值（独立于日志冷却）。</summary>
+    public bool IsOutsideFloorSolidSustained => _outsideSolidSustained;
+
+    /// <summary>脚本判挖洞但玩家脚下物理地面实心是否已持续超阈值（独立于日志冷却）。</summary>
+    public bool IsCutoutFloorSolidSustained => _cutoutSolidSustained;
+
+    /// <summary>是否应临时放宽脚本外边界限制并回退至物理地面拓扑网格。</summary>
+    public bool IsScriptBoundsFallbackActive => _outsideSolidSustained || _cutoutSolidSustained;
 
     /// <summary>内部诊断：场地内阻断格计数实际重算次数（用于验证缓存命中）。</summary>
     internal int InsideBlockedRecomputeCount { get; private set; }
@@ -68,12 +78,14 @@ public sealed class ArenaPhysicsValidator
         _outsideSolid = default;
         _walkableMissing = default;
         _cutoutSolid = default;
+        _outsideSolidSustained = false;
+        _cutoutSolidSustained = false;
         _hasCachedInsideBlocked = false;
         _cachedTopologyVersion = 0u;
         _cachedTopologyHash = 0UL;
         _cachedArenaHash = 0UL;
         _cachedVoidzoneHash = 0UL;
-        _cachedInsideBlockedCells = 0;
+        _cachedInsideBlockedCells = default;
         InsideBlockedRecomputeCount = 0;
         MismatchCount = 0;
         LastMismatchKind = string.Empty;
@@ -114,7 +126,7 @@ public sealed class ArenaPhysicsValidator
 
         var cellState = floorGrid.GetCellState(playerXZ);
         var signedInside = arena.SignedDistanceInside(playerXZ, applyPlayerInset: false);
-        var arenaKind = arena.Kind.ToString();
+        var arenaKind = arena.Kind;
 
         // 1. 脚本判界外，但玩家脚下物理地面为实心 Walkable。
         var isOutsideButSolid = signedInside < -OutsideMarginYalms && cellState == DynamicFloorCellState.Walkable;
@@ -132,10 +144,10 @@ public sealed class ArenaPhysicsValidator
             arenaKind);
 
         // 2. 脚本判可行走，但脚下或场地内部大面积物理地面缺失（Blocked，按拓扑与场地缓存，豁免降级 Voidzone 覆盖区）。
-        var insideBlockedCells = GetOrCountInsideBlockedCells(in arena, floorGrid, nowSec, activeHazards);
+        var (insideBlockedCells, hasConnectedTriple) = GetOrCountInsideBlockedCells(in arena, floorGrid, nowSec, activeHazards);
         var playerInDegradedVoidzone = IsCoveredByDegradedVoidzone(playerXZ, nowSec, activeHazards);
         var isWalkableButMissing =
-            insideBlockedCells >= MinInsideBlockedCellsForMismatch
+            hasConnectedTriple
             || (signedInside > PlayerOnMissingFloorMarginYalms
                 && cellState == DynamicFloorCellState.Blocked
                 && !playerInDegradedVoidzone);
@@ -178,6 +190,9 @@ public sealed class ArenaPhysicsValidator
             signedInside,
             insideBlockedCells,
             arenaKind);
+
+        _outsideSolidSustained = _outsideSolid.IsActive && (nowSec - _outsideSolid.StartSec) >= OutsideFloorSolidThresholdSec;
+        _cutoutSolidSustained = _cutoutSolid.IsActive && (nowSec - _cutoutSolid.StartSec) >= CutoutFloorSolidThresholdSec;
     }
 
     private void EvaluateTracker(
@@ -191,7 +206,7 @@ public sealed class ArenaPhysicsValidator
         Vector2 playerXZ,
         float signedInside,
         int insideBlockedCells,
-        string arenaKind)
+        ArenaBoundsKind arenaKind)
     {
         if (!active)
         {
@@ -228,11 +243,21 @@ public sealed class ArenaPhysicsValidator
             playerXZ.Y,
             signedInside,
             insideBlockedCells,
-            arenaKind,
+            FormatArenaKind(arenaKind),
             src: nameof(ArenaPhysicsValidator));
     }
 
-    private int GetOrCountInsideBlockedCells(
+    private static string FormatArenaKind(ArenaBoundsKind kind) => kind switch
+    {
+        ArenaBoundsKind.Unbounded => nameof(ArenaBoundsKind.Unbounded),
+        ArenaBoundsKind.Circle => nameof(ArenaBoundsKind.Circle),
+        ArenaBoundsKind.Rect => nameof(ArenaBoundsKind.Rect),
+        ArenaBoundsKind.ConvexPolygon => nameof(ArenaBoundsKind.ConvexPolygon),
+        ArenaBoundsKind.Composite => nameof(ArenaBoundsKind.Composite),
+        _ => kind.ToString(),
+    };
+
+    private (int Count, bool HasConnectedTriple) GetOrCountInsideBlockedCells(
         in ArenaBounds arena,
         DynamicFloorGrid floorGrid,
         float nowSec,
@@ -250,26 +275,27 @@ public sealed class ArenaPhysicsValidator
         }
 
         InsideBlockedRecomputeCount++;
-        var count = CountInsideBlockedCells(in arena, floorGrid, nowSec, activeHazards);
+        _cachedInsideBlockedCells = CountInsideBlockedCells(in arena, floorGrid, nowSec, activeHazards);
         _hasCachedInsideBlocked = true;
         _cachedTopologyVersion = floorGrid.TopologyVersion;
         _cachedTopologyHash = floorGrid.TopologyHash;
         _cachedArenaHash = arenaHash;
         _cachedVoidzoneHash = voidzoneHash;
-        _cachedInsideBlockedCells = count;
-        return count;
+        return _cachedInsideBlockedCells;
     }
 
-    private static int CountInsideBlockedCells(
+    private static (int Count, bool HasConnectedTriple) CountInsideBlockedCells(
         in ArenaBounds arena,
         DynamicFloorGrid floorGrid,
         float nowSec,
         ReadOnlySpan<HazardPrimitive> activeHazards)
     {
         if (floorGrid.BlockedCellCount == 0)
-            return 0;
+            return default;
 
         var raw = floorGrid.RawCells;
+        Span<bool> insideBlocked = stackalloc bool[DynamicFloorGrid.CellCount];
+        insideBlocked.Clear();
         var count = 0;
         for (var gz = 0; gz < DynamicFloorGrid.GridSide; gz++)
         {
@@ -284,10 +310,30 @@ public sealed class ArenaPhysicsValidator
                     continue;
                 if (IsCoveredByDegradedVoidzone(center, nowSec, activeHazards))
                     continue;
+                insideBlocked[row + gx] = true;
                 count++;
             }
         }
-        return count;
+        return (count, count >= 3 && HasConnectedTriple(insideBlocked));
+    }
+
+    private static bool HasConnectedTriple(ReadOnlySpan<bool> blocked)
+    {
+        // 至少三个格子共边连通时，必有一个格子与其中两个共边。
+        const int side = DynamicFloorGrid.GridSide;
+        for (var i = 0; i < blocked.Length; i++)
+        {
+            if (!blocked[i])
+                continue;
+            var x = i % side;
+            var neighbors = (x > 0 && blocked[i - 1] ? 1 : 0)
+                + (x + 1 < side && blocked[i + 1] ? 1 : 0)
+                + (i >= side && blocked[i - side] ? 1 : 0)
+                + (i + side < blocked.Length && blocked[i + side] ? 1 : 0);
+            if (neighbors >= 2)
+                return true;
+        }
+        return false;
     }
 
     private static bool IsCoveredByDegradedVoidzone(Vector2 pointXZ, float nowSec, ReadOnlySpan<HazardPrimitive> activeHazards)
@@ -381,6 +427,8 @@ public sealed class ArenaPhysicsValidator
         _walkableMissing.StartSec = 0f;
         _cutoutSolid.IsActive = false;
         _cutoutSolid.StartSec = 0f;
+        _outsideSolidSustained = false;
+        _cutoutSolidSustained = false;
     }
 
     private struct MismatchTracker

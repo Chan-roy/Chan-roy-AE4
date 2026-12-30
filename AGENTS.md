@@ -27,10 +27,11 @@
 | ACR 契约、帧数据、作者 UI | `src/AEAssist4.CombatRoutine.Contracts/`、`docs/combat-routine-package-authoring.md` |
 | 游戏内存、动作读写 | `src/AEAssist4/Framework/MemApi/`（唯一接触 ClientStructs 处） |
 | 自动选敌 | `src/AEAssist4/Modules/TargetSelector/`、`docs/target-selector.md` |
-| 机制避险 / 副本流程 / 统一运动 | `src/AEAssist4.Mechanics/AGENTS.md`、`src/AEAssist4.DutyFlow/AGENTS.md`、`data/duties/AGENTS.md`、`docs/mechanics-and-dutyflow.md`、`tools/AEAssist4.DutyDataGen`、`tools/AEAssist4.CombatReplay`、`tools/AEAssist4.Studio`（`open-studio.bat`） |
+| 机制避险 / 副本流程 / 统一运动 | skill `aeassist-mechanics-triage`、`aeassist-dutyflow-grounding`；`src/AEAssist4.Mechanics/AGENTS.md`、`src/AEAssist4.DutyFlow/AGENTS.md`、`data/packs/AGENTS.md`、`docs/mechanics-and-dutyflow.md`、`tools/AEAssist4.DutyDataGen`、`tools/AEAssist4.CombatReplay`、`tools/AEAssist4.Studio`（`open-studio.bat`） |
+| 官方内容包 / 索引 / 分发 | `docs/content-packs.md`、`data/packs/_official/`、`src/AEAssist4/Modules/ContentPacks/`、`tools/AEAssist4.DutyDataGen/`、`docs/README.md` |
 | 新增职业 / 职业事实 | `docs/simulation-add-a-job.md`、`docs/contracts/jobs.md`、`src/AEAssist4.Jobs/<Job>/` |
 | 某职业循环 | `acr/src/AEAssist.ACR.<Job>AI/`、`acr/docs/ai-acr/<job>-baseline.md` |
-| 诗人 AI 决策、调参、评估 | `acr/docs/ai-acr/README.md`；skill `bard-eval` |
+| 职业 AI 决策、调参、评估 | `acr/docs/ai-acr/README.md`；skill `acr-strategy-eval` |
 | 时间轴（副本机制轴 / 职业对策轴 schema v4、C# 脚本、L1–L5 校验） | skills `aeassist4-encounter-timeline` / `aeassist4-job-timeline` / `aeassist4-timeline-iterate` / `aeassist4-timeline-verify`；`acr/tools/AEAssist4.Timeline.Validator/`、`src/AEAssist4.Scripting/` |
 | FFLogs 数据下载与分析 | skill `fflogs-cn-data` |
 | 模拟世界、离线模拟器、UI 自动化 | `test/AEAssist4.Simulation/`、`test/AEAssist4.Simulator/`、`docs/combat-routine-simulator-fixtures.md`、`docs/imgui-ui-automation.md` |
@@ -58,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .agents/scripts/verify.ps1  
 |---|---|
 | `src/AEAssist4` | 插件入口 `Plugin.cs`、业务、UI 与配置，组合根 `Framework/Di/ServiceRegistrar`。 |
 | `src/AEAssist4.ImGuiEx` | 浮岛控件、布局、主题、动效与 UI 自动化探针，不引用 Core；详见其 `AGENTS.md`。 |
-| `src/AEAssist4.Analyzers` | 14 条诊断（`AEAS0001`–`0004`、`0006`–`0015`，已删 `0005`）+ 3 个 `IIncrementalGenerator`（DI/每帧，`0007` 并入 `ModuleStartupGenerator`）。 |
+| `src/AEAssist4.Analyzers` | 14 条诊断（`AEAS0001`–`0004`、`0006`–`0015`）+ 3 个 `IIncrementalGenerator`（DI/每帧，`0007` 并入 `ModuleStartupGenerator`）。 |
 | `src/AEAssist4.CombatRoutine.Contracts` | 独立 ABI：包入口/版本握手、作者 UI、命令、宿主能力、帧快照、时间轴与 API schema。 |
 | `src/AEAssist4.CombatReplay.Core` | `ReplayInputLoader` 将 FFLogs 缓存和 `combat-log-v1` 转为 `ReplayFightTimeline`。 |
 | `src/AEAssist4.Jobs` | 职业事实纯库：`IJobDefinition`、`JobCatalog`、23 职业目录与 `Simulation/`/`Client/`。 |
@@ -69,18 +70,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .agents/scripts/verify.ps1  
 | `test/AEAssist4.Simulator.Mocks` | Dalamud/MemApi 替身、`WorldGameObject` 与 `SimulatorEnvironment`。 |
 | `test/AEAssist4.Simulator` | 离线模拟器 WinExe：`--smoke`/`--combat-smoke`/`--headless-smoke`/`--ui-test`/`--replay-check`。 |
 | `test/AEAssist4.HostTestKit` | 跨程序集无头 harness 公开面（宿主/ACR 共用）。 |
-| `test/AEAssist4.CombatRoutine.Tests` | 宿主回归测试：契约、分析器、调度、线程、生命周期、选敌与 UI。 |
+| `test/AEAssist4.CombatRoutine.Tests` | 宿主回归测试：契约、分析器、调度、线程、生命周期、选敌与 UI；另设独立单测 `Mechanics.Tests`、`DutyFlow.Tests`、`DutyDataGen.Tests`、`NativeLayout.Tests`。 |
+| `tools/` | 离线工具工程：`AEAssist4.DutyDataGen`、`AEAssist4.DutyDataGen.Lumina`、`AEAssist4.CombatReplay`、`AEAssist4.Studio`（各自含 `AGENTS.md`）。 |
 
 ## ACR 半边（`acr/`，见 `acr/AGENTS.md`）
 
-`acr/src/` 含 23 个 `AEAssist.ACR.<Job>AI` 包（`<目录名>.dll`）和 `AEAssist4.ACR.Common`。`acr/test/` 放测试和基准，`acr/tools/` 放 `Timeline.Validator`。数据、文档和规格见 `acr/{config,docs,openspec}/`。
+`acr/src/` 含 23 个 `AEAssist.ACR.<Job>AI` 包、`AEAssist.ACR.BaseClassAI`（基础职业）与 `AEAssist4.ACR.Common`。`acr/test/` 放测试和基准，`acr/tools/` 放 `Timeline.Validator`。数据、文档和规格见 `acr/{config,docs,openspec}/`。
 
 ## 构建
 
-`Output/` 下按 `<Config>` 放 `AEAssist4/`（`AEAssist4.dll`、`AEAssist4.json`、`AEAssist4.deps.json`、`images/icon.png`）、`ACR/`、`TimelineSkills/`、`Timelines/_baseline/`、`Duties/`（自 `data/duties/` staging）、`AEAssist4.zip`（扁平 Dalamud 发布包）、`pluginmaster.json`、`Simulator/`，日志 `Log/`，工具 `Output/Tools/`。配置 `Debug`/`Release`，固定 `-p:Platform=x64`。
+`Output/` 下按 `<Config>` 放 `AEAssist4/`（`AEAssist4.dll`、`AEAssist4.json`、`AEAssist4.deps.json`、`images/icon.png`）、`ACR/`、`TimelineSkills/`、`Packs/_official/`（自 `data/packs/_official/` staging，含 `pack.json`+`index/`+`global/`+`duties/`）、`AEAssist4.zip`（扁平 Dalamud 发布包）、`pluginmaster.json`、`Simulator/`，日志 `Log/`，工具 `Output/Tools/`。配置 `Debug`/`Release`，固定 `-p:Platform=x64`。
 
 ```powershell
-.\build-release.bat     # Release 快速增量：单图并行编宿主+ACR 并同步 Timelines/Duties（可加 host/acr；full 为全量含打包）
+.\build-release.bat     # Release 快速增量：单图并行编宿主+ACR 并 staging Packs/_official（可加 host/acr；full 为全量含打包）
 .\publish-release.bat   # 常规发布（y+1,z=0）：预检→构建→提交 version.json/Tag 推送→gh release（-DryRun 预演）
 .\publish-small.bat     # 小版本发布（仅 z+1）；-Bump major 见 publish-release.bat
 dotnet build src/AEAssist4 -c Debug -p:Platform=x64  # 单工程
@@ -94,7 +96,7 @@ dotnet Output/Debug/Simulator/AEAssist4.Simulator.dll --headless-smoke
 .NET 10 SDK；Node ≥ 20；Windows 10+ x64 + XIVLauncherCN（`%AppData%\XIVLauncherCN\addon\Hooks\dev\`）。
 
 - **Linux 无头**：`bash tools/setup-linux-env.sh`（装 `.NET 10`/`p7zip-full`、拉 `artifacts/dalamud-dev/` 并 restore）或 `node tools/setup-dalamud-dev.mjs [--region cn|global]`，再构建 `AEAssist4.Headless.slnf` 或跑 `verify.mjs`（CI 见 `.github/workflows/linux-headless.yml`）。
-- **macOS**：`DalamudDevPath` 设为 `$(HOME)/Library/Application Support/XIV on Mac/dalamud/Hooks/<版本>/`，加 `-p:EnableWindowsTargeting=true`（ACR 加 `-p:GenerateTimelineApiDocs=false`）。
+- **macOS**：`DalamudDevPath` 设为 `$(HOME)/Library/Application Support/XIV on Mac/dalamud/Hooks/<版本>/`（非 Windows 下 `EnableWindowsTargeting` 自动启用，`GenerateTimelineApiDocs` 默认 `false`）。
 
 ## 提交与更新日志
 
@@ -109,9 +111,9 @@ dotnet Output/Debug/Simulator/AEAssist4.Simulator.dll --headless-smoke
 5. **禁裸 `await Task`**：`src/AEAssist4/**` 与 `test/AEAssist4.Simulator/**` 设 CA2007=Error；Core 公共异步出口返 `ContextFreeTask`。
 6. **i18n**：字面量禁中文（`AEAS0001`）；文案走 `App.Loc("key")`（`Config/loc/{lang}.json`）并附中文注释，ACR 同此；UI 文案守 `docs/conventions/comments-and-i18n.md` 并过 `node tools/check-ui-copy.mjs`。
 7. **文件组织**：一类一文件（紧密纯值/枚举/消息可同文件）；顶层类型至少一行中文注释。
-8. **标识与目录分离**：`InternalName=AEAssist4`；`Log/`、外部 `ACR/`、第三方 `Timelines/` 落 `pluginConfigs/AEAssist4/`，随包内容在安装目录。
+8. **标识与目录分离**：`InternalName=AEAssist4`；`Log/`、用户 `ACR/` 落 `pluginConfigs/AEAssist4/`，随包内容（含 `Packs/_official/`）在安装目录。
 9. **配置与日志**：配置经 `IPluginConfiguration`（`src/AEAssist4/Config/`）；文本日志用 `IPluginLog`/`CoreLogger`，结构化事件用 `CombatLog`（`docs/combat-log-schema-v1.md`）。
-10. **跨半边界**：`src/`/`test/`/`tools/` 不引 `acr/`；ACR（含 `templates/ExternalAcr/`）经 `ProjectReference`（`Private=false`）引宿主、不读 Core；外部 ACR 见 `docs/contracts/external-acr-repo-v1.md`。
+10. **跨半边界**：`src/`/`test/`/`tools/` 不引 `acr/`；ACR（含 `templates/ExternalAcr/`）经 `ProjectReference`（`Private=false`）引宿主、不读 Core；外部 ACR 放 `ACR/<Name>/` 加载，见 `docs/combat-routine-package-authoring.md`。
 11. **职业事实归宿主**：动作表、量谱上界、`WORLD` 职业段与 `jobGauge` 归 `AEAssist4.Jobs` 静态 `JobCatalog`，无扫描装载，见 `docs/contracts/jobs.md` 与 `docs/simulation-add-a-job.md`。
 12. **测试口径**：只写业务行为测试（输入→决策/动作/状态/数值/错误），见 `docs/conventions/testing.md`。
 13. **生产单线程**：宿主与生产 ACR 受 `AEAS0010`/`AEAS0011` 约束，后台 IO 须 `[SuppressMessage]` 豁免；离线工具/测试除外。
@@ -124,7 +126,7 @@ dotnet Output/Debug/Simulator/AEAssist4.Simulator.dll --headless-smoke
 
 ## 目录与命名空间错位
 
-1. `Modules/` 不入命名空间：`CombatRoutine` → `AEAssist4.CombatRoutine`、`Home` → `AEAssist4.Home`、`Actions` → `AEAssist4.Actions`、`TargetSelector` → `AEAssist4.TargetSelector`、`Mechanics` → `AEAssist4.Mechanics`、`DutyFlow` → `AEAssist4.DutyFlow`、`Movement` → `AEAssist4.Movement`。
+1. `Modules/` 不入命名空间：各模块直接落 `AEAssist4.<Module>`（`CombatRoutine`、`ContentPacks`、`SystemData`、`Home`、`Actions`、`Automation`、`TargetSelector`、`Mechanics`、`DutyFlow`、`Movement`、`OnlineData`、`Integrations`、`Interface`、`TankSupportBar`）。
 2. `AEAssist4.CombatRoutine.Contracts` 命名空间同名，但程序集独立且不引用 Core。
 3. `Contracts.ActionKind`（Gcd/Ogcd/Item/Potion/Virtual）与 `Framework.MemApi.NativeActionKind`（Action/Item/Potion）已消歧，无需再别名。
 4. `Framework/MemApiInterface/` 与 `Framework/MemApi/` 共用 `AEAssist4.Framework.MemApi`，区分接口层与适配层须看类型名。

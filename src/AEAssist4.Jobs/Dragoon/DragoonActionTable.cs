@@ -106,7 +106,7 @@ public static class DragoonActionTable
                 ConsumedStatuses = [EnhancedPiercingTalonStatus]
             },
 
-            // 直线群体 3 段连击（10×4 雅尔姆）
+            // 直线群体 3 段连击（10×4 yalms）
             Line(Weapon(DoomSpike, DoomSpikeLevel, 110, DoomSpikeLineLength), DoomSpikeLineLength) with
             {
                 ComboDurationMs = ComboDurationMs
@@ -205,7 +205,7 @@ public static class DragoonActionTable
             Splash(Ability(Stardiver, StardiverLevel, StardiverRecastMs, DiveRange,
                 potency: stardiverPotency, group: 7), DiveSplashRadius, StardiverFalloffMultiplier) with
             {
-                AnimationLockMs = 800f,
+                AnimationLockMs = 1500f,
                 AppliedStatuses = level >= StarcrossLevel
                     ? [SelfStatus(StarcrossReadyStatus, StarcrossReadyDurationMs)]
                     : null

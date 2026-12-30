@@ -1,0 +1,29 @@
+using AEAssist4.CombatRoutine.Contracts;
+
+namespace TimelineScripts.Ucob.Dragoon;
+
+public sealed class P03_P2Script : ITimelineJobScript
+{
+    public void Configure(ITimelineJobPlan plan)
+    {
+        plan.Phases("p2");
+
+        plan.AllowBurstWindow("p2", 0, 9355);
+        plan.AllowBurstWindow("p2", 49355, 57355);
+        plan.AllowBurstWindow("p2", 109355, 129355);
+
+        plan.OnMechanic("p2", "p2_9910_1", TimelineAnchor.Impact, leadMs: 3000, windowMs: 2000)
+            .ForPositions(PartyPosition.D1)
+            .Note("[D1] P2 凶鸟尖喙（物理）· 牵制错峰", "[D1] P2 Ravensbeak (Physical) - Feint (staggered)")
+            .UseCommand("mit.party.feint")
+            .RetryUntilWindowEnd()
+            .Confirm("feint", timeoutMs: 4000, phaseBound: true);
+
+        plan.OnMechanic("p2", "p2_9909_1", TimelineAnchor.Impact, leadMs: 3000, windowMs: 2000)
+            .ForPositions(PartyPosition.D2)
+            .Note("[D2] P2 巴哈姆特之爪（物理）· 牵制错峰", "[D2] P2 Bahamut's Claw (Physical) - Feint (staggered)")
+            .UseCommand("mit.party.feint")
+            .RetryUntilWindowEnd()
+            .Confirm("feint", timeoutMs: 4000, phaseBound: true);
+    }
+}

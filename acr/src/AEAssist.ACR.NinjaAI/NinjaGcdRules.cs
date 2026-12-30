@@ -1,5 +1,6 @@
 using AEAssist4.ACR.Common;
 using AEAssist4.CombatRoutine.Contracts;
+using AEAssist4.Jobs;
 using static AEAssist4.Jobs.Ninja.NinjaActions;
 using static AEAssist4.Jobs.Ninja.NinjaJobFacts;
 
@@ -136,7 +137,7 @@ internal static class NinjaGcdRules
                 && ctx.Target is { } prePullTarget
                 && TargetQuery.CanReach(ctx.Frame, Ninjutsu.Key, prePullTarget.ObjectId, ctx.Distance is <= RangedReach)
                 && ctx.Frame.ExecutionWindow.AnimationLockRemainingMs is not > 0
-                && ctx.Level >= JinLevel
+                && HasSuitonUnlocked(ctx.Frame, ctx.Level)
                 && !ctx.HasShadowWalker
                 && !ctx.HasTenChiJin
                 && !ctx.IsTenChiJinPending
@@ -278,12 +279,13 @@ internal static class NinjaGcdRules
         var effectiveKunaiWait = ctx.EffectiveKunaiWaitMs;
         var mudraCharges = mudraState?.CurrentCharges ?? 0;
         var mudraNextChargeMs = mudraState?.NextChargeRemainingMs ?? 0L;
+        var canSuiton = HasSuitonUnlocked(ctx.Frame, ctx.Level);
         var hasKnownFightEnd = ctx.FightRemainingMs < long.MaxValue;
         var suitonPreventsCap = hasKnownFightEnd
             && !ctx.Frame.BurstDisabled
             && !ctx.TrashDyingSave
             && !ctx.Pack.IsDungeonTrash
-            && ctx.Level >= JinLevel
+            && canSuiton
             && ctx.ShadowWalker == 0
             && !NinjaPolicy.HasStatus(ctx.Frame, HideStatus)
             && mudraCharges == 1
@@ -294,7 +296,8 @@ internal static class NinjaGcdRules
         var needSuiton = !ctx.Frame.BurstDisabled
             && !ctx.TrashDyingSave
             && !ctx.Pack.IsDungeonTrash
-            && ctx.Level >= JinLevel
+            && !ctx.IsDyingNonBossTarget
+            && canSuiton
             && ctx.ShadowWalker == 0
             && !NinjaPolicy.HasStatus(ctx.Frame, HideStatus)
             && effectiveKunaiWait <= NinjaPolicy.SuitonPrepLeadMs
@@ -316,7 +319,7 @@ internal static class NinjaGcdRules
             _ => 0,
         };
         // 只剩可用一层（含预输入队列中即将就绪的第一层）且下一层赶不上百雷铳时，留给水遁，不提前打空。
-        var reserveSuiton = NinjaMicroRollout.ShouldReserveLastMudraForSuiton(in mini, nextAfterSpendMs, nearCap);
+        var reserveSuiton = canSuiton && NinjaMicroRollout.ShouldReserveLastMudraForSuiton(in mini, nextAfterSpendMs, nearCap);
         var potionActiveOrReady = FrameQuery.ActionReady(ctx.Frame, Potion.Key)
             || NinjaPolicy.HasStatus(ctx.Frame, BurstPotionGuard.MedicatedStatusId);
         var burst = ctx.BurstClock;
@@ -425,7 +428,7 @@ internal static class NinjaGcdRules
         MudraGoal currentGoal,
         long countdown)
     {
-        if (level < JinLevel || currentGoal != MudraGoal.Suiton)
+        if (!HasSuitonUnlocked(frame, level) || currentGoal != MudraGoal.Suiton)
             return ResolverResult.NoDecision;
 
         return ResolveMudra(frame, MudraGoal.Suiton, target, distance, hostile, countdown);
@@ -509,9 +512,14 @@ internal static class NinjaGcdRules
         };
         if (next is { } seal)
         {
-            return NinjaPolicy.Ready(frame, seal, forecast)
-                ? LocalGcd(seal, ActionTarget.Self, prePull: countdown > 0)
-                : ResolverResult.NoDecision;
+            if (IsSealUnlocked(frame, seal))
+            {
+                if (NinjaPolicy.Ready(frame, seal, forecast))
+                    return LocalGcd(seal, ActionTarget.Self, prePull: countdown > 0);
+                if (!IsSealBlockedInReadyMudra(frame, seal, realSeals, seals, hasPendingNinjutsu, forecast))
+                    return ResolverResult.NoDecision;
+            }
+            // 下一手印未解锁（如未做地/人印职业任务，或宿主误报已解锁但空窗仍不可用）：立即回退释放当前已成形的有效忍术，避免在结印态干等 6 秒超时。
         }
 
         if (hasPendingNinjutsu
@@ -569,15 +577,61 @@ internal static class NinjaGcdRules
         return ResolverResult.Execute(gcd.Intent with { ConfirmPolicy = ConfirmPolicy.LocalDispatch });
     }
 
+    private static bool IsSealUnlocked(ICombatFrame frame, in ActionCatalogEntry seal)
+    {
+        var state = FrameQuery.Action(frame, seal.Key);
+        if (!ActionReadyQuery.TryUnlockedResolved(state, out _))
+            return false;
+
+        // 未进入结印/天地人且天之印当下可直接施放时，地/人印与天之印共享同一套无目标无资源前置；
+        // 若此时目标印位被客户端判为不可用（如未完成 35/45 级职业任务但宿主未识别 UnlockLink），按未解锁降级。
+        if (!NinjaPolicy.IsMudraOrTcjLocked(frame)
+            && FrameQuery.Action(frame, Ten.Key) is { Availability: Availability.Available, IsUnlocked: true, IsUsable: true }
+            && state is { IsUsable: false })
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsSealBlockedInReadyMudra(
+        ICombatFrame frame,
+        in ActionCatalogEntry seal,
+        byte realSeals,
+        byte predictedSeals,
+        bool hasPendingNinjutsu,
+        bool forecast) =>
+        !forecast
+        && !hasPendingNinjutsu
+        && NinjaPolicy.HasStatus(frame, MudraStatus)
+        && realSeals == predictedSeals
+        && frame.ExecutionWindow.GcdRemainingMs is null or <= 0
+        && frame.ExecutionWindow.AnimationLockRemainingMs is null or <= 0
+        && FrameQuery.Action(frame, seal.Key) is { Availability: Availability.Available, IsUsable: false };
+
+    private static bool HasChiUnlocked(ICombatFrame frame, byte level) =>
+        level >= ChiLevel && IsSealUnlocked(frame, Chi);
+
+    private static bool HasJinUnlocked(ICombatFrame frame, byte level) =>
+        level >= JinLevel && IsSealUnlocked(frame, Jin);
+
+    private static bool HasSuitonUnlocked(ICombatFrame frame, byte level) =>
+        HasChiUnlocked(frame, level) && HasJinUnlocked(frame, level);
+
     internal static MudraGoal ChooseKassatsuGoal(ICombatFrame frame, byte level, int targetAoeHits)
     {
+        var hasChi = HasChiUnlocked(frame, level);
+        var hasJin = HasJinUnlocked(frame, level);
         if (!frame.AoeDisabled && targetAoeHits >= 2)
-            return level >= EnhancedKassatsuLevel ? MudraGoal.Goka : level >= ChiLevel ? MudraGoal.Katon : MudraGoal.Fuma;
+            return hasChi
+                ? (level >= EnhancedKassatsuLevel ? MudraGoal.Goka : MudraGoal.Katon)
+                : MudraGoal.Fuma;
 
-        if (level >= EnhancedKassatsuLevel && level >= JinLevel)
+        if (level >= EnhancedKassatsuLevel && hasJin)
             return MudraGoal.Hyosho;
 
-        return level >= ChiLevel ? MudraGoal.Raiton : MudraGoal.Fuma;
+        return hasChi ? MudraGoal.Raiton : MudraGoal.Fuma;
     }
 
     private static MudraGoal ChooseStandardMudraGoal(
@@ -589,13 +643,13 @@ internal static class NinjaGcdRules
         long fightRemainingMs,
         long downtimeInMs)
     {
-        if (level < ChiLevel)
+        if (!HasChiUnlocked(frame, level))
             return MudraGoal.Fuma;
 
         if (!frame.AoeDisabled)
         {
             var dotonMinMs = level >= HollowNozuchiLevel ? 12_000L : 15_000L;
-            if (selfHits >= 3 && dotonStationaryOk && level >= JinLevel && !NinjaPolicy.HasStatus(frame, DotonStatus)
+            if (selfHits >= 3 && dotonStationaryOk && HasJinUnlocked(frame, level) && !NinjaPolicy.HasStatus(frame, DotonStatus)
                 && fightRemainingMs >= dotonMinMs && downtimeInMs >= dotonMinMs)
                 return MudraGoal.Doton;
             if (targetAoeHits >= 3)
@@ -670,11 +724,21 @@ internal static class NinjaGcdRules
             return true;
         }
 
-        if (ctx.AutoDamageDashEnabled
+        // 已紧贴近战圈外且正快速入圈时，不强行交 800ms 突进锁位，稍候入圈打爪/牙无位移版。
+        var closeApproachWait = ctx.ApproachingMeleeSoon
+            && ctx.Distance is <= MeleeRange + 1.5f
+            && ctx.RaijuRemaining > ctx.GcdMs
+            && !ctx.DumpBeforeFightEnd
+            && !ctx.DowntimeSoon;
+
+        if (!ctx.WithinMeleeRange
+            && !closeApproachWait
+            && ctx.AutoDamageDashEnabled
             && !ctx.Frame.IsProactiveAttack
             && ctx.Frame.WorldHints.IsDashSafe != false
             && ctx.Frame.WorldHints.ImminentSpecialMode != WorldSpecialMode.NoMovement
             && DamageDashRangeGuard.Allows(ctx.Frame, ctx.Distance)
+            && !PendingEffectQuery.WasActionRecentlyRejected(ctx.Frame, ForkedRaiju.Key, 500)
             && NinjaPolicy.ReadyOnTarget(ctx.Frame, ForkedRaiju, ctx.Target, ctx.Distance is <= RangedReach, ctx.Forecast))
         {
             result = IntentBuild.Gcd(ForkedRaiju.Key, ctx.Hostile);
@@ -687,17 +751,27 @@ internal static class NinjaGcdRules
 
     private static ActionCatalogEntry? PickCombo(in NinjaGcdContext ctx)
     {
-        if (ctx.SelfHits > 0 && ctx.Level >= HakkeMujinsatsuLevel && ctx.Combo == DeathBlossom.CanonicalId
+        // 月影雷兽牙被危险区/开关拦截时，低目标数下禁止误打血花/八卦清空 700 威力雷兽预备（改为后续飞刀保 GCD）。
+        var protectRaijuFromAoeWipe = ctx.RaijuStacks > 0
+            && ctx.SelfHits < 5
+            && ctx.RaijuRemaining > ctx.GcdMs;
+
+        var allowAreaComboContinue = !protectRaijuFromAoeWipe
+            && (ctx.SelfHits >= 2
+                || (ctx.SelfHits > 0 && ctx.WithinMeleeRange && ctx.Target is { } enemy && !TargetQuery.IsBossOrHighEndTarget(ctx.Frame, in enemy)));
+        if (allowAreaComboContinue && ctx.Level >= HakkeMujinsatsuLevel && ctx.Combo == DeathBlossom.CanonicalId
             && NinjaPolicy.Ready(ctx.Frame, HakkeMujinsatsu, ctx.Forecast))
         {
             return HakkeMujinsatsu;
         }
 
-        // 94 级单体连击强化后，三目标无土遁时仍以单体为优。够不到单体时保留范围输出。
+        // 94 级单体连击强化后，三目标无土遁时仍以单体为优。够不到单体时仅在 2+ 目标且非临近入圈时保留范围输出。
         var areaThreshold = ctx.Level >= MeleeComboMasteryLevel && !NinjaPolicy.HasStatus(ctx.Frame, DotonStatus) ? 4 : 3;
-        var preferAreaCombo = !ctx.Frame.AoeDisabled && ctx.Level >= DeathBlossomLevel
+        var preferAreaCombo = !protectRaijuFromAoeWipe
+            && !ctx.Frame.AoeDisabled && ctx.Level >= DeathBlossomLevel
             && (ctx.SelfHits >= areaThreshold
-                || (ctx.SelfHits >= 2 && !NinjaPolicy.CanReach(ctx.Frame, SpinningEdge, ctx.Target, ctx.WithinMeleeRange)));
+                || (ctx.SelfHits >= 2 && !ctx.ApproachingMeleeSoon
+                    && !NinjaPolicy.CanReach(ctx.Frame, SpinningEdge, ctx.Target, ctx.WithinMeleeRange)));
         if (preferAreaCombo && NinjaPolicy.Ready(ctx.Frame, DeathBlossom, ctx.Forecast))
             return DeathBlossom;
 
@@ -707,6 +781,25 @@ internal static class NinjaGcdRules
                 && (ctx.Kazematoi == 0
                     || (ctx.Kazematoi == 1 && !ctx.InBurst && ctx.FightRemainingMs > 5 * ctx.GcdMs)
                     || (ctx.Kazematoi <= 2 && !ctx.InBurst && ctx.FightRemainingMs > 18_000));
+
+            // 风缠处于安全中段（1–3 层，不会清零也不会溢出 5 层上限）时，若机制反馈推荐安全扇区，无损重排旋风刃↔强甲破点突。
+            if (ctx.Level >= ArmorCrushLevel
+                && ctx.Kazematoi is >= 1 and <= 3
+                && ctx.Target is { } finishEnemy)
+            {
+                var defaultSide = needKazematoi ? JobActionPositional.Flank : JobActionPositional.Rear;
+                var feedback = ctx.Frame.WorldHints.MeleePositional;
+                if (MeleePositionalQuery.TryGetRecommendedSide(
+                    in feedback,
+                    finishEnemy.ObjectId,
+                    defaultSide,
+                    JobActionPositional.OppositePositionalSide(defaultSide),
+                    out var chosenSide))
+                {
+                    needKazematoi = chosenSide == JobActionPositional.Flank;
+                }
+            }
+
             if (needKazematoi && NinjaPolicy.ReadyOnTarget(ctx.Frame, ArmorCrush, ctx.Target, ctx.WithinMeleeRange, ctx.Forecast))
                 return ArmorCrush;
 

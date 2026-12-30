@@ -74,6 +74,22 @@ public sealed class JobMobilityProfileTests
         Assert.True(JobMobilityProfile.ForJob(JobId.Astrologian).IsEmpty);
     }
 
+    [Theory]
+    [InlineData(11389u, 200u)]
+    [InlineData(18325u, 300u)]
+    public void BlueMageDashesRequireTheSpellCost(uint actionId, uint cost)
+    {
+        Assert.True(JobMobilityProfile.TryGetAbility(actionId, out var dash));
+        Assert.Equal(cost, dash.RequiredMpCost);
+        var actions = JobCatalog.For(JobId.BlueMage)!.World.ActionsForLevel(80);
+        var spell = Assert.Single(actions, a => a.ActionId == actionId);
+        Assert.Equal(cost, spell.ResourceCost);
+        Assert.Equal(dash.CastRangeYalms, spell.RangeYalms);
+        Assert.Equal((float)dash.BasePotency, spell.Potency);
+        Assert.Equal(6f, spell.AoeRadiusYalms);
+        Assert.Equal(0.5f, spell.AoeSecondaryPotencyMultiplier);
+    }
+
     [Fact]
     public void ClassifiesBlinkVsSlideDashPreFacingAndBackstepKinematicsAccurately()
     {
@@ -114,7 +130,9 @@ public sealed class JobMobilityProfileTests
         Assert.True(elusive is { IsBackward: true, RequiresPreFacing: true, TravelDistanceYalms: 15f, TargetMode: MobilityTargetMode.SelfBackward });
 
         Assert.True(JobMobilityProfile.TryGetAbility(112u, out var repelling));
-        Assert.True(repelling is { IsBackward: true, CastRangeYalms: 5f, TravelDistanceYalms: 10f, IsFixedDistance: true, TargetMode: MobilityTargetMode.TargetEnemy, Tier: MobilityTier.Tier0PureUtility });
+        Assert.True(repelling is { IsBackward: true, CastRangeYalms: 15f, TravelDistanceYalms: 10f, IsFixedDistance: true, TargetMode: MobilityTargetMode.TargetEnemy, Tier: MobilityTier.Tier0PureUtility });
+        var bardActions = JobCatalog.For(JobId.Bard)!.World.ActionsForLevel(15);
+        Assert.Equal(repelling.CastRangeYalms, Assert.Single(bardActions, a => a.ActionId == 112u).RangeYalms);
 
         Assert.True(JobMobilityProfile.TryGetAbility(7493u, out var yaten));
         Assert.True(yaten is { IsBackward: true, CastRangeYalms: 5f, TravelDistanceYalms: 10f, IsFixedDistance: true, Tier: MobilityTier.Tier2Damaging, RequiredGaugeCost: 10 });
@@ -134,6 +152,29 @@ public sealed class JobMobilityProfileTests
         }
     }
 
+    [Theory]
+    [InlineData(50, 1)]
+    [InlineData(67, 1)]
+    [InlineData(68, 2)]
+    [InlineData(77, 2)]
+    [InlineData(78, 3)]
+    public void EnAvantTracksBothChargeTraits(byte level, byte expected)
+    {
+        Assert.True(JobMobilityProfile.TryGetAbility(16010u, out var dash));
+        Assert.Equal(expected, dash.ResolveMaxCharges(level));
+        var actions = JobCatalog.For(JobId.Dancer)!.World.ActionsForLevel(level);
+        Assert.Equal(expected, Assert.Single(actions, a => a.ActionId == 16010u).Charges);
+    }
+
+    [Fact]
+    public void IcarusUnlocksAtLevelForty()
+    {
+        Assert.True(JobMobilityProfile.TryGetAbility(24295u, out var dash));
+        Assert.Equal(40, dash.UnlockLevel);
+        var actions = JobCatalog.For(JobId.Sage)!.World.ActionsForLevel(40);
+        Assert.Equal(40, Assert.Single(actions, a => a.ActionId == 24295u).Level);
+    }
+
     [Fact]
     public void RemainsBackwardCompatibleWithMovementActionCatalogVetoRules()
     {
@@ -142,6 +183,8 @@ public sealed class JobMobilityProfileTests
         Assert.False(MovementActionCatalog.TryGet(16478u, out _));
         Assert.False(JobMobilityProfile.TryGetAbility(92u, out _));
         Assert.False(JobMobilityProfile.TryGetAbility(16478u, out _));
+        Assert.False(MovementActionCatalog.TryGet(44932u, out _));
+        Assert.False(JobMobilityProfile.TryGetAbility(44932u, out _));
 
         // 既有 MovementActionCatalog 全部条目与 JobMobilityProfile 一一对齐。
         foreach (var job in JobMobilityProfile.AllCombatJobs)
@@ -167,12 +210,35 @@ public sealed class JobMobilityProfileTests
         Assert.Equal(0f, dest.Z, 3);
     }
 
+    [Theory]
+    [InlineData(44930u)]
+    [InlineData(44931u)]
+    public void BeastmasterDashesRequireFullTp(uint actionId)
+    {
+        var lease = MobilityLease.GrantDamagingEarly(0u, MobilityUsageFlags.ReEngage, 5_000, issuedAtMs: 1_000L);
+        ReadOnlySpan<JobMobilityActionRuntime> runtime = [new(actionId, CurrentCharges: 1)];
+        var env = new JobMobilityEnvironmentState(HasValidEnemyTarget: true) { BeastmasterTp = 249 };
+        JobMobilityCandidateBuffer8 buffer = default;
+        Assert.Equal(0, JobMobilityProfile.QueryAvailable(
+            JobId.Beastmaster, 50, 1_000L, MobilityUsageFlags.ReEngage, MobilityExecutionPolicy.Conservative,
+            MobilityUrgency.Routine, in lease, runtime, [], in env, buffer));
+        Assert.True(JobMobilityProfile.TryGetAbility(actionId, out var dash));
+        Assert.True(dash.IsGcd);
+        Assert.Equal(1200, dash.BasePotency);
+        Assert.Equal(250, dash.RequiredGaugeCost);
+        Assert.Equal(15, dash.SharedRecastGroup);
+        env = env with { BeastmasterTp = 250 };
+        Assert.Equal(1, JobMobilityProfile.QueryAvailable(
+            JobId.Beastmaster, 50, 1_000L, MobilityUsageFlags.ReEngage, MobilityExecutionPolicy.Conservative,
+            MobilityUrgency.Routine, in lease, runtime, [], in env, buffer));
+    }
+
     [Fact]
     public void ScalesChargesByLevelAndEnforcesAnchorStatusAndResourcePreconditions()
     {
         JobMobilityCandidateBuffer8 buffer = default;
 
-        // 舞者前冲步：49 级未解锁，50 级 2 层，78 级 3 层。
+        // 舞者前冲步在 68 级和 78 级各增加一层充能。
         Assert.Equal(0, JobMobilityProfile.QueryAvailable(
             JobId.Dancer, 49, 1_000L, MobilityUsageFlags.Evade, MobilityExecutionPolicy.Conservative,
             MobilityUrgency.MechanicAvoidance, default, [], [], default, buffer, assumeReadyWhenUnlisted: true));
@@ -181,7 +247,7 @@ public sealed class JobMobilityProfileTests
             JobId.Dancer, 50, 1_000L, MobilityUsageFlags.Evade, MobilityExecutionPolicy.Conservative,
             MobilityUrgency.MechanicAvoidance, default, [], [], default, buffer, assumeReadyWhenUnlisted: true);
         Assert.Equal(1, lv50Count);
-        Assert.Equal((byte)2, buffer[0].MaxCharges);
+        Assert.Equal((byte)1, buffer[0].MaxCharges);
 
         var lv78Count = JobMobilityProfile.QueryAvailable(
             JobId.Dancer, 78, 1_000L, MobilityUsageFlags.Evade, MobilityExecutionPolicy.Conservative,
@@ -370,16 +436,16 @@ public sealed class JobMobilityProfileTests
             JobId.Summoner, 100, 1_000L, MobilityUsageFlags.ReEngage, MobilityExecutionPolicy.Conservative,
             MobilityUrgency.Routine, in aggressiveLease, smnRt, [JobMobilityProfile.IfritsFavorStatusId], new JobMobilityEnvironmentState(HasValidEnemyTarget: true), dest));
 
-        // 青魔绒绒织 (11401) 移动中或蓝量不足 (< 300 MP) 均不可用，站定且 MP 充足时放行。
+        // 青魔法师施放若隐若现时需站定并持有至少 200 MP。
         ReadOnlySpan<JobMobilityActionRuntime> bluRt = [new(11401u, CurrentCharges: 1)];
         Assert.Equal(0, JobMobilityProfile.QueryAvailable(
             JobId.BlueMage, 80, 1_000L, MobilityUsageFlags.Evade, MobilityExecutionPolicy.Conservative,
             MobilityUrgency.MechanicAvoidance, in empty, bluRt, noStatuses, new JobMobilityEnvironmentState(CurrentMp: 10_000u, PlayerIsMoving: true), dest));
         Assert.Equal(0, JobMobilityProfile.QueryAvailable(
             JobId.BlueMage, 80, 1_000L, MobilityUsageFlags.Evade, MobilityExecutionPolicy.Conservative,
-            MobilityUrgency.MechanicAvoidance, in empty, bluRt, noStatuses, new JobMobilityEnvironmentState(CurrentMp: 200u, PlayerIsMoving: false), dest));
+            MobilityUrgency.MechanicAvoidance, in empty, bluRt, noStatuses, new JobMobilityEnvironmentState(CurrentMp: 199u, PlayerIsMoving: false), dest));
         Assert.Equal(1, JobMobilityProfile.QueryAvailable(
             JobId.BlueMage, 80, 1_000L, MobilityUsageFlags.Evade, MobilityExecutionPolicy.Conservative,
-            MobilityUrgency.MechanicAvoidance, in empty, bluRt, noStatuses, new JobMobilityEnvironmentState(CurrentMp: 500u, PlayerIsMoving: false), dest));
+            MobilityUrgency.MechanicAvoidance, in empty, bluRt, noStatuses, new JobMobilityEnvironmentState(CurrentMp: 200u, PlayerIsMoving: false), dest));
     }
 }

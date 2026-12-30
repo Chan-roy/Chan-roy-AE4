@@ -42,12 +42,12 @@
 
 | Feature | Description |
 | --- | --- |
-| **Combat Routines (ACR)** | Ships with built-in rotation packages for all 23 combat jobs. During combat, decisions are made in real time from cooldowns, job gauges, status effects, and target state, and executed by the host scheduler. External ACRs can also be extended via separate repositories. |
+| **Combat Routines (ACR)** | Ships with built-in rotation packages for all 23 combat jobs. During combat, decisions are made in real time from cooldowns, job gauges, status effects, and target state, and executed by the host scheduler. External ACR packages placed in the `ACR/` directory are loaded as well. |
 | **Encounter & Job Timelines** | Encounter timelines mark boss mechanics and timing anchors, while job timelines plan mitigations, burst windows, and specific actions. Both can be maintained independently or merged into a single file, with C# scripts supporting multi-phase branching. |
 | **Auto Target Selection** | Provides separate targeting strategies for duties, FATEs, Hunts, and Striking Dummies. Auto target selection is decoupled from the combat routine toggle, so it can stay active even when the rotation is paused. |
 | **Floating-Island UI & Quick Controls** | Uses a floating-island status pill and quick panel, and can also be controlled directly from the Dalamud Server Info Bar — left-click to start, pause, or resume the rotation, <kbd>Shift</kbd> + left-click to stop it, and right-click to independently toggle auto target selection. |
 | **Offline Combat Simulator** | Simulate combat and run job rotations locally without launching the game. Supports GUI debugging, single-job smoke tests, and batch loading verification so strategy changes can be validated immediately. |
-| **Dalamud Custom Plugin Repository** | Standard Dalamud plugin format supporting one-click installation and automatic updates via GitHub Releases and a custom plugin repository. External ACRs, third-party timelines, and logs persist in the plugin configuration directory so upgrades do not lose data. |
+| **Dalamud Custom Plugin Repository** | Standard Dalamud plugin format supporting one-click installation and automatic updates via GitHub Releases and a custom plugin repository. External ACRs and logs persist in the plugin configuration directory, while the official content pack ships with the installation directory so upgrades do not lose data. |
 
 ## Quick Start
 
@@ -125,15 +125,15 @@ For more modes and options, see [Simulator Run Modes](docs/combat-routine-simula
 ![Node.js 20+](https://img.shields.io/badge/Node.js-20%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)
 
 1. **Clone the repository**: Use `git clone` instead of downloading the GitHub ZIP archive (ZIP paths use backslashes, which macOS Finder extracts as literal filenames containing backslashes).
-2. **Build host and ACR**: `DalamudDevPath` defaults to XIVLauncherCN. On macOS, pass `-p:DalamudDevPath=...` on the command line pointing to your XIV on Mac Dalamud directory (adjust the version number to match your installation) so you do not need to edit `Directory.Build.props` or risk committing local paths. Also pass `-p:EnableWindowsTargeting=true`, and for ACR add `-p:GenerateTimelineApiDocs=false` (Timeline Validator only generates timeline API docs and crashes on macOS when targeting Windows).
+2. **Build host and ACR**: `DalamudDevPath` defaults to XIVLauncherCN. On macOS, pass `-p:DalamudDevPath=...` on the command line pointing to your XIV on Mac Dalamud directory (adjust the version number to match your installation) so you do not need to edit `Directory.Build.props` or risk committing local paths (`EnableWindowsTargeting` is enabled automatically on non-Windows systems and `GenerateTimelineApiDocs` defaults to `false`).
 
    ```bash
-   dotnet build AEAssist4.sln -c Debug -p:Platform=x64 -p:EnableWindowsTargeting=true -p:DalamudDevPath="$HOME/Library/Application Support/XIV on Mac/dalamud/Hooks/15.0.4.3"
-   dotnet build acr/AEAssist.ACR.sln -c Debug -p:Platform=x64 -p:EnableWindowsTargeting=true -p:GenerateTimelineApiDocs=false -p:DalamudDevPath="$HOME/Library/Application Support/XIV on Mac/dalamud/Hooks/15.0.4.3"
+   dotnet build AEAssist4.sln -c Debug -p:Platform=x64 -p:DalamudDevPath="$HOME/Library/Application Support/XIV on Mac/dalamud/Hooks/15.0.4.3"
+   dotnet build acr/AEAssist.ACR.sln -c Debug -p:Platform=x64 -p:DalamudDevPath="$HOME/Library/Application Support/XIV on Mac/dalamud/Hooks/15.0.4.3"
    ```
 
 3. **Load in-game**: In `/xlsettings` → **Experimental → Dev Plugin Locations**, add the Wine path `Z:\Users\<user>\<repo-path>\Output\Debug\AEAssist4\AEAssist4.dll`.
-4. **Prepare timeline data**: Dev builds do not bundle timeline data. Run `powershell -File tools/stage-dev-timelines.ps1 -Configuration Debug` (or copy `acr/config/timelines/_baseline/` directly to `Output/Debug/Timelines/_baseline/`).
+4. **Prepare content pack data**: Dev builds do not bundle runtime content. Run `powershell -File tools/stage-dev-timelines.ps1 -Configuration Debug` (mirrors `data/packs/_official/` to `Output/Debug/Packs/_official/`).
 
 **Known Limitations**
 
@@ -181,10 +181,10 @@ In headless cloud Linux containers or CI environments, you can build both the ho
 | Area | Entry Points & References |
 | --- | --- |
 | **Built-in Job Rotations** | [Existing Job Packages](acr/src/) · [ACR Docs Index](acr/docs/README.md) · [Job Action & Gauge Contracts](docs/contracts/jobs.md) |
-| **External ACR Development** | [External ACR Starter Template](templates/ExternalAcr/README.md) · [ACR Authoring Guide](docs/combat-routine-package-authoring.md) · [External ACR Repository Spec](docs/contracts/external-acr-repo-v1.md) |
-| **Combat Timelines** | [Timeline Format Reference](docs/combat-routine-timeline-format.md) · [Timeline Repository Spec](docs/contracts/timeline-repository-v1.md) |
-| **Host Architecture & UI** | [Host Architecture](docs/architecture.md) · [Floating-Island UI Guide](docs/ui-islands.md) · [Host Docs Index](docs/README.md) |
-| **Targeting & Field Debugging** | [Auto Target Selection Rules](docs/target-selector.md) · [Field Testing Guide](docs/field-testing.md) |
+| **External ACR Development** | [External ACR Starter Template](templates/ExternalAcr/README.md) · [ACR Authoring Guide](docs/combat-routine-package-authoring.md) |
+| **Timelines & Content Packs** | [Timeline Format Reference](docs/combat-routine-timeline-format.md) · [Content Packs & Data Distribution](docs/content-packs.md) |
+| **Mechanics & Duty Flow** | [Mechanics & Duty Flow](docs/mechanics-and-dutyflow.md) · [Auto Target Selection Rules](docs/target-selector.md) |
+| **Host Architecture, UI & Debugging** | [Host Architecture](docs/architecture.md) · [Floating-Island UI Guide](docs/ui-islands.md) · [Field Testing Guide](docs/field-testing.md) · [Host Docs Index](docs/README.md) |
 
 <details>
 <summary><strong>Pre-commit Verification</strong></summary>
@@ -202,13 +202,13 @@ Commit messages must follow [CONTRIBUTING.md](CONTRIBUTING.md) (enable the local
 <details>
 <summary><strong>Maintainers: Building a Release &amp; Publishing</strong></summary>
 
-To run a fast local Release build of the host and built-in ACRs (plus `Timelines/_baseline/` and `Duties/`, skipping tests, tools, and zips), run `.\build-release.bat`; to build and package everything locally without publishing, run:
+To run a fast local Release build of the host and built-in ACRs (plus `Packs/_official/` content pack staging, skipping tests, tools, and zips), run `.\build-release.bat`; to build and package everything locally without publishing, run:
 
 ```powershell
 .\build-release.bat full
 ```
 
-Outputs are written to `Output/Release/AEAssist4.zip` (a flat Dalamud package containing the plugin, all 23 built-in ACRs, `Timelines/_baseline/`, `Duties/`, and `TimelineSkills/`) and `Output/Release/pluginmaster.json`.
+Outputs are written to `Output/Release/AEAssist4.zip` (a flat Dalamud package containing the plugin, all 23 built-in ACRs, the `Packs/_official/` content pack, and `TimelineSkills/`) and `Output/Release/pluginmaster.json`.
 
 Before publishing an official release, install and authenticate the GitHub CLI (`gh auth login`), then run the script matching the desired version bump (add `-DryRun` to preview without touching git or GitHub):
 

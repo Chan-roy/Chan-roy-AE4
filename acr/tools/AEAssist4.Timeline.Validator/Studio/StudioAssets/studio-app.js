@@ -759,39 +759,18 @@
     try {
       await syncEncounterHashIfNeeded();
       const srv = S.state.serverState || {};
-      let deployRepo;
-      if (mode === 'deploy') {
-        deployRepo = 'local';
-      }
       const savePayload = {
         mode, encounterJson: sendEnc ? JSON.stringify(S.state.encounterDoc, null, 2) : null,
         jobJson: sendJob ? JSON.stringify(S.state.jobDoc, null, 2) : null,
         encounterPath: srv.encounter ? srv.encounter.path : null, jobPath: sendJob && srv.job ? srv.job.path : null,
         scripts: sendJob ? S.state.scripts.map(s => ({ relativePath: s.relativePath, content: s.content })) : [], backup: true,
-        repository: deployRepo
+        // Deploy requires an explicit non-reserved target packId or draftId (never defaults to 'local').
+        packId: null
       };
-      let res;
-      try {
-        res = await apiJson('/api/save', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(savePayload)
-        });
-      } catch (saveErr) {
-        if (mode === 'inplace' && saveErr && saveErr.errorCode === 'STUDIO-MANAGED-REPO-INPLACE') {
-          const repoId = (saveErr.errorArgs && saveErr.errorArgs.repoId) || '';
-          const msg = S.t('confirm.managedRepoOverwrite', repoId);
-          if (window.confirm(msg)) {
-            res = await apiJson('/api/save', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(Object.assign({}, savePayload, { allowManagedRepoInPlace: true }))
-            });
-          } else {
-            return;
-          }
-        } else {
-          throw saveErr;
-        }
-      }
+      const res = await apiJson('/api/save', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(savePayload)
+      });
       if (sendEnc) S.state.encounterDirty = false;
       if (sendJob) S.state.jobDirty = false;
       if (res.validation) { S.state.lastReport = res.validation; }
@@ -978,8 +957,8 @@
   $('btnAddScript').addEventListener('click', () => {
     if (!S.state.jobDoc) return;
     let idx = S.state.scripts.length + 1;
-    while (S.state.scripts.some(s => s.relativePath === `scripts/CustomPlan${idx}.cs`)) idx++;
-    const rel = `scripts/CustomPlan${idx}.cs`;
+    while (S.state.scripts.some(s => s.relativePath === `CustomPlan${idx}.cs`)) idx++;
+    const rel = `CustomPlan${idx}.cs`;
     const phaseId = (S.state.activePhaseId && S.state.activePhaseId !== 'global') ? S.state.activePhaseId : 'p1';
     S.pushUndo();
     const content = `using AEAssist4.CombatRoutine.Contracts;\n\nnamespace TimelineScripts;\n\npublic sealed class CustomPlan${idx}Script : ITimelineJobScript\n{\n    public void Configure(ITimelineJobPlan plan)\n    {\n        plan.Phases("${phaseId}");\n        plan.OnMechanic("${phaseId}", 10001, occurrence: 1, TimelineAnchor.Impact, leadMs: 3000, windowMs: 2000)\n            .Note("自定义机制监听", "Custom mechanic watch")\n            .Run(OnMechanicCheck);\n    }\n\n    private static void OnMechanicCheck(in CombatFrame frame, ITimelineJobContext ctx)\n    {\n        // Inspect frame/facts and invoke ACR commands via ctx.InvokeCommand(...)\n    }\n}\n`;

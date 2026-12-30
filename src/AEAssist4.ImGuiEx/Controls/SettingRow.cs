@@ -8,9 +8,9 @@ using Dalamud.Interface.Utility.Raii;
 namespace AEAssist4.ImGuiEx.Controls;
 
 /// <summary>
-/// 现代双栏设置行：左侧展示主标题、可选徽章与弱化说明（支持已修改强调竖条），右侧固定宽度右对齐控件。
-/// 彻底统一全站「左文案右控件」布局，避免滑块/下拉框参差不齐。
+/// 双栏设置行：左侧标题与徽章，右侧控件，说明在下方整行折行。
 /// </summary>
+[System.Diagnostics.CodeAnalysis.SuppressMessage("AEAssist4", "AEAS0011", Justification = "UI-thread-only bounded control ID prefix cache.")]
 public static class SettingRow
 {
     /// <summary>默认滑块逻辑宽度。</summary>
@@ -22,6 +22,39 @@ public static class SettingRow
     private const float RowPadY = 5f;
     private const float ResetButtonSide = 24f;
     private const float ModifiedBarWidth = 2.5f;
+    private const int MaxCachedControlIds = 512;
+
+    private const byte PrefixSwitch = 1;
+    private const byte PrefixSliderFloat = 2;
+    private const byte PrefixSliderInt = 3;
+    private const byte PrefixCombo = 4;
+    private const byte PrefixColor = 5;
+    private const byte PrefixReset = 6;
+
+    private static readonly Dictionary<(byte Kind, string Id), string> ControlIdCache = new();
+
+    private static string CachedControlId(byte kind, string id)
+    {
+        var key = (kind, id);
+        if (ControlIdCache.TryGetValue(key, out var cached))
+            return cached;
+
+        var prefix = kind switch
+        {
+            PrefixSwitch => "##sr-sw-",
+            PrefixSliderFloat => "##sr-sf-",
+            PrefixSliderInt => "##sr-si-",
+            PrefixCombo => "##sr-cb-",
+            PrefixColor => "##sr-cl-",
+            PrefixReset => "##sr-rst-",
+            _ => "##sr-",
+        };
+        var created = string.Concat(prefix, id);
+        if (ControlIdCache.Count >= MaxCachedControlIds)
+            ControlIdCache.Clear();
+        ControlIdCache[key] = created;
+        return created;
+    }
 
     /// <summary>绘制开关行（右侧 <see cref="IslandSwitch"/>）。返回是否发生变化。</summary>
     public static bool Toggle(
@@ -39,18 +72,18 @@ public static class SettingRow
         bool enabled = true)
     {
         var accent = accentColor ?? UiColors.Accent();
-        var toggled = false;
-        var current = value;
-
-        DrawLayout(id, label, description, modified, onReset, resetTooltip, badge, badgeColor,
-            rightWidthLogical: IslandSwitch.Width,
-            drawRight: () =>
+        bool toggled;
+        using (ImRaii.PushId(id))
+        {
+            var layout = PrepareRow(id, label, modified, onReset, resetTooltip, badge, badgeColor, IslandSwitch.Width, fitItemWidth: false);
+            using (ImRaii.Group())
             {
                 var swY = ImGui.GetCursorPosY() + MathF.Max(0f, (ImGui.GetFrameHeight() - IslandSwitch.Height * ImGuiHelpers.GlobalScale) * 0.5f);
                 ImGui.SetCursorPosY(swY);
-                if (IslandSwitch.Draw($"##sr-sw-{id}", label, current, accent, enabled))
-                    toggled = true;
-            });
+                toggled = IslandSwitch.Draw(CachedControlId(PrefixSwitch, id), label, value, accent, enabled);
+            }
+            FinishRow(in layout, description, modified);
+        }
 
         nextValue = toggled ? !value : value;
         return toggled;
@@ -70,22 +103,42 @@ public static class SettingRow
         Action? onReset = null,
         string? resetTooltip = null,
         bool enabled = true)
+        => SliderFloat(id, label, ref value, min, max, out _, format, widthLogical, description, modified, onReset, resetTooltip, enabled);
+
+    /// <summary>返回本帧值是否变化，并单独报告滑块是否在编辑后失去激活状态。</summary>
+    public static bool SliderFloat(
+        string id,
+        string label,
+        ref float value,
+        float min,
+        float max,
+        out bool deactivatedAfterEdit,
+        string format = "%.2f",
+        float widthLogical = DefaultSliderWidth,
+        string? description = null,
+        bool modified = false,
+        Action? onReset = null,
+        string? resetTooltip = null,
+        bool enabled = true)
     {
-        var changed = false;
-        var current = value;
-        DrawLayout(id, label, description, modified, onReset, resetTooltip, badge: null, badgeColor: null,
-            rightWidthLogical: widthLogical,
-            drawRight: () =>
+        bool changed;
+        bool edited;
+        using (ImRaii.PushId(id))
+        {
+            var layout = PrepareRow(id, label, modified, onReset, resetTooltip, badge: null, badgeColor: null, widthLogical, fitItemWidth: true);
+            using (ImRaii.Group())
             {
+                if (layout.FitItemWidth)
+                    ImGui.SetNextItemWidth(layout.RightWidth);
                 using (UiLayout.Disabled(!enabled))
                 {
-                    ImGui.SetNextItemWidth(widthLogical * ImGuiHelpers.GlobalScale);
-                    if (UiInput.SliderFloat($"##sr-sf-{id}", ref current, min, max, format))
-                        changed = true;
+                    changed = UiInput.SliderFloat(CachedControlId(PrefixSliderFloat, id), ref value, min, max, format);
+                    edited = ImGui.IsItemDeactivatedAfterEdit();
                 }
-            });
-        if (changed)
-            value = current;
+            }
+            FinishRow(in layout, description, modified);
+        }
+        deactivatedAfterEdit = edited;
         return changed;
     }
 
@@ -103,22 +156,42 @@ public static class SettingRow
         Action? onReset = null,
         string? resetTooltip = null,
         bool enabled = true)
+        => SliderInt(id, label, ref value, min, max, out _, format, widthLogical, description, modified, onReset, resetTooltip, enabled);
+
+    /// <summary>返回本帧值是否变化，并单独报告滑块是否在编辑后失去激活状态。</summary>
+    public static bool SliderInt(
+        string id,
+        string label,
+        ref int value,
+        int min,
+        int max,
+        out bool deactivatedAfterEdit,
+        string format = "%d",
+        float widthLogical = DefaultSliderWidth,
+        string? description = null,
+        bool modified = false,
+        Action? onReset = null,
+        string? resetTooltip = null,
+        bool enabled = true)
     {
-        var changed = false;
-        var current = value;
-        DrawLayout(id, label, description, modified, onReset, resetTooltip, badge: null, badgeColor: null,
-            rightWidthLogical: widthLogical,
-            drawRight: () =>
+        bool changed;
+        bool edited;
+        using (ImRaii.PushId(id))
+        {
+            var layout = PrepareRow(id, label, modified, onReset, resetTooltip, badge: null, badgeColor: null, widthLogical, fitItemWidth: true);
+            using (ImRaii.Group())
             {
+                if (layout.FitItemWidth)
+                    ImGui.SetNextItemWidth(layout.RightWidth);
                 using (UiLayout.Disabled(!enabled))
                 {
-                    ImGui.SetNextItemWidth(widthLogical * ImGuiHelpers.GlobalScale);
-                    if (UiInput.SliderInt($"##sr-si-{id}", ref current, min, max))
-                        changed = true;
+                    changed = UiInput.SliderInt(CachedControlId(PrefixSliderInt, id), ref value, min, max);
+                    edited = ImGui.IsItemDeactivatedAfterEdit();
                 }
-            });
-        if (changed)
-            value = current;
+            }
+            FinishRow(in layout, description, modified);
+        }
+        deactivatedAfterEdit = edited;
         return changed;
     }
 
@@ -135,16 +208,18 @@ public static class SettingRow
         string? resetTooltip = null,
         bool enabled = true)
     {
-        DrawLayout(id, label, description, modified, onReset, resetTooltip, badge: null, badgeColor: null,
-            rightWidthLogical: widthLogical,
-            drawRight: () =>
+        using (ImRaii.PushId(id))
+        {
+            var layout = PrepareRow(id, label, modified, onReset, resetTooltip, badge: null, badgeColor: null, widthLogical, fitItemWidth: true);
+            using (ImRaii.Group())
             {
+                if (layout.FitItemWidth)
+                    ImGui.SetNextItemWidth(layout.RightWidth);
                 using (UiLayout.Disabled(!enabled))
-                {
-                    ImGui.SetNextItemWidth(widthLogical * ImGuiHelpers.GlobalScale);
-                    UiSelect.Combo($"##sr-cb-{id}", preview, drawOptions);
-                }
-            });
+                    UiSelect.Combo(CachedControlId(PrefixCombo, id), preview, drawOptions);
+            }
+            FinishRow(in layout, description, modified);
+        }
     }
 
     /// <summary>绘制 RGB 颜色选择行（右侧紧凑 <see cref="ColorChipPicker"/>）。</summary>
@@ -158,22 +233,28 @@ public static class SettingRow
         string? resetTooltip = null,
         bool enabled = true)
     {
-        var changed = false;
-        var current = color;
         var chipW = ColorChipPicker.MeasureWidth() / MathF.Max(0.5f, ImGuiHelpers.GlobalScale);
-        DrawLayout(id, label, description, modified, onReset, resetTooltip, badge: null, badgeColor: null,
-            rightWidthLogical: chipW,
-            drawRight: () =>
+        bool changed;
+        using (ImRaii.PushId(id))
+        {
+            var layout = PrepareRow(id, label, modified, onReset, resetTooltip, badge: null, badgeColor: null, chipW, fitItemWidth: false);
+            using (ImRaii.Group())
             {
                 using (UiLayout.Disabled(!enabled))
-                {
-                    if (ColorChipPicker.Draw($"##sr-cl-{id}", ref current))
-                        changed = true;
-                }
-            });
-        if (changed)
-            color = current;
+                    changed = ColorChipPicker.Draw(CachedControlId(PrefixColor, id), ref color);
+            }
+            FinishRow(in layout, description, modified);
+        }
         return changed;
+    }
+
+    /// <summary>纯函数：计算设置行右侧控件槽位的实际屏幕宽度（按可用宽度的 58% 上限与逻辑目标宽度的较小值）。</summary>
+    public static float ComputeRightColumnWidth(float availableWidth, float rightWidthLogical, float scale)
+    {
+        var safeScale = float.IsFinite(scale) && scale > 0f ? scale : 1f;
+        var availW = MathF.Max(120f * safeScale, float.IsFinite(availableWidth) ? availableWidth : 0f);
+        var desired = MathF.Max(24f, float.IsFinite(rightWidthLogical) ? rightWidthLogical : 24f) * safeScale;
+        return MathF.Min(availW * 0.58f, desired);
     }
 
     /// <summary>绘制自定义右侧控件行。</summary>
@@ -188,37 +269,85 @@ public static class SettingRow
         string? resetTooltip = null,
         string? badge = null,
         Vector4? badgeColor = null)
-        => DrawLayout(id, label, description, modified, onReset, resetTooltip, badge, badgeColor, rightWidthLogical, drawRight);
+    {
+        using (ImRaii.PushId(id))
+        {
+            var layout = PrepareRow(id, label, modified, onReset, resetTooltip, badge, badgeColor, rightWidthLogical, fitItemWidth: false);
+            using (ImRaii.Group())
+                drawRight();
+            FinishRow(in layout, description, modified);
+        }
+    }
 
-    private static void DrawLayout(
+    /// <summary>绘制自定义右侧控件行，并向回调传入按当前可用宽度钳制后的右侧槽位屏幕宽度。</summary>
+    public static void Custom(
         string id,
         string label,
-        string? description,
+        float rightWidthLogical,
+        Action<float> drawRight,
+        string? description = null,
+        bool modified = false,
+        Action? onReset = null,
+        string? resetTooltip = null,
+        string? badge = null,
+        Vector4? badgeColor = null)
+    {
+        using (ImRaii.PushId(id))
+        {
+            var layout = PrepareRow(id, label, modified, onReset, resetTooltip, badge, badgeColor, rightWidthLogical, fitItemWidth: false);
+            using (ImRaii.Group())
+                drawRight(layout.RightWidth);
+            FinishRow(in layout, description, modified);
+        }
+    }
+
+    private readonly struct RowLayout
+    {
+        public readonly float Scale;
+        public readonly Vector2 StartScreen;
+        public readonly float AvailW;
+        public readonly float LeftInset;
+        public readonly float RowTopScreenY;
+        public readonly float LeftBottomY;
+        public readonly float RightWidth;
+        public readonly bool FitItemWidth;
+
+        public RowLayout(float scale, Vector2 startScreen, float availW, float leftInset, float rowTopScreenY, float leftBottomY, float rightWidth, bool fitItemWidth)
+        {
+            Scale = scale;
+            StartScreen = startScreen;
+            AvailW = availW;
+            LeftInset = leftInset;
+            RowTopScreenY = rowTopScreenY;
+            LeftBottomY = leftBottomY;
+            RightWidth = rightWidth;
+            FitItemWidth = fitItemWidth;
+        }
+    }
+
+    private static RowLayout PrepareRow(
+        string id,
+        string label,
         bool modified,
         Action? onReset,
         string? resetTooltip,
         string? badge,
         Vector4? badgeColor,
         float rightWidthLogical,
-        Action drawRight)
+        bool fitItemWidth)
     {
         var scale = ImGuiHelpers.GlobalScale;
         var startScreen = ImGui.GetCursorScreenPos();
         var startX = ImGui.GetCursorPosX();
         var availW = MathF.Max(120f * scale, ImGui.GetContentRegionAvail().X);
         var hasReset = onReset is not null;
-        var resetSpace = hasReset ? (ResetButtonSide + 6f) * scale : 0f;
-        var rightW = MathF.Min(availW * 0.58f, MathF.Max(24f, rightWidthLogical) * scale);
+        var rightW = ComputeRightColumnWidth(availW, rightWidthLogical, scale);
         var leftInset = modified ? 9f * scale : 0f;
-        var leftMaxW = MathF.Max(80f * scale, availW - rightW - resetSpace - 14f * scale - leftInset);
-
-        using var scopeId = ImRaii.PushId(id);
 
         ImGui.SetCursorPosY(ImGui.GetCursorPosY() + RowPadY * scale);
         var rowTopY = ImGui.GetCursorPosY();
         var rowTopScreenY = ImGui.GetCursorScreenPos().Y;
 
-        // 左侧标题、可选徽章与说明。
         ImGui.SetCursorPosX(startX + leftInset);
         using (ImRaii.Group())
         {
@@ -228,17 +357,6 @@ public static class SettingRow
             {
                 ImGui.SameLine(0f, 6f * scale);
                 StatusBadge.Draw(badge, badgeColor ?? UiColors.Info);
-            }
-
-            if (!string.IsNullOrWhiteSpace(description))
-            {
-                var smallSize = UiFont.SmallSize;
-                var descPos = ImGui.GetCursorScreenPos();
-                var descColor = ImGui.GetColorU32(modified ? UiColors.Mix(UiColors.Accent(), UiColors.TextPrimary, 0.35f) : UiColors.IslandGrip);
-                var wrap = MathF.Max(60f * scale, leftMaxW);
-                var descSize = UiFont.MeasureWrapped(description, smallSize, wrap);
-                UiFont.DrawWrapped(ImGui.GetWindowDrawList(), descPos, descColor, description, smallSize, wrap);
-                ImGui.Dummy(new Vector2(wrap, descSize.Y));
             }
         }
 
@@ -250,31 +368,44 @@ public static class SettingRow
         {
             var resetX = rightStartX - (ResetButtonSide + 6f) * scale;
             ImGui.SetCursorPos(new Vector2(resetX, rowTopY));
-            if (IslandButton.Icon($"##sr-rst-{id}", IslandGlyph.Reset, filled: false, resetTooltip ?? string.Empty))
+            if (IslandButton.Icon(CachedControlId(PrefixReset, id), IslandGlyph.Reset, filled: false, resetTooltip ?? string.Empty))
                 onReset?.Invoke();
             if (!string.IsNullOrEmpty(resetTooltip))
                 UiTooltip.ForLast(resetTooltip);
         }
 
         ImGui.SetCursorPos(new Vector2(rightStartX, rowTopY));
-        using (ImRaii.Group())
-        {
-            drawRight();
-        }
+        return new RowLayout(scale, startScreen, availW, leftInset, rowTopScreenY, leftBottomY, rightW, fitItemWidth);
+    }
 
+    private static void FinishRow(in RowLayout layout, string? description, bool modified)
+    {
         var rightBottomY = ImGui.GetItemRectMax().Y;
-        var rowBottomScreenY = MathF.Max(leftBottomY, rightBottomY);
+        var rowBottomScreenY = MathF.Max(layout.LeftBottomY, rightBottomY);
+
+        if (!string.IsNullOrWhiteSpace(description))
+        {
+            var descPos = new Vector2(layout.StartScreen.X + layout.LeftInset, rowBottomScreenY);
+            var descColor = ImGui.GetColorU32(modified ? UiColors.Mix(UiColors.Accent(), UiColors.TextPrimary, 0.35f) : UiColors.IslandGrip);
+            var width = layout.AvailW - layout.LeftInset;
+            var fontSize = UiFont.CaptionSize;
+            var height = UiFont.MeasureWrapped(description, fontSize, width).Y;
+            UiFont.DrawWrapped(ImGui.GetWindowDrawList(), descPos, descColor, description, fontSize, width);
+            ImGui.SetCursorScreenPos(descPos);
+            ImGui.Dummy(new Vector2(width, height));
+            rowBottomScreenY = ImGui.GetItemRectMax().Y;
+        }
 
         if (modified)
         {
             var drawList = ImGui.GetWindowDrawList();
             drawList.AddRectFilled(
-                new Vector2(startScreen.X, rowTopScreenY + 2f * scale),
-                new Vector2(startScreen.X + ModifiedBarWidth * scale, rowBottomScreenY - 2f * scale),
+                new Vector2(layout.StartScreen.X, layout.RowTopScreenY + 2f * layout.Scale),
+                new Vector2(layout.StartScreen.X + ModifiedBarWidth * layout.Scale, rowBottomScreenY - 2f * layout.Scale),
                 ImGui.GetColorU32(UiColors.Accent()),
-                ModifiedBarWidth * 0.5f * scale);
+                ModifiedBarWidth * 0.5f * layout.Scale);
         }
 
-        ImGui.SetCursorScreenPos(new Vector2(startScreen.X, rowBottomScreenY + RowPadY * scale));
+        ImGui.SetCursorScreenPos(new Vector2(layout.StartScreen.X, rowBottomScreenY + RowPadY * layout.Scale));
     }
 }

@@ -41,14 +41,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/debug-rpc-preflight.ps
 
 常见状态码：`401 unauthorized`（令牌错误/缺失）、`403 forbidden-host`（非回环 `Host`）、`400 bad-request`（含 POST 缺 `Content-Length` 或未知日志级别）、`405`（路径对但方法错）、`429 busy`（并发上限 `MaxConcurrentRequests=4`，第 5 个直接拒）、`503 framework-thread-timeout`（2 秒 `RequestTimeout` 内未排到框架线程）或 `stopped`、`500 routing-failed`。
 
-## 全部 11 个 section（按 4 个 `IDebugStateProvider` 分组）
+## 全部 13 个 section（按 6 个 `IDebugStateProvider` 分组）
 
 枚举一律输出名称而非数字（如 `"jobId": "Bard"`）。
 
 1. **`CombatRoutineDebugStateProvider`（8 个 section）**：
    - `identity`：`epoch`、`rotationKey`、`jobId`、`isEnabled`、`isPaused`、`isStopped`、`noCastingStatusId`、`diagnosticsEnabled`（`ProjectIdentity`）
    - `frame`：`sampledAtMs`、`territoryId`、`runtimeSessionId`、`player`、`currentTargetObjectId`、`encounter`、`party`/`partyCount`、`entities`/`entityCount`、`statuses`/`statusCount`（集合按 `limits.MaxCollectionItems` 截断，`ProjectFrame`）
-   - `state`：`nowMs`、`actorId`、`gcdRemainingMs`、`gcdDurationMs`、`animationLockMs`、`isCasting`、`gcdCycle`、`maxWeaves`、`allowTripleWeave`、`latencyMs`、`safetyMarginMs`、`weaveLockBudgetMs`、`actionsSuppressed`、`desiredPositional`、`bossMod`（`holdCasts`、`forceCancelCast`、`suppressActions`、`externalNoCasting`、`maxCastTimeMs`、`raidwideAtMs`、`tankBusterAtMs`、`knockbackAtMs`）（`ProjectState`）
+   - `state`：`nowMs`、`actorId`、`gcdRemainingMs`、`gcdDurationMs`、`animationLockMs`、`isCasting`、`gcdCycle`、`maxWeaves`、`allowTripleWeave`、`latencyMs`、`safetyMarginMs`、`weaveLockBudgetMs`、`actionsSuppressed`、`desiredPositional`、`worldHints`（`holdCasts`、`forceCancelCast`、`suppressActions`、`externalNoCasting`、`maxCastTimeMs`、`raidwideAtMs`、`tankBusterAtMs`、`knockbackAtMs`）（`ProjectState`）
    - `window`：`gcdCycle`、`gcdDurationMs`、`gcdRemainingMs`、`gcdQueueOpenMs`、`animationLockRemainingMs`、`weavesThatFit`、`allowedWeaves`、`confirmedWeaveCount`、`submittedWeaveReservations`、`remainingWeaveCapacity`、`canSubmitGcd`、`ogcdQueueOpen`、`canSubmitOgcd`、`secondHalfOpen`、`closedForCycle`（`ProjectWindow`）
    - `scheduler`：`planState`、`lastResult`、`attemptCount`、`diagnosticCount`、`diagnostics` 环形缓冲（最新在尾部，超限附 `diagnosticsTruncated`）（`ProjectScheduler`）
    - `verdicts`：裁决寄存器（诊断关闭时返回 `NotPublished`；详见下节）（`ProjectVerdicts`）
@@ -60,6 +60,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/debug-rpc-preflight.ps
    - `stats`：`skillSpeed`/`spellSpeed`/`criticalHit`/`directHit`/`determination`、由 `JobCatalog.ForGauge` 注入的 `IJobClient.StatsDebugFields`、`gcdDurationMs`/`gcdRemainingMs`/`gcdBaseMs`/`gcdReductionMs`
 4. **`FrameworkDebugStateProvider`**：
    - `runtime`：`baseDir`、`logDir`、`coreVersion`、`logLevel`、`rpc` 状态（`enabled`/`bound`/`url`/`failureReason`）
+5. **`MechanicsDebugStateProvider`**：
+   - `mechanics`：`config`（开关、移动接管、冲突拦截、有效激活态）、`engine`（`territoryId`/`dutyKey`/`scriptState`/`activeStageId`/脚本错误与负缓存）、`arenaGate`、`dynamicFloor`、活跃危险/槽位/受击追踪与移动仲裁摘要
+6. **`DutyFlowDebugStateProvider`**：
+   - `duty-flow`：`enabled`、`isPaused`、`inDuty`、`isRecording`、`cycle`（进退本状态机、轮次计数、错误详情）、当前节点进度、目录哈希、看门狗、导航与追踪环形缓冲
 
 ## `verdicts`：裁决寄存器
 

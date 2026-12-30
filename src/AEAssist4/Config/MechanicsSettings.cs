@@ -29,6 +29,32 @@ public sealed class RadarUiSettings
     /// <summary>是否在 2D 战术雷达上绘制首领与精英目标的判定范围圈。</summary>
     public bool ShowBossHitboxRings { get; set; } = true;
 
+    /// <summary>是否在 2D 战术雷达中心（无场地边界时为主角周围）绘制 5 yalms / 10 yalms 同心距离参考环与十字准线（默认隐藏）。</summary>
+    public bool ShowRangeRings { get; set; }
+
+    /// <summary>是否开启 2D 战术雷达鼠标穿透（默认关闭；HUD 布局编辑模式下临时恢复操作）。</summary>
+    public bool ClickThrough { get; set; }
+
+    /// <summary>是否锁定 2D 战术雷达位置与尺寸（默认关闭；锁定后禁止拖动与缩放，但仍可点击雷达上的按钮；HUD 布局编辑模式下临时解锁）。</summary>
+    public bool LockPosition { get; set; }
+
+    private OverlayVisibilityMode? _visibility;
+
+    public OverlayVisibilityMode Visibility
+    {
+        get => _visibility ?? OverlayVisibilityMode.Always;
+        set => _visibility = value;
+    }
+
+    // Accept legacy JSON without overriding an explicit mode in either property order.
+    public bool AutoHideOutOfCombat
+    {
+        set => _visibility ??= value ? OverlayVisibilityMode.CombatOnly : OverlayVisibilityMode.Always;
+    }
+
+    /// <summary>是否使用透明背景显示 2D 战术雷达（默认关闭；隐藏标题栏、底色与外框）。</summary>
+    public bool TransparentBackground { get; set; }
+
     /// <summary>是否在 3D 场景与 2D 雷达上显示弹跳垫、传送门、交互与特殊技能等非平面引导。</summary>
     public bool ShowTraversalGuides { get; set; } = true;
 
@@ -42,6 +68,7 @@ public sealed class RadarUiSettings
     public void Normalize()
     {
         ZoomScale = float.IsFinite(ZoomScale) ? Math.Clamp(ZoomScale, 0.5f, 3.0f) : 1.0f;
+        Visibility = Visibility.Normalize();
     }
 }
 
@@ -158,6 +185,17 @@ public sealed class MechanicsDebugOverlaySettings
     public bool ShowCorridorCells { get; set; }
 }
 
+/// <summary>野外遭遇脚本成熟度筛选策略。</summary>
+public enum OverworldMaturityPolicy : byte
+{
+    /// <summary>仅启用已验证（Verified）条目（默认）。</summary>
+    VerifiedOnly = 0,
+    /// <summary>启用已验证与社区贡献（Verified + Contributed）条目。</summary>
+    IncludeContributed = 1,
+    /// <summary>启用全部未移除条目（含 WIP）。</summary>
+    IncludeAllWip = 2
+}
+
 /// <summary>Top-level persistent configuration for the Mechanics avoidance solver and 2D tactical radar.</summary>
 [Serializable]
 public sealed class MechanicsSettings
@@ -210,6 +248,15 @@ public sealed class MechanicsSettings
     /// <summary>机制避险规划器调度职业位移技能的授权策略（默认保守：自动使用 Tier 0 纯位移与冲刺，Tier 2 带威力突进仅限有效租约或救命危局）。</summary>
     public MobilityExecutionPolicy MobilityPolicy { get; set; } = MobilityExecutionPolicy.Conservative;
 
+    /// <summary>是否启用野外遭遇机制脚本（FATE 首领 / 任务单人战 / 金碟 GATE / 狩猎回退）。</summary>
+    public bool EnableOverworldEncounters { get; set; } = true;
+
+    /// <summary>野外遭遇脚本成熟度筛选策略（默认仅启用 Verified）。</summary>
+    public OverworldMaturityPolicy OverworldMaturity { get; set; } = OverworldMaturityPolicy.VerifiedOnly;
+
+    /// <summary>狩猎恶名精英是否优先使用内置 <see cref="HuntEncounterModule"/>（默认开启，避免双触发与回归）。</summary>
+    public bool PreferBuiltInHunts { get; set; } = true;
+
     /// <summary>2D radar and minimal 3D ground projection UI settings.</summary>
     public RadarUiSettings Radar { get; set; } = new();
 
@@ -254,6 +301,9 @@ public sealed class MechanicsSettings
         MobilityPolicy = Enum.IsDefined(MobilityPolicy)
             ? MobilityPolicy
             : MobilityExecutionPolicy.Conservative;
+        OverworldMaturity = Enum.IsDefined(OverworldMaturity)
+            ? OverworldMaturity
+            : OverworldMaturityPolicy.VerifiedOnly;
         ActiveStrategyProfileId = NormalizeStrategyProfileId(ActiveStrategyProfileId);
         CustomDutiesDirectory ??= string.Empty;
 
@@ -335,7 +385,9 @@ public sealed class MechanicsSettings
             return StrategyProfileGame8;
 
         var trimmed = profileId.Trim();
-        if (string.Equals(trimmed, StrategyProfileMoogle, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(trimmed, StrategyProfileMoogle, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "cn_moogle", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "cn-moogle", StringComparison.OrdinalIgnoreCase))
             return StrategyProfileMoogle;
         if (string.Equals(trimmed, StrategyProfileWildUnified, StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "wild-unified", StringComparison.OrdinalIgnoreCase))

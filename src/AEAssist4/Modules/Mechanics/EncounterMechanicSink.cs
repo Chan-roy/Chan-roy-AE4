@@ -18,7 +18,11 @@ public enum HazardSourceKind : byte
 }
 
 /// <summary>Lightweight diagnostic metadata paired with a <see cref="HazardPrimitive"/>.</summary>
-public readonly record struct HazardMetadata(uint ActionId, uint RuleId, HazardSourceKind Source);
+public readonly record struct HazardMetadata(uint ActionId, uint RuleId, HazardSourceKind Source)
+{
+    /// <summary>该危险原语是否仅在击退实际生效时成立（Plan A 防击退或已免疫时自动抑制，确认窗超时自动回退恢复）。</summary>
+    public bool KnockbackDependent { get; init; }
+}
 
 /// <summary>遍历状态位与游戏内 StatusId 的绑定条目（零堆分配）。</summary>
 public readonly record struct TraversalStateBinding(TraversalStateMask State, uint StatusId);
@@ -28,7 +32,7 @@ public readonly record struct TraversalStateBinding(TraversalStateMask State, ui
 /// hazards, arena bounds, goals, facing locks / special modes, combat hints (raidwide / tank buster / cleanse masks),
 /// priority target recommendations, sprint windows, and radar markers.
 /// </summary>
-public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTargetSource
+public sealed partial class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTargetSource
 {
     /// <summary>单帧最多保留的优先目标数量（零堆分配固定容量）。</summary>
     public const int MaxPriorityTargets = 16;
@@ -38,9 +42,17 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     /// <summary>Maximum gaze specs retained per frame.</summary>
     public const int MaxGazes = 8;
     private const int MaxForcedMarches = 4;
+    private const int MaxThinIces = 4;
+    private const int MaxMisdirections = 4;
     private const int MaxTemporalAnchors = 4;
     /// <summary>Maximum engine-owned action IDs tracked for per-ID Layer A suppression.</summary>
     public const int MaxEngineOwnedActionIds = 256;
+    private const int MaxKnownRaidwideActionIds = 64;
+    private const float KnownRaidwideGraceSec = 4.0f;
+    private const int MaxActiveTankBusterTargets = 8;
+    private const float TankBusterTargetGraceSec = 1.5f;
+    private const int MaxEnemySpikesTargets = 8;
+    private const int MaxStatusesToCancel = 8;
     private const int MaxCoupledBands = 8;
     private const int MaxCloneProjections = 8;
     private const int MaxDebuffWaves = 8;
@@ -68,6 +80,8 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     private readonly KinematicsSpec[] _knockbacks = new KinematicsSpec[MaxKnockbacks];
     private readonly KinematicsSpec[] _gazes = new KinematicsSpec[MaxGazes];
     private readonly KinematicsSpec[] _forcedMarches = new KinematicsSpec[MaxForcedMarches];
+    private readonly KinematicsSpec[] _thinIces = new KinematicsSpec[MaxThinIces];
+    private readonly KinematicsSpec[] _misdirections = new KinematicsSpec[MaxMisdirections];
     private readonly TemporalAnchorSpec[] _temporalAnchors = new TemporalAnchorSpec[MaxTemporalAnchors];
     private readonly CoupledBandSpec[] _coupledBands = new CoupledBandSpec[MaxCoupledBands];
     private readonly CloneProjectionSpec[] _cloneProjections = new CloneProjectionSpec[MaxCloneProjections];
@@ -75,6 +89,30 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     private readonly TrailingWaveSpec[] _trailingWaves = new TrailingWaveSpec[MaxTrailingWaves];
     private readonly uint[] _engineOwnedActionIds = new uint[MaxEngineOwnedActionIds];
     private readonly uint[] _engineOwnedHeadmarkerIds = new uint[MaxEngineOwnedActionIds];
+    private readonly uint[] _engineOwnedTetherIds = new uint[MaxEngineOwnedActionIds];
+    private const int MaxKnownSpreadActionIds = 16;
+    private const int MaxRecentAvoidableHazardActionIds = 64;
+    private const int MaxActiveScriptHazardOwners = 32;
+    private readonly uint[] _knownRaidwideActionIds = new uint[MaxKnownRaidwideActionIds];
+    private readonly float[] _knownRaidwideExpirySec = new float[MaxKnownRaidwideActionIds];
+    private readonly uint[] _knownSpreadActionIds = new uint[MaxKnownSpreadActionIds];
+    private readonly ulong[] _knownSpreadOwnerIds = new ulong[MaxKnownSpreadActionIds];
+    private readonly float[] _knownSpreadExpirySec = new float[MaxKnownSpreadActionIds];
+    private readonly uint[] _recentAvoidableHazardActionIds = new uint[MaxRecentAvoidableHazardActionIds];
+    private readonly float[] _recentAvoidableHazardExpirySec = new float[MaxRecentAvoidableHazardActionIds];
+    private readonly ulong[] _activeScriptHazardOwnerIds = new ulong[MaxActiveScriptHazardOwners];
+    private readonly ulong[] _activeTankBusterTargetIds = new ulong[MaxActiveTankBusterTargets];
+    private readonly float[] _activeTankBusterExpirySec = new float[MaxActiveTankBusterTargets];
+    private readonly ulong[] _liveTankBusterTargetIds = new ulong[MaxActiveTankBusterTargets];
+    private readonly float[] _liveTankBusterTriggerAtSec = new float[MaxActiveTankBusterTargets];
+    private readonly ulong[] _enemySpikesTargetIds = new ulong[MaxEnemySpikesTargets];
+    private readonly uint[] _statusesToCancel = new uint[MaxStatusesToCancel];
+    private float _expectedSoakExpirySec = float.NegativeInfinity;
+    private int _localPlayerSlot = -1;
+    private ulong _localPlayerEntityId;
+    private readonly ulong[] _framePartyEntityIds = new ulong[8];
+    private readonly Vector2[] _framePartyPositions = new Vector2[8];
+    private int _framePartyCount;
     private readonly PlatformIslandSpec[] _platformIslands = new PlatformIslandSpec[MaxPlatformIslands];
     private readonly AffordanceSpec[] _affordances = new AffordanceSpec[MaxAffordances];
     private readonly TraversalStateBinding[] _stateBindings = new TraversalStateBinding[MaxStateBindings];
@@ -87,9 +125,14 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     private int _futureHazardCount;
     private int _radarMarkerCount;
     private int _slotAssignmentCount;
+    private int _partySoakHintCount;
+    private ulong _observedPartyStackTarget;
+    private float _partyStackFirstSeenSec;
     private int _knockbackCount;
     private int _gazeCount;
     private int _forcedMarchCount;
+    private int _thinIceCount;
+    private int _misdirectionCount;
     private int _temporalAnchorCount;
     private int _coupledBandCount;
     private int _cloneProjectionCount;
@@ -97,6 +140,15 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     private int _trailingWaveCount;
     private int _engineOwnedActionIdCount;
     private int _engineOwnedHeadmarkerIdCount;
+    private int _engineOwnedTetherIdCount;
+    private int _knownRaidwideCount;
+    private int _knownSpreadCount;
+    private int _recentAvoidableHazardCount;
+    private int _activeScriptHazardOwnerCount;
+    private int _activeTankBusterTargetCount;
+    private int _liveTankBusterTargetCount;
+    private int _enemySpikesTargetCount;
+    private int _statusesToCancelCount;
     private int _platformIslandCount;
     private int _affordanceCount;
     private int _stateBindingCount;
@@ -136,6 +188,12 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     /// <summary>本帧发射的强制移动锁向规约集合。</summary>
     public ReadOnlySpan<KinematicsSpec> ForcedMarches => _forcedMarches.AsSpan(0, _forcedMarchCount);
 
+    /// <summary>本帧发射的冰面滑行（ThinIce）规约集合。</summary>
+    public ReadOnlySpan<KinematicsSpec> ThinIces => _thinIces.AsSpan(0, _thinIceCount);
+
+    /// <summary>本帧发射的错乱指路/旋转指针（Misdirection/Spinning）规约集合。</summary>
+    public ReadOnlySpan<KinematicsSpec> Misdirections => _misdirections.AsSpan(0, _misdirectionCount);
+
     /// <summary>本帧发射的时间回返锚点规约集合。</summary>
     public ReadOnlySpan<TemporalAnchorSpec> TemporalAnchors => _temporalAnchors.AsSpan(0, _temporalAnchorCount);
 
@@ -162,6 +220,86 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
 
     /// <summary>Fixed-capacity table of engine-owned Headmarker IDs used for Layer A generic headmarker suppression.</summary>
     public ReadOnlySpan<uint> EngineOwnedHeadmarkerIds => _engineOwnedHeadmarkerIds.AsSpan(0, _engineOwnedHeadmarkerIdCount);
+
+    /// <summary>Fixed-capacity table of engine-owned Tether IDs used for Layer A generic tether suppression.</summary>
+    public ReadOnlySpan<uint> EngineOwnedTetherIds => _engineOwnedTetherIds.AsSpan(0, _engineOwnedTetherIdCount);
+
+    /// <summary>已声明全屏伤害（Raidwide）且未过期缓冲窗口的技能 ActionId 切片（零堆分配）。</summary>
+    public ReadOnlySpan<uint> KnownRaidwideActionIds => _knownRaidwideActionIds.AsSpan(0, _knownRaidwideCount);
+
+    /// <summary>已声明为实体系圆圈（供受击追踪器按小队归属识别分散圈）且未过期的技能 ActionId 切片（零堆分配）。</summary>
+    public ReadOnlySpan<uint> KnownSpreadActionIds => _knownSpreadActionIds.AsSpan(0, _knownSpreadCount);
+
+    /// <summary>与 <see cref="KnownSpreadActionIds"/> 一一对应的归属实体 ID 切片（零堆分配）。</summary>
+    public ReadOnlySpan<ulong> KnownSpreadOwnerIds => _knownSpreadOwnerIds.AsSpan(0, _knownSpreadCount);
+
+    /// <summary>近期通过 <see cref="SubmitHazard"/> 提交过的可躲避伤害危险技能 ActionId 切片（防止活跃分摊窗误吞并发可躲避 AoE 吃伤）。</summary>
+    public ReadOnlySpan<uint> RecentAvoidableHazardActionIds => _recentAvoidableHazardActionIds.AsSpan(0, _recentAvoidableHazardCount);
+
+    /// <summary>当前或刚结算完是否处于脚本声明的分摊/直线分摊/必踩塔目标承伤窗口内。</summary>
+    public bool IsExpectedSoakActive(float nowSec) => nowSec <= _expectedSoakExpirySec;
+
+    /// <summary>扩展预期分摊/多塔踩塔承伤窗口（供槽位分配器在本地玩家确已分配到塔/双人分摊槽时调用）。</summary>
+    internal void RecordExpectedSoakUntil(float endSec)
+    {
+        var soakEnd = float.IsFinite(endSec) && endSec > 0f ? MathF.Max(endSec, _nowSec) : _nowSec;
+        var expiry = soakEnd + 1.0f;
+        if (expiry > _expectedSoakExpirySec)
+            _expectedSoakExpirySec = expiry;
+    }
+
+    /// <summary>当前帧脚本已提交危险的归属实体 ID 切片（零堆分配，供自动传感抑制重复头标避让圈）。</summary>
+    public ReadOnlySpan<ulong> ActiveScriptHazardOwnerIds => _activeScriptHazardOwnerIds.AsSpan(0, _activeScriptHazardOwnerCount);
+
+    /// <summary>当前活跃或刚结算的脚本 TankBuster 目标实体 ID 切片（零堆分配，供自动传感抑制未注册的死刑头标假 5y 圆）。</summary>
+    public ReadOnlySpan<ulong> ActiveTankBusterTargetIds => _activeTankBusterTargetIds.AsSpan(0, _activeTankBusterTargetCount);
+
+    /// <summary>当前帧尚未结算的脚本 TankBuster 目标实体 ID 切片（不含供传感器使用的结算后 1.5s 历史缓存）。</summary>
+    public ReadOnlySpan<ulong> LiveTankBusterTargetIds => _liveTankBusterTargetIds.AsSpan(0, _liveTankBusterTargetCount);
+
+    /// <summary>查询指定实体在 <paramref name="nowSec"/> 时刻是否仍持有尚未结算的脚本 TankBuster 点名（不命中结算后 1.5s 传感器缓存）。</summary>
+    public bool HasLiveTankBusterTarget(ulong entityId, float nowSec)
+    {
+        if (entityId == 0UL)
+            return false;
+        for (var i = 0; i < _liveTankBusterTargetCount; i++)
+        {
+            if (_liveTankBusterTargetIds[i] != entityId)
+                continue;
+            var triggerAtSec = _liveTankBusterTriggerAtSec[i];
+            if (!float.IsFinite(triggerAtSec) || triggerAtSec >= nowSec)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>查询指定实体在 <paramref name="nowSec"/> 时刻是否仍持有本帧活跃的分散类圆/胶囊危险（不命中结算后 1.5s 受击追踪缓存）。</summary>
+    public bool HasLiveSpreadOwner(ulong entityId, float nowSec)
+    {
+        if (entityId == 0UL)
+            return false;
+        for (var i = 0; i < _hazardCount; i++)
+        {
+            ref readonly var h = ref _hazards[i];
+            if (h.OwnerEntityId == entityId
+                && h.Kind is HazardKind.Circle or HazardKind.Capsule
+                && h.DangerWeight > 0f
+                && h.EndSec > nowSec)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>当前帧上报存在反伤刺（EnemySpikes）状态的目标实体 ID 切片（仅抑制自动攻击）。</summary>
+    public ReadOnlySpan<ulong> EnemySpikesTargetIds => _enemySpikesTargetIds.AsSpan(0, _enemySpikesTargetCount);
+
+    /// <summary>当前帧请求主动取消的自身状态 ID 切片（零堆分配）。</summary>
+    public ReadOnlySpan<uint> StatusesToCancel => _statusesToCancel.AsSpan(0, _statusesToCancelCount);
+
+    /// <summary>当前帧脚本已声明的分摊/直线分摊目标实体 ID（0 表示无活跃分摊目标，供自动传感抑制冲突头标避让圈）。</summary>
+    public ulong ActiveStackGoalTargetId { get; private set; }
 
     /// <summary>当前帧提交的离散平台岛屿集合（零堆分配）。</summary>
     public ReadOnlySpan<PlatformIslandSpec> PlatformIslands => _platformIslands.AsSpan(0, _platformIslandCount);
@@ -193,6 +331,9 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     /// <summary>Whether any explicit goal hint was submitted this frame.</summary>
     public bool HasGoal { get; private set; }
 
+    /// <summary>Tracks a party stack even if another assignment replaces or disqualifies it this frame.</summary>
+    internal bool HasPartyStackSubmission { get; private set; }
+
     /// <summary>Latest goal specification emitted this frame.</summary>
     public GoalSpec Goal { get; private set; } = GoalSpec.None();
 
@@ -201,6 +342,9 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
 
     /// <summary>Whether the submitted goal is mandatory (stack/spread/tower/move-to).</summary>
     public bool GoalIsMandatory { get; private set; }
+
+    /// <summary>Whether the submitted goal is only active when knockback is not negated by Plan A / immunity.</summary>
+    public bool GoalIsKnockbackDependent { get; private set; }
 
     /// <summary>Original goal hint kind submitted this frame.</summary>
     public GoalHintKind LastGoalHintKind { get; private set; }
@@ -225,6 +369,12 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
 
     /// <summary>Seconds until the next raidwide impact.</summary>
     public float? NextRaidwideInSec { get; private set; }
+
+    /// <summary>距离下次自身必吃伤害（自身点名分散/必承伤分摊）的剩余秒数（无预警时为 null）。</summary>
+    public float? NextPersonalDamageInSec { get; private set; }
+
+    /// <summary>当前帧本地玩家是否带有分散点名预警（用于禁止借队友位移把分散圈带到队友脸上，不与分摊混淆）。</summary>
+    public bool HasLocalSpreadMarker { get; private set; }
 
     /// <summary>Seconds until the next tank buster impact.</summary>
     public float? NextTankBusterInSec { get; private set; }
@@ -300,6 +450,9 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     /// <summary>本帧发射的任意禁止朝向弧段集合（零堆分配）。</summary>
     public ReadOnlySpan<ForbiddenFacingArc> ForbiddenFacingArcs => _forbiddenFacingArcs.AsSpan(0, _forbiddenFacingArcCount);
 
+    private bool _hasCachedArenaBounds;
+    private ArenaBoundsSpec _cachedArenaBoundsSpec;
+    private ArenaBounds _cachedArenaBounds = ArenaBounds.CreateUnbounded();
     private float _nowSec;
     private float _timeOffsetSec;
 
@@ -313,8 +466,15 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     public void SetEncounterTimeOffset(float offsetSec) =>
         _timeOffsetSec = float.IsFinite(offsetSec) ? offsetSec : 0f;
 
-    private float ShiftTime(float timeSec) =>
-        float.IsFinite(timeSec) ? timeSec + _timeOffsetSec : timeSec;
+    private float ShiftTime(float timeSec)
+    {
+        if (!float.IsFinite(timeSec))
+            return timeSec;
+        var shifted = timeSec + _timeOffsetSec;
+        // 消除 world.NowSec（* 0.001f）与 coordinatorNowSec（/ 1000f）之间的浮点 1-ULP 舍入越界；
+        // 严格小于 1ms（< 1e-3f）才对齐至 _nowSec，避免影响任何 >= 1ms 的真实时间偏移。
+        return MathF.Abs(shifted - _nowSec) < 1e-3f ? _nowSec : shifted;
+    }
 
     private float ShiftOptionalTime(float timeSec) =>
         timeSec > 0f && float.IsFinite(timeSec) ? timeSec + _timeOffsetSec : timeSec;
@@ -326,9 +486,12 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     public void RegisterOwnedHeadmarkerId(uint headmarkerId) => RegisterEngineOwnedHeadmarkerId(headmarkerId);
 
     /// <inheritdoc />
+    public void RegisterOwnedTetherId(uint tetherId) => RegisterEngineOwnedTetherId(tetherId);
+
+    /// <inheritdoc />
     public void SubmitLineOfSightShelter(in LineOfSightShelterSpec spec)
     {
-        if (_hazardCount >= _hazards.Length)
+        if (_hazardCount >= _hazards.Length || ExcludesLocalPlayer(spec.TargetPartyMask))
             return;
 
         var prim = spec.ToHazardPrimitive();
@@ -343,7 +506,8 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
         }
 
         _hazards[_hazardCount] = prim;
-        _hazardMeta[_hazardCount] = new HazardMetadata(MatchRegisteredActionId(spec.Id), spec.Id, _activeSource);
+        var actionId = spec.ActionId != 0u ? spec.ActionId : MatchRegisteredActionId(spec.Id);
+        _hazardMeta[_hazardCount] = new HazardMetadata(actionId, spec.Id, _activeSource);
         _hazardCount++;
     }
 
@@ -379,6 +543,7 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     {
         _engineOwnedActionIdCount = 0;
         _engineOwnedHeadmarkerIdCount = 0;
+        _engineOwnedTetherIdCount = 0;
     }
 
     /// <summary>查询指定 ActionId 是否已被当前帧机制模块认领。</summary>
@@ -407,6 +572,21 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
         }
 
         _engineOwnedHeadmarkerIds[_engineOwnedHeadmarkerIdCount++] = headmarkerId;
+    }
+
+    /// <summary>Registers a non-zero encounter-owned Tether ID for generic tether suppression.</summary>
+    public void RegisterEngineOwnedTetherId(uint tetherId)
+    {
+        if (tetherId == 0u || _engineOwnedTetherIdCount >= _engineOwnedTetherIds.Length)
+            return;
+
+        for (var i = 0; i < _engineOwnedTetherIdCount; i++)
+        {
+            if (_engineOwnedTetherIds[i] == tetherId)
+                return;
+        }
+
+        _engineOwnedTetherIds[_engineOwnedTetherIdCount++] = tetherId;
     }
 
     /// <summary>Stores a safe region descriptor for a stochastic branch (0..7).</summary>
@@ -482,15 +662,91 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
     /// <summary>Clears all frame-local buffers before calling Emit/ProcessFrame.</summary>
     public void BeginFrame(float nowSec)
     {
+        _localPlayerSlot = -1;
+        _localPlayerEntityId = 0UL;
+        _framePartyCount = 0;
+        if (nowSec <= 0f || nowSec < _nowSec - 1f)
+        {
+            _knownRaidwideCount = 0;
+            _knownSpreadCount = 0;
+            _recentAvoidableHazardCount = 0;
+            _activeTankBusterTargetCount = 0;
+            _expectedSoakExpirySec = float.NegativeInfinity;
+        }
+        else
+        {
+            var r = 0;
+            while (r < _knownRaidwideCount)
+            {
+                if (_knownRaidwideExpirySec[r] < nowSec)
+                {
+                    _knownRaidwideCount--;
+                    _knownRaidwideActionIds[r] = _knownRaidwideActionIds[_knownRaidwideCount];
+                    _knownRaidwideExpirySec[r] = _knownRaidwideExpirySec[_knownRaidwideCount];
+                    continue;
+                }
+
+                r++;
+            }
+
+            var s = 0;
+            while (s < _knownSpreadCount)
+            {
+                if (_knownSpreadExpirySec[s] < nowSec)
+                {
+                    _knownSpreadCount--;
+                    _knownSpreadActionIds[s] = _knownSpreadActionIds[_knownSpreadCount];
+                    _knownSpreadOwnerIds[s] = _knownSpreadOwnerIds[_knownSpreadCount];
+                    _knownSpreadExpirySec[s] = _knownSpreadExpirySec[_knownSpreadCount];
+                    continue;
+                }
+
+                s++;
+            }
+
+            var a = 0;
+            while (a < _recentAvoidableHazardCount)
+            {
+                if (_recentAvoidableHazardExpirySec[a] < nowSec)
+                {
+                    _recentAvoidableHazardCount--;
+                    _recentAvoidableHazardActionIds[a] = _recentAvoidableHazardActionIds[_recentAvoidableHazardCount];
+                    _recentAvoidableHazardExpirySec[a] = _recentAvoidableHazardExpirySec[_recentAvoidableHazardCount];
+                    continue;
+                }
+
+                a++;
+            }
+
+            var tb = 0;
+            while (tb < _activeTankBusterTargetCount)
+            {
+                if (_activeTankBusterExpirySec[tb] < nowSec)
+                {
+                    _activeTankBusterTargetCount--;
+                    _activeTankBusterTargetIds[tb] = _activeTankBusterTargetIds[_activeTankBusterTargetCount];
+                    _activeTankBusterExpirySec[tb] = _activeTankBusterExpirySec[_activeTankBusterTargetCount];
+                    continue;
+                }
+
+                tb++;
+            }
+        }
+
+        if (!HasPartyStackSubmission || nowSec < _nowSec)
+            _observedPartyStackTarget = 0UL;
         _nowSec = nowSec;
         _timeOffsetSec = 0f;
         _hazardCount = 0;
         _futureHazardCount = 0;
         _radarMarkerCount = 0;
         _slotAssignmentCount = 0;
+        _partySoakHintCount = 0;
         _knockbackCount = 0;
         _gazeCount = 0;
         _forcedMarchCount = 0;
+        _thinIceCount = 0;
+        _misdirectionCount = 0;
         _temporalAnchorCount = 0;
         StillnessWindow = default;
         StillnessTargetPartyMask = default;
@@ -500,6 +756,12 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
         _trailingWaveCount = 0;
         _engineOwnedActionIdCount = 0;
         _engineOwnedHeadmarkerIdCount = 0;
+        _engineOwnedTetherIdCount = 0;
+        _activeScriptHazardOwnerCount = 0;
+        _liveTankBusterTargetCount = 0;
+        _enemySpikesTargetCount = 0;
+        _statusesToCancelCount = 0;
+        ActiveStackGoalTargetId = 0UL;
         _platformIslandCount = 0;
         _affordanceCount = 0;
         _stateBindingCount = 0;
@@ -514,9 +776,11 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
         HasArenaBounds = false;
         ArenaBounds = ArenaBounds.CreateUnbounded();
         HasGoal = false;
+        HasPartyStackSubmission = false;
         Goal = GoalSpec.None();
         GoalDeadlineSec = float.PositiveInfinity;
         GoalIsMandatory = false;
+        GoalIsKnockbackDependent = false;
         LastGoalHintKind = GoalHintKind.PointAnchor;
         LockedFacingRad = null;
         SuppressActions = false;
@@ -525,6 +789,8 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
         ForbiddenDirectionsActive = false;
         WantSprint = false;
         NextRaidwideInSec = null;
+        NextPersonalDamageInSec = null;
+        HasLocalSpreadMarker = false;
         NextTankBusterInSec = null;
         NextKnockbackInSec = null;
         NextTankSwapInSec = null;
@@ -544,670 +810,5 @@ public sealed class EncounterMechanicSink : IMechanicSink, IMechanicPriorityTarg
         _priorityTargetCount = 0;
         _priorityTargetsFingerprint = 0UL;
         _directionalParryCount = 0;
-    }
-
-    /// <inheritdoc />
-    public void SubmitHazard(in HazardSpec hazard)
-    {
-        if (_hazardCount >= _hazards.Length)
-            return;
-
-        if (_timeOffsetSec == 0f)
-        {
-            AddHazardCore(in hazard);
-            return;
-        }
-
-        var shifted = hazard with
-        {
-            StartSec = ShiftTime(hazard.StartSec),
-            EndSec = ShiftTime(hazard.EndSec),
-            MotionRefSec = hazard.IsMovingOrRotating ? ShiftTime(hazard.MotionRefSec) : hazard.MotionRefSec,
-            ActionEffectConfirmedAtSec = ShiftOptionalTime(hazard.ActionEffectConfirmedAtSec)
-        };
-        AddHazardCore(in shifted);
-    }
-
-    private void AddHazardCore(in HazardSpec hazard)
-    {
-        if (_hazardCount >= _hazards.Length)
-            return;
-
-        _hazards[_hazardCount] = hazard.ToPrimitive();
-        var actionId = hazard.ActionId != 0u ? hazard.ActionId : MatchRegisteredActionId(hazard.Id);
-        _hazardMeta[_hazardCount] = new HazardMetadata(actionId, hazard.Id, _activeSource);
-        _hazardCount++;
-    }
-
-    /// <summary>提交后续波次（Stage +1/+2）的未来威胁，供多波 Cost-to-Go 前瞻与延迟位移校验使用（零堆分配）。</summary>
-    public void SubmitFutureHazard(in HazardSpec hazard)
-    {
-        if (_futureHazardCount >= _futureHazards.Length)
-            return;
-
-        if (_timeOffsetSec == 0f)
-        {
-            _futureHazards[_futureHazardCount++] = hazard.ToPrimitive();
-            return;
-        }
-
-        var shifted = hazard with
-        {
-            StartSec = ShiftTime(hazard.StartSec),
-            EndSec = ShiftTime(hazard.EndSec),
-            MotionRefSec = hazard.IsMovingOrRotating ? ShiftTime(hazard.MotionRefSec) : hazard.MotionRefSec,
-            ActionEffectConfirmedAtSec = ShiftOptionalTime(hazard.ActionEffectConfirmedAtSec)
-        };
-        _futureHazards[_futureHazardCount++] = shifted.ToPrimitive();
-    }
-
-    /// <inheritdoc />
-    public void SetArenaBounds(in ArenaBoundsSpec bounds)
-    {
-        HasArenaBounds = true;
-        ArenaBounds = bounds.ToArenaBounds();
-    }
-
-    /// <inheritdoc />
-    public void SubmitGoal(in GoalHintSpec goal)
-    {
-        if (_timeOffsetSec == 0f)
-        {
-            SetGoalCore(in goal);
-            return;
-        }
-
-        var shifted = goal with
-        {
-            StartSec = ShiftTime(goal.StartSec),
-            EndSec = ShiftTime(goal.EndSec)
-        };
-        SetGoalCore(in shifted);
-    }
-
-    private void SetGoalCore(in GoalHintSpec goal)
-    {
-        HasGoal = true;
-        GoalIsMandatory = goal.IsMandatory;
-        var requiresExactOccupancy = goal.RequiresExactOccupancy ?? true;
-        LastGoalHintKind = goal.Kind;
-        GoalDeadlineSec = goal.EndSec > 0f && float.IsFinite(goal.EndSec)
-            ? goal.EndSec
-            : float.PositiveInfinity;
-        var deadline = float.IsFinite(GoalDeadlineSec) ? GoalDeadlineSec : 0f;
-        Goal = (goal.Kind switch
-        {
-            GoalHintKind.SoakDisk => GoalSpec.CreateSoakDisk(goal.TargetXZ, MathF.Max(0.5f, goal.RadiusYalms), goal.Weight > 0f ? goal.Weight : 12f),
-            GoalHintKind.StackOnAlly => GoalSpec.CreateSoakDisk(goal.TargetXZ, MathF.Max(1.0f, goal.RadiusYalms), goal.Weight > 0f ? goal.Weight : 8f),
-            _ => GoalSpec.CreatePointAnchor(
-                goal.TargetXZ,
-                goal.DeadbandYalms > 0f ? goal.DeadbandYalms : 0.35f,
-                goal.Weight > 0f ? goal.Weight : 2.5f,
-                requiresExactOccupancy: requiresExactOccupancy)
-        }) with
-        {
-            DeadlineSec = deadline,
-            RequiredIslandIdPlusOne = goal.RequiredIslandIdPlusOne,
-            RequiredStateMask = goal.RequiredStateMask,
-            ForbiddenStateMask = goal.ForbiddenStateMask
-        };
-    }
-
-    /// <inheritdoc />
-    public void SubmitSlotAssignment(in SlotAssignmentSpec assignment)
-    {
-        if (_slotAssignmentCount >= _slotAssignments.Length)
-            return;
-
-        _slotAssignments[_slotAssignmentCount++] = _timeOffsetSec == 0f
-            ? assignment
-            : assignment with { ResolveAtSec = ShiftTime(assignment.ResolveAtSec) };
-    }
-
-    /// <inheritdoc />
-    public void SubmitCoupledBand(in CoupledBandSpec band)
-    {
-        var shifted = _timeOffsetSec == 0f
-            ? band
-            : band with
-            {
-                StartSec = ShiftTime(band.StartSec),
-                EndSec = ShiftTime(band.EndSec)
-            };
-
-        if (_coupledBandCount < _coupledBands.Length)
-            _coupledBands[_coupledBandCount++] = shifted;
-
-        var startSec = shifted.EndSec > shifted.StartSec ? shifted.StartSec : _nowSec;
-        var endSec = shifted.EndSec > startSec ? shifted.EndSec : startSec + 1.0f;
-        var dangerWeight = shifted.Weight > 0f ? shifted.Weight : 1f;
-
-        var radius = shifted.Kind switch
-        {
-            CoupledBandKind.AllyCrystalMinkowski => shifted.ExclusionRadiusYalms > 0f
-                ? shifted.ExclusionRadiusYalms
-                : MathF.Max(0f, shifted.MinDistanceYalms),
-            CoupledBandKind.ExtremumBait => MathF.Max(shifted.ExclusionRadiusYalms, shifted.MinDistanceYalms),
-            _ => MathF.Max(0f, shifted.MinDistanceYalms) + MathF.Max(0f, shifted.ExclusionRadiusYalms)
-        };
-
-        if (radius > 0.05f)
-        {
-            AddHazardCore(HazardSpec.Circle(
-                shifted.AnchorXZ,
-                radius,
-                startSec,
-                endSec,
-                certainty: shifted.PartnerEntityId != 0UL ? HazardCertainty.AllyOwnedDynamic : HazardCertainty.DeterministicStatic,
-                ownerEntityId: shifted.PartnerEntityId,
-                id: shifted.RuleId,
-                dangerWeight: dangerWeight));
-        }
-
-        if (shifted.Kind == CoupledBandKind.PairDistanceBand && shifted.MaxDistanceYalms > radius + 0.1f && !HasGoal)
-        {
-            SetGoalCore(new GoalHintSpec
-            {
-                Kind = GoalHintKind.SoakDisk,
-                TargetXZ = shifted.AnchorXZ,
-                RadiusYalms = shifted.MaxDistanceYalms,
-                TargetEntityId = shifted.PartnerEntityId,
-                Weight = dangerWeight,
-                StartSec = startSec,
-                EndSec = endSec,
-                IsMandatory = false
-            });
-        }
-    }
-
-    /// <inheritdoc />
-    public void SubmitTemporalAnchor(in TemporalAnchorSpec anchor)
-    {
-        var shifted = _timeOffsetSec == 0f
-            ? anchor
-            : anchor with
-            {
-                ReturnAtSec = ShiftOptionalTime(anchor.ReturnAtSec),
-                FreezeBeforeSec = ShiftOptionalTime(anchor.FreezeBeforeSec)
-            };
-
-        if (_temporalAnchorCount < _temporalAnchors.Length)
-            _temporalAnchors[_temporalAnchorCount++] = shifted;
-
-        if (shifted.HasFacingLock && float.IsFinite(shifted.LockFacingRad))
-        {
-            var lockDeadlineSec = shifted.FreezeBeforeSec > 0f && float.IsFinite(shifted.FreezeBeforeSec)
-                ? shifted.FreezeBeforeSec
-                : shifted.ReturnAtSec;
-            if (IsWithinFacingPreLock(lockDeadlineSec, isReturnStun: true))
-            {
-                LockedFacingRad = shifted.LockFacingRad;
-                SuppressTargetFacingActions = true;
-                ForbiddenDirectionsActive = true;
-            }
-        }
-    }
-
-    /// <inheritdoc />
-    public void SubmitCloneProjection(in CloneProjectionSpec clone)
-    {
-        var shifted = _timeOffsetSec == 0f
-            ? clone
-            : clone with { ResolveAtSec = ShiftTime(clone.ResolveAtSec) };
-
-        if (_cloneProjectionCount < _cloneProjections.Length)
-            _cloneProjections[_cloneProjectionCount++] = shifted;
-
-        var ownerId = shifted.CloneEntityId != 0UL ? shifted.CloneEntityId : shifted.SourceEntityId;
-        var id = unchecked((uint)(ownerId ^ (ownerId >> 32)) ^ 0x434C_0000u);
-        var startSec = _nowSec;
-        var endSec = shifted.ResolveAtSec > startSec ? shifted.ResolveAtSec : startSec + 0.5f;
-
-        AddHazardCore(new HazardSpec
-        {
-            Id = id,
-            Shape = shifted.Shape,
-            Certainty = HazardCertainty.DeterministicStatic,
-            OriginXZ = shifted.OriginXZ,
-            FacingRad = shifted.FacingRad,
-            Param1 = MathF.Max(0f, shifted.Param1),
-            Param2 = MathF.Max(0f, shifted.Param2),
-            Param3 = MathF.Max(0f, shifted.Param3),
-            OwnerEntityId = ownerId,
-            TargetPartyMask = PartyBitMask.All8,
-            StartSec = startSec,
-            EndSec = endSec,
-            DangerWeight = 1f
-        });
-    }
-
-    /// <inheritdoc />
-    public void SubmitDebuffWave(in DebuffWaveSpec wave)
-    {
-        var shifted = _timeOffsetSec == 0f
-            ? wave
-            : wave with { ResolveAtSec = ShiftTime(wave.ResolveAtSec) };
-
-        if (_debuffWaveCount < _debuffWaves.Length)
-            _debuffWaves[_debuffWaveCount++] = shifted;
-
-        var startSec = _nowSec;
-        var endSec = shifted.ResolveAtSec > startSec ? shifted.ResolveAtSec : startSec + 1.0f;
-
-        if (shifted.CleanseRequired)
-            ShouldCleanseMask |= (byte)(shifted.AffectedPartyMask.Bits & 0xFFu);
-
-        if (shifted.RequiresSpread && shifted.RadiusYalms > 0f)
-        {
-            AddHazardCore(HazardSpec.Circle(
-                shifted.TargetXZ,
-                shifted.RadiusYalms,
-                startSec,
-                endSec,
-                certainty: HazardCertainty.AllyOwnedDynamic,
-                id: shifted.WaveId,
-                dangerWeight: 1f,
-                targetPartyMask: shifted.AffectedPartyMask));
-        }
-
-        if (shifted.RequiresStack && !HasGoal)
-        {
-            SetGoalCore(new GoalHintSpec
-            {
-                Kind = GoalHintKind.StackOnAlly,
-                TargetXZ = shifted.TargetXZ,
-                RadiusYalms = MathF.Max(1.0f, shifted.RadiusYalms),
-                TargetPartyMask = shifted.AffectedPartyMask,
-                Weight = 5f,
-                StartSec = startSec,
-                EndSec = endSec,
-                IsMandatory = true
-            });
-        }
-    }
-
-    /// <inheritdoc />
-    public void SubmitTrailingWave(in TrailingWaveSpec wave)
-    {
-        var shifted = _timeOffsetSec == 0f
-            ? wave
-            : wave with
-            {
-                FirstHitAtSec = ShiftTime(wave.FirstHitAtSec),
-                ActionEffectConfirmedAtSec = ShiftOptionalTime(wave.ActionEffectConfirmedAtSec)
-            };
-
-        if (_trailingWaveCount < _trailingWaves.Length)
-            _trailingWaves[_trailingWaveCount++] = shifted;
-
-        var steps = Math.Clamp(shifted.RemainingSteps, 0, MaxTrailingWaveStepsEmitted);
-        if (steps <= 0 || shifted.RadiusYalms <= 0f)
-            return;
-
-        var dirLenSq = shifted.DirectionXZ.LengthSquared();
-        var dir = dirLenSq > 1e-6f ? shifted.DirectionXZ / MathF.Sqrt(dirLenSq) : Vector2.UnitX;
-        var radius = MathF.Max(0.5f, shifted.RadiusYalms);
-        var interval = MathF.Max(0.05f, shifted.IntervalSec);
-        var stepDist = MathF.Max(0f, shifted.StepDistanceYalms);
-        var confirmedSec = shifted.ActionEffectConfirmedAtSec;
-
-        for (var k = 0; k < steps && _hazardCount < _hazards.Length; k++)
-        {
-            var hitAtSec = shifted.FirstHitAtSec + (interval * k);
-            if (confirmedSec > 0f && hitAtSec <= confirmedSec)
-                continue;
-
-            var endSec = hitAtSec + TrailingWavePostHitSec;
-            if (endSec <= _nowSec)
-                continue;
-
-            var startSec = MathF.Max(_nowSec, hitAtSec - TrailingWavePreSnapshotSec);
-            var center = shifted.OriginXZ + (dir * (stepDist * k));
-            AddHazardCore(HazardSpec.Circle(
-                center,
-                radius,
-                startSec,
-                endSec,
-                certainty: HazardCertainty.DeterministicStatic,
-                id: unchecked(shifted.WaveId + (uint)k),
-                dangerWeight: 1f,
-                isTrailingWave: true,
-                actionEffectConfirmedAtSec: confirmedSec,
-                actionId: shifted.ActionId));
-        }
-    }
-
-    /// <inheritdoc />
-    public void SubmitKinematicsOverride(in KinematicsSpec kinematics)
-    {
-        var shifted = _timeOffsetSec == 0f
-            ? kinematics
-            : kinematics with
-            {
-                StartSec = ShiftTime(kinematics.StartSec),
-                EndSec = ShiftTime(kinematics.EndSec)
-            };
-
-        switch (shifted.Kind)
-        {
-            case KinematicsKind.Gaze:
-                ForbiddenDirectionsActive = true;
-                if (IsWithinFacingPreLock(shifted.EndSec, isReturnStun: false))
-                    SuppressTargetFacingActions = true;
-                if (_gazeCount < _gazes.Length)
-                    _gazes[_gazeCount++] = shifted;
-                break;
-            case KinematicsKind.ForcedMarch:
-                if (_forcedMarchCount < _forcedMarches.Length)
-                    _forcedMarches[_forcedMarchCount++] = shifted;
-                if (float.IsFinite(shifted.DirectionRad) && IsWithinFacingPreLock(shifted.EndSec, isReturnStun: false))
-                {
-                    LockedFacingRad = shifted.DirectionRad;
-                    SuppressTargetFacingActions = true;
-                    ForbiddenDirectionsActive = true;
-                }
-                break;
-            case KinematicsKind.Knockback:
-                NextKnockbackInSec = MinPositive(NextKnockbackInSec, shifted.EndSec - _nowSec);
-                if (_knockbackCount < _knockbacks.Length)
-                    _knockbacks[_knockbackCount++] = shifted;
-                break;
-            case KinematicsKind.Pyretic:
-                ImminentSpecialMode = WorldSpecialMode.Pyretic;
-                SuppressActions = true;
-                UpdateStillnessWindow(WorldSpecialMode.Pyretic, shifted.StartSec, shifted.EndSec, shifted.TargetPartyMask);
-                break;
-            case KinematicsKind.Freezing:
-                // 冻结/冰花要求判定时持续移动，绝不误接入 StillnessWindow 或 SuppressActions。
-                ImminentSpecialMode = WorldSpecialMode.Freezing;
-                break;
-            case KinematicsKind.Acceleration:
-                if (ImminentSpecialMode == WorldSpecialMode.None)
-                    ImminentSpecialMode = WorldSpecialMode.NoMovement;
-                UpdateStillnessWindow(WorldSpecialMode.NoMovement, shifted.StartSec, shifted.EndSec, shifted.TargetPartyMask);
-                break;
-        }
-    }
-
-    private bool IsWithinFacingPreLock(float deadlineSec, bool isReturnStun)
-    {
-        if (deadlineSec <= 0f || !float.IsFinite(deadlineSec))
-            return true;
-
-        var preLockSec = LatencyBudgetModel.Default.ComputeFacingPreLockSec(isReturnStun);
-        return _nowSec >= deadlineSec - preLockSec && _nowSec <= deadlineSec + 0.25f;
-    }
-
-    private void UpdateStillnessWindow(WorldSpecialMode mode, float startSec, float endSec, PartyBitMask targetPartyMask)
-    {
-        var effStart = float.IsFinite(startSec) && startSec > 0f ? startSec : _nowSec;
-        var effEnd = float.IsFinite(endSec) && endSec > 0f
-            ? MathF.Max(effStart, endSec)
-            : effStart + 1.0f;
-
-        if (!StillnessWindow.IsActive)
-        {
-            StillnessWindow = new StillnessWindowSpec
-            {
-                IsActive = true,
-                Mode = mode,
-                StartSec = effStart,
-                ScheduledEndSec = effEnd,
-                StatusRemovedOrResolved = false
-            };
-            StillnessTargetPartyMask = targetPartyMask;
-            return;
-        }
-
-        var mergedMode = StillnessWindow.Mode == WorldSpecialMode.Pyretic
-            ? StillnessWindow.Mode
-            : mode;
-        StillnessWindow = new StillnessWindowSpec
-        {
-            IsActive = true,
-            Mode = mergedMode,
-            StartSec = MathF.Min(StillnessWindow.StartSec, effStart),
-            ScheduledEndSec = MathF.Max(StillnessWindow.ScheduledEndSec, effEnd),
-            StatusRemovedOrResolved = false
-        };
-        if (StillnessTargetPartyMask.IsEmpty || targetPartyMask.IsEmpty)
-            StillnessTargetPartyMask = default;
-        else
-            StillnessTargetPartyMask = new PartyBitMask(StillnessTargetPartyMask.Bits | targetPartyMask.Bits);
-    }
-
-    /// <inheritdoc />
-    public void SubmitSprintWindow(in SprintWindowSpec sprintWindow)
-    {
-        WantSprint = true;
-    }
-
-    /// <inheritdoc />
-    public void SubmitPriorityTarget(in PriorityTargetSpec priorityTarget)
-    {
-        if (priorityTarget.Kind == PriorityTargetKind.Forbidden)
-        {
-            if (priorityTarget.EntityId == 0UL && priorityTarget.DataId == 0u)
-            {
-                ForbidAllTargets = true;
-                return;
-            }
-
-            for (var i = 0; i < _forbiddenTargetCount; i++)
-            {
-                if (_forbiddenTargets[i].EntityId == priorityTarget.EntityId
-                    && _forbiddenTargets[i].DataId == priorityTarget.DataId)
-                {
-                    return;
-                }
-            }
-
-            if (_forbiddenTargetCount < _forbiddenTargets.Length)
-                _forbiddenTargets[_forbiddenTargetCount++] = priorityTarget;
-            return;
-        }
-
-        // 同目标去重：EntityId 非零按 EntityId 去重，否则按 DataId 去重，保留更高优先级并维持降序排列。
-        for (var i = 0; i < _priorityTargetCount; i++)
-        {
-            var sameTarget = priorityTarget.EntityId != 0UL
-                ? _priorityTargets[i].EntityId == priorityTarget.EntityId
-                : _priorityTargets[i].EntityId == 0UL && _priorityTargets[i].DataId == priorityTarget.DataId;
-            if (!sameTarget)
-                continue;
-
-            if (priorityTarget.Priority <= _priorityTargets[i].Priority)
-                return;
-
-            _priorityTargets[i] = priorityTarget;
-            var pos = i;
-            while (pos > 0 && _priorityTargets[pos - 1].Priority < priorityTarget.Priority)
-            {
-                _priorityTargets[pos] = _priorityTargets[pos - 1];
-                pos--;
-            }
-
-            _priorityTargets[pos] = priorityTarget;
-            _priorityTargetsFingerprint = ComputePriorityTargetsFingerprint(_priorityTargets.AsSpan(0, _priorityTargetCount));
-            return;
-        }
-
-        int insertLimit;
-        if (_priorityTargetCount < MaxPriorityTargets)
-        {
-            insertLimit = _priorityTargetCount;
-            _priorityTargetCount++;
-        }
-        else
-        {
-            if (priorityTarget.Priority <= _priorityTargets[MaxPriorityTargets - 1].Priority)
-                return;
-            insertLimit = MaxPriorityTargets - 1;
-        }
-
-        var insertPos = insertLimit;
-        while (insertPos > 0 && _priorityTargets[insertPos - 1].Priority < priorityTarget.Priority)
-        {
-            _priorityTargets[insertPos] = _priorityTargets[insertPos - 1];
-            insertPos--;
-        }
-
-        _priorityTargets[insertPos] = priorityTarget;
-        _priorityTargetsFingerprint = ComputePriorityTargetsFingerprint(_priorityTargets.AsSpan(0, _priorityTargetCount));
-    }
-
-    /// <inheritdoc />
-    public void SubmitForbiddenFacingArc(in ForbiddenFacingArc arc)
-    {
-        var shifted = _timeOffsetSec == 0f
-            ? arc
-            : arc with
-            {
-                ActivateAtSec = ShiftTime(arc.ActivateAtSec),
-                ExpireAtSec = ShiftTime(arc.ExpireAtSec)
-            };
-
-        if (_forbiddenFacingArcCount < _forbiddenFacingArcs.Length)
-            _forbiddenFacingArcs[_forbiddenFacingArcCount++] = shifted;
-
-        ForbiddenDirectionsActive = true;
-        if (IsWithinFacingPreLock(shifted.ActivateAtSec, shifted.IsReturnStun))
-            SuppressTargetFacingActions = true;
-    }
-
-    /// <inheritdoc />
-    public void SubmitRadarMarker(in RadarMarkerSpec marker)
-    {
-        if (_radarMarkerCount >= _radarMarkers.Length)
-            return;
-
-        _radarMarkers[_radarMarkerCount++] = _timeOffsetSec == 0f
-            ? marker
-            : marker with { ExpiresAtSec = ShiftOptionalTime(marker.ExpiresAtSec) };
-    }
-
-    /// <inheritdoc />
-    public void SubmitCombatHint(in CombatHintSpec hint)
-    {
-        var triggerAtSec = ShiftTime(hint.TriggerAtSec);
-        switch (hint.Kind)
-        {
-            case CombatHintKind.Raidwide:
-                NextRaidwideInSec = MinPositive(NextRaidwideInSec, triggerAtSec - _nowSec);
-                break;
-            case CombatHintKind.TankBuster:
-                NextTankBusterInSec = MinPositive(NextTankBusterInSec, triggerAtSec - _nowSec);
-                TankBusterPlayersMask |= (byte)(hint.TargetPartyMask.Bits & 0xFFu);
-                break;
-            case CombatHintKind.Cleanse:
-                ShouldCleanseMask |= (byte)(hint.TargetPartyMask.Bits & 0xFFu);
-                break;
-            case CombatHintKind.TankSwap:
-                NextTankSwapInSec = MinPositive(NextTankSwapInSec, triggerAtSec - _nowSec);
-                break;
-            case CombatHintKind.Interrupt:
-                NextInterruptInSec = MinPositive(NextInterruptInSec, triggerAtSec - _nowSec);
-                break;
-            case CombatHintKind.Dispel:
-                NextDispelInSec = MinPositive(NextDispelInSec, triggerAtSec - _nowSec);
-                break;
-            case CombatHintKind.DirectionalParry:
-                NextDirectionalParryInSec = MinPositive(NextDirectionalParryInSec, triggerAtSec - _nowSec);
-                RecordDirectionalParry(in hint, triggerAtSec);
-                break;
-            case CombatHintKind.HealCheck:
-                NextHealCheckInSec = MinPositive(NextHealCheckInSec, triggerAtSec - _nowSec);
-                HealCheckPlayersMask |= (byte)(hint.TargetPartyMask.Bits & 0xFFu);
-                break;
-            case CombatHintKind.Mitigation:
-                NextMitigationInSec = MinPositive(NextMitigationInSec, triggerAtSec - _nowSec);
-                break;
-        }
-    }
-
-    /// <inheritdoc />
-    public void SetBranchState(byte activeBranchMask, bool hasResolvedBranch, byte resolvedBranchId)
-    {
-        var hasValidResolved = hasResolvedBranch && resolvedBranchId < TacticalInputSlot.MaxBranches;
-        HasResolvedBranch = hasValidResolved;
-        ResolvedBranchId = hasValidResolved ? resolvedBranchId : (byte)0;
-        var effectiveMask = hasValidResolved
-            ? (byte)(1 << resolvedBranchId)
-            : activeBranchMask;
-        ActiveBranchMask = effectiveMask;
-
-        // Collapse stale branch regions that are no longer present in the effective mask.
-        for (var b = 0; b < TacticalInputSlot.MaxBranches; b++)
-        {
-            if ((effectiveMask & (1 << b)) == 0)
-                _branchRegions[b] = default;
-        }
-    }
-
-    private static float? MinPositive(float? current, float candidate)
-    {
-        if (!float.IsFinite(candidate) || candidate < 0f)
-            return current;
-
-        return current.HasValue ? MathF.Min(current.Value, candidate) : candidate;
-    }
-
-    private void RecordDirectionalParry(in CombatHintSpec hint, float triggerAtSec)
-    {
-        if (float.IsFinite(triggerAtSec) && triggerAtSec < _nowSec)
-            return;
-
-        var shifted = _timeOffsetSec == 0f ? hint : hint with { TriggerAtSec = triggerAtSec };
-        for (var i = 0; i < _directionalParryCount; i++)
-        {
-            if (_directionalParries[i].SourceEntityId == shifted.SourceEntityId
-                && _directionalParries[i].ActionOrStatusId == shifted.ActionOrStatusId)
-            {
-                _directionalParries[i] = shifted;
-                return;
-            }
-        }
-
-        if (_directionalParryCount < _directionalParries.Length)
-            _directionalParries[_directionalParryCount++] = shifted;
-    }
-
-    internal static ulong ComputeSinglePriorityTargetFingerprint(in PriorityTargetSpec spec)
-    {
-        var entry = HashPriorityTargetEntry(in spec);
-        var combined = SplitMix64(entry ^ ((0x9E3779B97F4A7C15UL ^ 1UL ^ entry) * 0xBF58476D1CE4E5B9UL) ^ 1UL);
-        return combined == 0UL ? 1UL : combined;
-    }
-
-    private static ulong ComputePriorityTargetsFingerprint(ReadOnlySpan<PriorityTargetSpec> specs)
-    {
-        if (specs.IsEmpty)
-            return 0UL;
-
-        var sum = 0UL;
-        var xor = 0x9E3779B97F4A7C15UL ^ (ulong)specs.Length;
-        for (var i = 0; i < specs.Length; i++)
-        {
-            var entry = HashPriorityTargetEntry(in specs[i]);
-            sum = unchecked(sum + entry);
-            xor ^= entry;
-        }
-
-        var combined = SplitMix64(sum ^ (xor * 0xBF58476D1CE4E5B9UL) ^ (ulong)specs.Length);
-        return combined == 0UL ? 1UL : combined;
-    }
-
-    private static ulong HashPriorityTargetEntry(in PriorityTargetSpec spec)
-    {
-        var entry = SplitMix64(spec.EntityId ^ 0xA0761D6478BD642FUL);
-        return SplitMix64(entry ^ ((ulong)spec.DataId << 32) ^ ((ulong)spec.Kind << 16) ^ (uint)spec.Priority);
-    }
-
-    private static ulong SplitMix64(ulong x)
-    {
-        x = unchecked(x + 0x9E3779B97F4A7C15UL);
-        x = unchecked((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL);
-        x = unchecked((x ^ (x >> 27)) * 0x94D049BB133111EBUL);
-        return x ^ (x >> 31);
     }
 }

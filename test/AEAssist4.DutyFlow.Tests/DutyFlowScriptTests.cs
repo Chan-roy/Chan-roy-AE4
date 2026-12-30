@@ -253,6 +253,32 @@ public sealed class DutyFlowScriptTests
     }
 
     [Fact]
+    public void InterruptedScriptInteractionsTimeOutBeforeTheScriptDoes()
+    {
+        var doc = CreateSingleScriptDocument();
+        doc.Nodes[0].InteractTimeoutSec = 8f;
+        var position = doc.Nodes[0].Position.ToVector3();
+        var actor = new DutyFlowActor
+        {
+            GameObjectId = 50UL, DataId = 5u, Kind = DutyFlowActorKind.Interactable,
+            Position = position, IsInteractable = true
+        };
+        var resolver = new StubScriptResolver();
+        resolver.Register(new StubScript("test_script", _ => DutyFlowScriptResult.Interact(actor.DataId)));
+        var port = new StubFlowPort();
+        var engine = new DutyFlowEngine(port, scriptResolver: resolver);
+        Assert.True(engine.Start(doc, DutyFlowRoleCategory.Melee, position, 0f).IsValid);
+
+        engine.Tick(MakeContext(0f, position, [actor]));
+        engine.Tick(MakeContext(1f, position, [actor]) with { IsPlayerBusy = true });
+        engine.Tick(MakeContext(4f, position, [actor]));
+        engine.Tick(MakeContext(5f, position, [actor]) with { IsPlayerBusy = true });
+        var last = engine.Tick(MakeContext(8f, position, [actor]));
+        Assert.Equal(DutyFlowFailureReason.InteractTimeout, last.FailureReason);
+        Assert.Equal(2, port.InteractCalls.Count);
+    }
+
+    [Fact]
     public void FullScriptExecutionCycleApproachesMovesInteractsWithYesNoAndCompletes()
     {
         const uint coralDataId = 2000214u;
@@ -458,6 +484,31 @@ public sealed class DutyFlowScriptTests
         var throwStep = throwEngine.Tick(MakeContext(0.1f, Vector3.Zero));
         Assert.Equal(DutyFlowState.Failed, throwStep.State);
         Assert.Equal(DutyFlowFailureReason.ScriptFailed, throwStep.FailureReason);
+    }
+
+    [Fact]
+    public void ResumeReusesTheCurrentScriptUntilTheResolverReplacesIt()
+    {
+        var resolver = new StubScriptResolver();
+        var original = new StubScript("test_script", _ => DutyFlowScriptResult.Wait());
+        resolver.Register(original);
+        var doc = CreateSingleScriptDocument(skipArrival: true);
+        var engine = new DutyFlowEngine(new StubFlowPort(), scriptResolver: resolver);
+        var ctx = MakeContext(0.1f, Vector3.Zero);
+        Assert.True(engine.Start(doc, ctx.PlayerRole, ctx.PlayerPosition, 0f).IsValid);
+        Assert.Equal("script_node", engine.Tick(in ctx).NodeId);
+
+        Assert.True(engine.ResumeWithDocument(doc, ctx.PlayerRole, 0, in ctx).IsValid);
+        Assert.Equal("script_node", engine.Tick(MakeContext(0.2f, Vector3.Zero)).NodeId);
+        Assert.Equal(1, original.ResetCount);
+
+        var replacement = new StubScript(original.ScriptKey, _ => DutyFlowScriptResult.Complete());
+        resolver.Register(replacement);
+        var reload = MakeContext(0.3f, Vector3.Zero);
+        Assert.True(engine.ResumeWithDocument(doc, reload.PlayerRole, 0, in reload).IsValid);
+        Assert.Equal("after_node", engine.Tick(MakeContext(0.4f, Vector3.Zero)).NodeId);
+        Assert.Equal(2, original.TickCount);
+        Assert.Equal(1, replacement.TickCount);
     }
 
     [Fact]

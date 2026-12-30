@@ -18,6 +18,7 @@ namespace AEAssist4.CombatRoutine.Tests.TargetSelector;
 /// P0 极速转火与帧序管线回归测试：验证 16 槽零分配 PriorityTargets、超距/遮挡/无敌/1HP 回退、
 /// 0ms 节流与手动锁定语义修正、定向格挡切火，以及 IPreTargetFrameConsumer → ApplyTargetSelection → ICombatFrameConsumer 同帧顺序。
 /// </summary>
+[Collection(RuntimePerfCollection.Name)]
 public sealed class TargetPipelineFastSwitchTests
 {
     private const ulong PlayerId = 1;
@@ -146,8 +147,7 @@ public sealed class TargetPipelineFastSwitchTests
         var sink = new EncounterMechanicSink();
         var selectedIds = new List<ulong>();
         var targets = CreateRecordingTargetApi(selectedIds);
-        var invincible = new HashSet<uint> { InvincibleStatusId };
-        var selector = CreateSelector(targets, sink, invincible);
+        var selector = CreateSelector(targets, sink);
 
         // 槽 0 东侧小怪（priority=30）35y 超距，槽 1 西侧小怪（priority=20）10y 可达，槽 2 南侧小怪（priority=10）12y 可达。
         sink.BeginFrame(1f);
@@ -193,7 +193,7 @@ public sealed class TargetPipelineFastSwitchTests
             [
                 MakeHostile(BossId, BossDataId, new Vector3(0, 0, 8), hp: 1_000_000),
                 MakeHostile(AddEastId, AddDataId, new Vector3(36, 0, 0), hp: 100_000),
-                MakeHostile(AddWestId, AddDataId, new Vector3(-10, 0, 0), hp: 100_000),
+                MakeHostile(AddWestId, AddDataId, new Vector3(-10, 0, 0), hp: 100_000) with { IsInvincible = true },
                 MakeHostile(AddSouthId, AddDataId, new Vector3(0, 0, -12), hp: 1),
             ],
             statuses: [new StatusSnapshot(AddWestId, InvincibleStatusId, null, 10_000, null)]);
@@ -410,8 +410,7 @@ public sealed class TargetPipelineFastSwitchTests
         var sink = new EncounterMechanicSink();
         var selectedIds = new List<ulong>();
         var targets = CreateRecordingTargetApi(selectedIds);
-        var invincible = new HashSet<uint> { InvincibleStatusId };
-        var selector = CreateSelector(targets, sink, invincible);
+        var selector = CreateSelector(targets, sink);
         selector.SetTimelineTargetSwitchPolicy(TimelineTargetSwitchPolicy.LazyTurret, maxRangeYalms: 25f, phaseBound: true);
 
         // 第 0 帧：选中 AddEastId。
@@ -447,6 +446,7 @@ public sealed class TargetPipelineFastSwitchTests
                 bossEntity = bossEntity with { IsDead = true, CurrentHp = 0 };
                 break;
             case "invincible":
+                bossEntity = bossEntity with { IsInvincible = true };
                 statuses = [new StatusSnapshot(BossId, InvincibleStatusId, null, 10_000, null)];
                 break;
             case "one_hp":
@@ -938,6 +938,111 @@ public sealed class TargetPipelineFastSwitchTests
         Assert.Equal(AddEastId, world.CurrentTargetObjectId);
     }
 
+    /// <summary>
+    /// 固定当前现状（缺口 characterization，不是目标行为）：外部世界提示在选敌前只轮询一次，按旧目标 A 求值后，
+    /// 选后目标 B 直接复用同一次输出。目标相关的禁弧提示（对 B 应为 true）在切换当帧保持 A 的 false，
+    /// 直到下一帧选前目标已是 B 才被重新求值。目标（design.md §3.1 / combat-routine-combat-snapshot
+    /// 「内置来源接管」）：不把旧来源的允许值套用到新目标；本测试只钉住当前单次轮询语义，不实现修复。
+    /// </summary>
+    [Fact]
+    public void B03_TargetSensitiveWorldHintsSinglePollReusesPreSelectionAnswerForNewTarget_Characterization()
+    {
+        var world = new SimulatedCombatWorld();
+        world.SetHeader(1238, 1);
+        world.SetPlayer(world.Player with
+        {
+            Job = JobId.BlackMage,
+            Role = JobRole.MagicDps,
+            Level = 100,
+            PositionYalms = Vector3.Zero,
+            IsDead = false,
+        });
+        world.SetEncounter(new EncounterSnapshot(true, 1_000, null, 1, 1, DutyState.InProgress, 1, false, true, false, 100));
+        world.SetEntities([
+            new SimEntity(MakeHostile(BossId, BossDataId, new Vector3(0, 0, 10), hp: 1_000_000), "Boss"),
+            new SimEntity(MakeHostile(AddEastId, AddDataId, new Vector3(4, 0, 8), hp: 200_000), "AddEast"),
+        ]);
+        world.SetEnemyList([BossId, AddEastId]);
+        world.SetCurrentTarget(BossId);
+
+        var sink = new EncounterMechanicSink();
+        var config = new Configuration
+        {
+            Probe = new ProbeSettings { Enabled = false },
+            CombatRoutine = new CombatRoutineSettings { IsEnabled = true },
+            TargetSelector = new TargetSelectorSettings { Enabled = true, Priority = TargetSelectorPriority.Nearest },
+        };
+
+        var targetSwitches = new List<ulong>();
+        var targetApi = DispatchProxyStub.Create<IMemApiTarget>((method, args) => method.Name switch
+        {
+            nameof(IMemApiTarget.TrySetHostileTarget) or nameof(IMemApiTarget.TrySetMechanicTarget) =>
+                ApplyTrackedWorldSwitch(world, targetSwitches, (ulong)args![0]!),
+            nameof(IMemApiTarget.TryClearTarget) => true,
+            nameof(IMemApiTarget.CanAttackUnflaggedBattleNpc) => false,
+            _ => DispatchProxyStub.Default(method.ReturnType),
+        });
+        var selector = new TargetSelectorService(config, targetApi, dutyRules: [], priorityTargetSource: sink);
+
+        var hintsProvider = new TargetSensitiveWorldHintsProvider { ForbiddenTargetId = AddEastId };
+        var preConsumer = new RecordingPreTargetConsumer(frame =>
+        {
+            sink.BeginFrame(frame.Header.SampledAtMs / 1000f);
+            sink.SubmitPriorityTarget(new PriorityTargetSpec
+            {
+                EntityId = AddEastId,
+                DataId = AddDataId,
+                Kind = PriorityTargetKind.FocusAdd,
+                Priority = 400,
+                ReasonCode = "focus_add",
+            });
+        });
+
+        var actions = CombatRoutineServiceStubs.Action();
+        var auras = CombatRoutineServiceStubs.Aura();
+        using var service = new CombatRoutineService(
+            actions,
+            auras,
+            CombatRoutineServiceStubs.Client(),
+            world,
+            config,
+            CombatRoutineServiceStubs.PluginInterface(),
+            new EncounterTimelineLoader(),
+            new CombatTimelineService(),
+            new WorldProbe(config, actions, auras),
+            targetSelector: selector,
+            worldHintsProvider: hintsProvider,
+            preTargetFrameConsumers: [preConsumer]);
+
+        var ui = new RotationUiService();
+        var dispatcher = new BindingDispatcher(service, ui);
+        var hotkeys = new CombatRoutineHotkeys(
+            ui,
+            dispatcher,
+            DispatchProxyStub.Create<ICombatHotkeyInput>((method, _) => DispatchProxyStub.Default(method.ReturnType)),
+            new HotkeyCapture());
+
+        Assert.True(hintsProvider.WouldForbid(AddEastId));
+        Assert.False(hintsProvider.WouldForbid(BossId));
+
+        // 第 1 帧：选前目标 A(Boss)，提供方对 A 求值一次并放行；选敌切到 B(AddEast)。
+        // 选后/调度器看到的仍是按 A 求值的 false，而不是对 B 重新求值应得的 true。
+        service.ProcessFrame(hotkeys, new TimelineInterpreter(), dispatcher);
+        Assert.Equal(1, hintsProvider.EvaluateCalls);
+        Assert.Equal([AddEastId], targetSwitches);
+        Assert.Equal(AddEastId, world.CurrentTargetObjectId);
+        Assert.Equal(AddEastId, service.Snapshot.LastFrame.CurrentTarget.ObjectId);
+        Assert.False(service.Snapshot.LastFrame.WorldHints.ForbiddenDirectionsActive);
+
+        // 第 2 帧：选前目标已是 B，单次轮询才得到 true；证明单次轮询语义成立，缺口只在目标替换当帧的旧来源复用。
+        world.Advance(16);
+        service.ProcessFrame(hotkeys, new TimelineInterpreter(), dispatcher);
+        Assert.Equal(2, hintsProvider.EvaluateCalls);
+        Assert.Equal([AddEastId], targetSwitches);
+        Assert.Equal(AddEastId, service.Snapshot.LastFrame.CurrentTarget.ObjectId);
+        Assert.True(service.Snapshot.LastFrame.WorldHints.ForbiddenDirectionsActive);
+    }
+
     [Fact]
     public void PreTargetConsumerSinkSuppressActions_BlocksTargetSwitchInSameFrame()
     {
@@ -1052,8 +1157,7 @@ public sealed class TargetPipelineFastSwitchTests
 
     private static TargetSelectorService CreateSelector(
         IMemApiTarget targets,
-        EncounterMechanicSink sink,
-        IReadOnlySet<uint>? invincibleStatusIds = null)
+        EncounterMechanicSink sink)
     {
         var config = new Configuration
         {
@@ -1066,9 +1170,6 @@ public sealed class TargetPipelineFastSwitchTests
                 Priority = TargetSelectorPriority.Nearest,
             },
         };
-        if (invincibleStatusIds is not null)
-            return new TargetSelectorService(config, targets, dutyRules: [], () => invincibleStatusIds, priorityTargetSource: sink);
-
         return new TargetSelectorService(config, targets, dutyRules: [], priorityTargetSource: sink);
     }
 
@@ -1227,6 +1328,36 @@ public sealed class TargetPipelineFastSwitchTests
         {
             EvaluateCalls++;
             return NextOutput;
+        }
+
+        public bool IsPositionSafe(in CombatFrame frame, Vector3 destination) => true;
+        public bool IsDashSafe(in CombatFrame frame, Vector3 from, Vector3 to) => true;
+        public void Reset() { }
+    }
+
+    // 目标相关的外部世界提示替身：只对 ForbiddenTargetId 报 ForbiddenDirectionsActive，用于证明单次轮询把
+    // 选前目标 A 的求值结果复用到选后目标 B（缺口 characterization）。
+    private sealed class TargetSensitiveWorldHintsProvider : IWorldHintsProvider
+    {
+        public int Priority => 10;
+        public int EvaluateCalls { get; private set; }
+        public ulong ForbiddenTargetId { get; set; }
+
+        public bool WouldForbid(ulong targetId) => targetId == ForbiddenTargetId;
+
+        public bool IsActiveFor(in CombatFrame frame) => true;
+
+        public WorldHintsFrameOutput Evaluate(in CombatFrame frame, in WorldHintsReadOptions options)
+        {
+            EvaluateCalls++;
+            return new WorldHintsFrameOutput(
+                WorldHints: new WorldHints
+                {
+                    IsAvailable = true,
+                    IsPositionSafe = true,
+                    ForbiddenDirectionsActive = WouldForbid(frame.CurrentTarget.ObjectId ?? 0UL),
+                },
+                SuppressActions: false);
         }
 
         public bool IsPositionSafe(in CombatFrame frame, Vector3 destination) => true;

@@ -9,7 +9,7 @@ internal static class BaseClassSupport
     /// <summary>基础职业循环有效等级上限。</summary>
     public const byte MaxLevelCap = 30;
 
-    /// <summary>近战常规攻击距离（雅尔姆）。</summary>
+    /// <summary>近战常规攻击距离（yalms）。</summary>
     public const float MeleeRange = 3f;
 
     /// <summary>即刻咏唱状态 ID。</summary>
@@ -90,7 +90,7 @@ internal static class BaseClassSupport
     public static bool Ready(ICombatFrame frame, in ActionCatalogEntry action, ulong? nativeTarget = null)
     {
         var state = FrameQuery.Action(frame, action.Key);
-        return ActionReadyQuery.TryReadyResolved(state, action, frame.AoeDisabled, out var resolvedId)
+        return ActionReadyQuery.TryReadyResolved(frame, state, action, frame.AoeDisabled, out var resolvedId)
             && (action.RequiresReplacementResolution || resolvedId == action.CanonicalId)
             && ActionReadyQuery.AcceptsNativeTarget(state, nativeTarget);
     }
@@ -290,7 +290,7 @@ internal static class BaseClassSupport
     {
         if (!TryActiveLevel(frame, expectedJob, out _)
             || !ActionReadyQuery.IsOffCooldownForCommand(frame, action)
-            || !TargetQuery.TryAttackTarget(frame, out var target, out var native)
+            || !TargetQuery.TryHostileTarget(frame, out var target, out var native)
             || !TargetQuery.CanReach(frame, action.Key, target, rangeYalms)
             || !ActionReadyQuery.AcceptsNativeTarget(FrameQuery.Action(frame, action.Key), native))
         {

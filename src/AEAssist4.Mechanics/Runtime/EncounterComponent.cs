@@ -73,9 +73,11 @@ public abstract class EncounterComponent
     public virtual void OnCastStarted(in EncounterActor caster, in ActorCastInfo cast, float nowSec) { }
     /// <summary>12. 实体咏唱结束。</summary>
     public virtual void OnCastFinished(in EncounterActor caster, in ActorCastInfo cast, float nowSec) { }
+    /// <summary>12b. 实体咏唱被打断或取消。</summary>
+    public virtual void OnCastCancelled(in EncounterActor caster, in ActorCastInfo cast, float nowSec) { }
     /// <summary>13. 技能战果结算。</summary>
     public virtual void OnEventCast(in EncounterActor caster, in ActorCastInfo cast, float nowSec) { }
-    /// <summary>14. 头顶标点。</summary>
+    /// <summary>14. 头顶标点。<paramref name="actor"/> 为包源实体（可能为首领/小怪），<paramref name="targetEntityId"/> 为权威被点名目标 ID；按目标取槽位须解析 <paramref name="targetEntityId"/>。</summary>
     public virtual void OnEventIcon(in EncounterActor actor, uint iconId, ulong targetEntityId, float nowSec) { }
     /// <summary>15. 特效事件。</summary>
     public virtual void OnEventVfx(in EncounterActor actor, uint vfxId, ulong targetEntityId, float nowSec) { }
@@ -85,6 +87,8 @@ public abstract class EncounterComponent
     public virtual void OnActorEAnim(in EncounterActor actor, ushort param1, ushort param2, float nowSec) { }
     /// <summary>18. 动作时间轴事件。</summary>
     public virtual void OnActorPlayActionTimeline(in EncounterActor actor, ushort timelineId, float nowSec) { }
+    /// <summary>18b. 同步动作时间轴事件。</summary>
+    public virtual void OnActorPlayActionTimelineSync(in EncounterActor actor, ushort timelineId, float nowSec) { }
     /// <summary>19. NPC 喊话事件。</summary>
     public virtual void OnActorNpcYell(in EncounterActor actor, ushort yellId, float nowSec) { }
     /// <summary>20. 模型状态变化。</summary>
@@ -97,6 +101,8 @@ public abstract class EncounterComponent
     public virtual void OnLegacyMapEffect(byte sequence, byte param, ReadOnlySpan<byte> data, float nowSec) { }
     /// <summary>24. 副本导演状态更新。</summary>
     public virtual void OnDirectorUpdate(in DirectorUpdateEvent directorUpdate) { }
+    /// <summary>25. 系统日志消息事件。</summary>
+    public virtual void OnSystemLogMessage(uint messageId, uint param1, uint param2, uint param3, float nowSec) { }
 
     /// <summary>每帧更新内部状态（零堆分配）。</summary>
     public virtual void Update(in EncounterWorldView world) { }

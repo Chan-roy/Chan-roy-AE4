@@ -20,6 +20,7 @@ internal readonly record struct AttemptSequenceBoundaries(
     ulong FallbackBoundary)
 {
     internal bool IsHostileTarget { get; init; }
+    internal bool IsResolverAttempt { get; init; }
 
     public static AttemptSequenceBoundaries FromFallback(long boundary)
         => new(false, 0, 0, 0, 0, 0, boundary > 0 ? (ulong)boundary : 0UL);
@@ -81,6 +82,45 @@ internal sealed class AttemptLedger
 
     public int Capacity { get; }
     public IReadOnlyList<ActionAttempt> Attempts => _attempts;
+    internal bool IsResolverAttempt(int index) => _boundaries[index].IsResolverAttempt;
+
+    internal (AttemptId Id, bool IsHostileTarget)? FindSubmittedCast(long epoch, uint actionId, ulong targetId)
+    {
+        for (var i = _attempts.Count - 1; i >= 0; i--)
+        {
+            var attempt = _attempts[i];
+            if (attempt.State == ActionAttemptState.Submitted && attempt.Id.Epoch == epoch
+                && attempt.ActualId == actionId && attempt.TargetObjectId == targetId)
+                return (attempt.Id, _boundaries[i].IsHostileTarget);
+        }
+        return null;
+    }
+
+    internal ulong FindSubmittedCastTarget(long epoch, uint actionId)
+    {
+        for (var i = _attempts.Count - 1; i >= 0; i--)
+        {
+            var attempt = _attempts[i];
+            if (attempt.State == ActionAttemptState.Submitted && attempt.Id.Epoch == epoch
+                && attempt.ActualId == actionId && attempt.TargetObjectId is > 0 and var targetId)
+                return targetId;
+        }
+        return 0UL;
+    }
+
+    internal bool HasSubmittedHostRaiseCast(long epoch, uint actionId, ulong targetId)
+    {
+        for (var i = _attempts.Count - 1; i >= 0; i--)
+        {
+            var attempt = _attempts[i];
+            if (attempt.State == ActionAttemptState.Submitted && attempt.Id.Epoch == epoch
+                && attempt.ActualId == actionId
+                && AEAssist4.Actions.FrameworkActionDecision.IsRaise(attempt.ActionKey)
+                && (targetId == 0 || attempt.TargetObjectId == targetId))
+                return true;
+        }
+        return false;
+    }
 
     public bool HasSubmittedAction(uint actualId)
     {
@@ -88,6 +128,33 @@ internal sealed class AttemptLedger
             if (attempt.ActualId == actualId && attempt.State == ActionAttemptState.Submitted)
                 return true;
         return false;
+    }
+
+    /// <summary>
+    /// 判断本 GCD 周期内是否存在尚未真正分发、且来自非手动热栏的已提交 GCD（例如 ACR 在 500ms 队列窗抢先预排的填充技能），
+    /// 供手动 GCD 在同一排队窗内直接顶替覆盖。
+    /// </summary>
+    internal bool HasSupersedeableQueuedGcd(long epoch, long gcdCycle)
+    {
+        var foundAutoQueuedGcd = false;
+        for (var index = 0; index < _attempts.Count; index++)
+        {
+            var attempt = _attempts[index];
+            if (attempt.Id.Epoch != epoch
+                || attempt.State != ActionAttemptState.Submitted
+                || attempt.GcdCycle != gcdCycle
+                || attempt.Lane != ActionLane.Gcd)
+            {
+                continue;
+            }
+
+            if (attempt.IsLocallyDispatched || string.Equals(attempt.Source, ManualActionQueue.Source, StringComparison.Ordinal))
+                return false;
+
+            foundAutoQueuedGcd = true;
+        }
+
+        return foundAutoQueuedGcd;
     }
 
     // 累计提交数（单调递增，不随容量淘汰回退）。`Attempts` 是容量 64 的滚动列表，满了就丢最旧，
@@ -270,11 +337,11 @@ internal sealed class AttemptLedger
                 Transition(index, ActionAttemptState.TimedOut, ContractErrorCode.None, nowMs, ExecutionHistoryEntry.UnknownEffectiveAtMs, onTransitioned);
     }
 
-    // 取消全部进行中的 attempt（stop/reload/scope 变更/玩家死亡或跨区读图）。
-    public void CancelSubmitted(AttemptTransitioned onTransitioned, long? occurredAtMs = null)
+    // Combat exit may spare a single cast awaiting its effect.
+    public void CancelSubmitted(AttemptTransitioned onTransitioned, long? occurredAtMs = null, AttemptId? except = null)
     {
         for (var index = 0; index < _attempts.Count; index++)
-            if (_attempts[index].State == ActionAttemptState.Submitted)
+            if (_attempts[index].State == ActionAttemptState.Submitted && _attempts[index].Id != except)
                 Transition(index, ActionAttemptState.Cancelled, ContractErrorCode.None, occurredAtMs ?? _attempts[index].SubmittedAtMs, ExecutionHistoryEntry.UnknownEffectiveAtMs, onTransitioned);
     }
 
@@ -484,6 +551,23 @@ internal sealed class AttemptLedger
     }
 
     // 同一 attempt 已有终态记录里记下的生效时刻；没有可继承的（或它本来就是未知）时返回未知哨兵。
+    internal bool TryGetConfirmedEffectiveAtMs(AttemptId id, out long effectiveAtMs)
+    {
+        var items = _history.Items;
+        for (var index = items.Count - 1; index >= 0; index--)
+        {
+            var entry = items[index];
+            if (entry.AttemptId != id || entry.State != ExecutionHistoryState.Confirmed)
+                continue;
+            effectiveAtMs = entry.EffectiveAtMs != ExecutionHistoryEntry.UnknownEffectiveAtMs
+                ? entry.EffectiveAtMs
+                : entry.OccurredAtMs;
+            return true;
+        }
+        effectiveAtMs = ExecutionHistoryEntry.UnknownEffectiveAtMs;
+        return false;
+    }
+
     private long EffectiveAtMsOf(AttemptId id, ExecutionHistoryState state)
     {
         var items = _history.Items;

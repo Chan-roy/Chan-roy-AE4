@@ -1,6 +1,7 @@
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Config;
 using AEAssist4.Framework.Di;
+using AEAssist4.Mechanics;
 using Dalamud.Plugin.Services;
 using Lumina.Excel.Sheets;
 
@@ -25,10 +26,16 @@ internal sealed class MemApiData : IMemApiData
     private readonly Dictionary<JobId, IReadOnlyList<JobActionInfo>> _jobActionsByJob = new();
     private readonly Dictionary<uint, ActionTargetInfo?> _actionTargetInfoCache = new();
     private readonly Dictionary<uint, ActionGeometryInfo?> _actionGeometryCache = new();
+    private readonly Dictionary<ushort, OmenGeometryInfo> _omenGeometryCache = new();
     private readonly Dictionary<uint, string?> _cfcNameCache = new();
     private readonly Dictionary<uint, string?> _territoryDutyNameCache = new();
     private readonly Dictionary<uint, byte?> _territoryExVersionCache = new();
     private readonly Dictionary<byte, string?> _exVersionNameCache = new();
+    private readonly Dictionary<uint, string?> _actionNameCache = new();
+    private readonly Dictionary<uint, string?> _statusNameCache = new();
+    private readonly Dictionary<uint, string?> _itemNameCache = new();
+    private readonly Dictionary<uint, PotionItemInfo?> _potionItemByIdCache = new();
+    private readonly Dictionary<uint, FoodItemInfo?> _foodItemByIdCache = new();
     private IReadOnlyList<PotionItemInfo>? _potionItems;
     private IReadOnlyList<FoodItemInfo>? _foodItems;
     private IReadOnlyList<StatusTextInfo>? _statusTexts;
@@ -43,10 +50,13 @@ internal sealed class MemApiData : IMemApiData
 
     public string? GetActionName(uint actionId)
     {
-        if (_dataManager.GetExcelSheet<global::Lumina.Excel.Sheets.Action>() is not { } sheet
-            || !sheet.TryGetRow(actionId, out var row))
+        if (_actionNameCache.TryGetValue(actionId, out var cached))
+            return cached;
+        if (_dataManager.GetExcelSheet<global::Lumina.Excel.Sheets.Action>() is not { } sheet)
             return null;
-        return row.Name.ToString();
+        var name = sheet.TryGetRow(actionId, out var row) ? row.Name.ToString() : null;
+        _actionNameCache[actionId] = name;
+        return name;
     }
 
     public JobId? GetBaseJob(JobId job)
@@ -75,9 +85,16 @@ internal sealed class MemApiData : IMemApiData
         };
     }
 
-    public string? GetStatusName(uint statusId) =>
-        _dataManager.GetExcelSheet<Status>() is { } sheet && sheet.TryGetRow(statusId, out var row)
-            ? row.Name.ToString() : null;
+    public string? GetStatusName(uint statusId)
+    {
+        if (_statusNameCache.TryGetValue(statusId, out var cached))
+            return cached;
+        if (_dataManager.GetExcelSheet<Status>() is not { } sheet)
+            return null;
+        var name = sheet.TryGetRow(statusId, out var row) ? row.Name.ToString() : null;
+        _statusNameCache[statusId] = name;
+        return name;
+    }
 
     public byte? GetStatusCategory(uint statusId) =>
         _dataManager.GetExcelSheet<Status>() is { } sheet && sheet.TryGetRow(statusId, out var row)
@@ -167,22 +184,67 @@ internal sealed class MemApiData : IMemApiData
 
     public string? GetItemName(uint itemId)
     {
-        if (_dataManager.GetExcelSheet<Item>() is not { } sheet || !sheet.TryGetRow(itemId, out var row))
+        if (_itemNameCache.TryGetValue(itemId, out var cached))
+            return cached;
+        if (_dataManager.GetExcelSheet<Item>() is not { } sheet)
             return null;
-        return row.Name.ToString();
+        var name = sheet.TryGetRow(itemId, out var row) ? row.Name.ToString() : null;
+        _itemNameCache[itemId] = name;
+        return name;
+    }
+
+    public PotionItemInfo? TryGetPotionItem(uint itemId)
+    {
+        if (itemId == 0)
+            return null;
+        if (_potionItemByIdCache.TryGetValue(itemId, out var cached))
+            return cached;
+        if (_dataManager.GetExcelSheet<ItemFood>() is not { } foodSheet
+            || _dataManager.GetExcelSheet<Item>() is not { } itemSheet)
+            return null;
+
+        PotionItemInfo? resolved = null;
+        if (itemSheet.TryGetRow(itemId, out var item)
+            && item.FilterGroup is 5 or 6
+            && item.ItemAction.TryGetValue(out var itemAction))
+        {
+            var action = itemAction.Data;
+            if (action[0] == ConsumableActionType
+                && action[FoodRowIndex] != 0
+                && action[2] is 15 or 30
+                && foodSheet.TryGetRow(action[FoodRowIndex], out var food)
+                && food.Params[1].BaseParam.RowId == 0)
+            {
+                var statId = (byte)food.Params[0].BaseParam.RowId;
+                if (Enum.IsDefined((PotionStat)statId))
+                    resolved = new PotionItemInfo(item.RowId, item.Name.ToString(), (PotionStat)statId, item.LevelItem.RowId);
+            }
+        }
+
+        _potionItemByIdCache[itemId] = resolved;
+        return resolved;
     }
 
     // 遍历整张物品表筛出爆发药。只在设置界面用到，所以结果缓存一次——
     // 物品表在游戏运行期内不变，没必要每帧重扫几万行。
-    public IReadOnlyList<PotionItemInfo> GetPotionItems() => _potionItems ??= CollectPotionItems();
+    public IReadOnlyList<PotionItemInfo> GetPotionItems()
+    {
+        if (_potionItems is not null)
+            return _potionItems;
+        var items = CollectPotionItems();
+        if (items is null)
+            return [];
+        _potionItems = items;
+        return items;
+    }
 
-    private List<PotionItemInfo> CollectPotionItems()
+    private List<PotionItemInfo>? CollectPotionItems()
     {
         var items = new List<PotionItemInfo>();
         if (_dataManager.GetExcelSheet<ItemFood>() is not { } foodSheet
             || _dataManager.GetExcelSheet<Item>() is not { } itemSheet)
         {
-            return items;
+            return null;
         }
         foreach (var item in itemSheet)
         {
@@ -209,13 +271,46 @@ internal sealed class MemApiData : IMemApiData
         return items;
     }
 
-    public IReadOnlyList<FoodItemInfo> GetFoodItems() => _foodItems ??= CollectFoodItems();
+    public IReadOnlyList<FoodItemInfo> GetFoodItems()
+    {
+        if (_foodItems is not null)
+            return _foodItems;
+        var items = CollectFoodItems();
+        if (items is null)
+            return [];
+        _foodItems = items;
+        return items;
+    }
 
-    private List<FoodItemInfo> CollectFoodItems()
+    public FoodItemInfo? TryGetFoodItem(uint itemId)
+    {
+        if (itemId == 0)
+            return null;
+        if (_foodItemByIdCache.TryGetValue(itemId, out var cached))
+            return cached;
+        if (_dataManager.GetExcelSheet<Item>() is not { } itemSheet)
+            return null;
+
+        FoodItemInfo? resolved = null;
+        if (itemSheet.TryGetRow(itemId, out var item)
+            && item.ItemUICategory.RowId == MealUiCategoryId
+            && item.ItemAction.TryGetValue(out var itemAction)
+            && itemAction.Data[0] == FoodStatusId)
+        {
+            var name = item.Name.ToString();
+            if (name.Length > 0)
+                resolved = new FoodItemInfo(item.RowId, name, item.LevelItem.RowId);
+        }
+
+        _foodItemByIdCache[itemId] = resolved;
+        return resolved;
+    }
+
+    private List<FoodItemInfo>? CollectFoodItems()
     {
         var items = new List<FoodItemInfo>();
         if (_dataManager.GetExcelSheet<Item>() is not { } itemSheet)
-            return items;
+            return null;
         foreach (var item in itemSheet)
         {
             if (item.ItemUICategory.RowId == MealUiCategoryId
@@ -300,9 +395,10 @@ internal sealed class MemApiData : IMemApiData
             return null;
         if (_actionTargetInfoCache.TryGetValue(actionId, out var cached))
             return cached;
+        if (_dataManager.GetExcelSheet<global::Lumina.Excel.Sheets.Action>() is not { } sheet)
+            return null;
 
-        ActionTargetInfo? info = _dataManager.GetExcelSheet<global::Lumina.Excel.Sheets.Action>() is { } sheet
-            && sheet.TryGetRow(actionId, out var row)
+        ActionTargetInfo? info = sheet.TryGetRow(actionId, out var row)
             ? CreateTargetInfo(in row)
             : null;
         _actionTargetInfoCache[actionId] = info;
@@ -315,10 +411,11 @@ internal sealed class MemApiData : IMemApiData
             return null;
         if (_cfcNameCache.TryGetValue(contentFinderConditionId, out var cached))
             return cached;
+        if (_dataManager.GameData?.GetExcelSheet<ContentFinderCondition>() is not { } sheet)
+            return null;
 
         string? resolved = null;
-        if (_dataManager.GameData?.GetExcelSheet<ContentFinderCondition>() is { } sheet
-            && sheet.TryGetRow(contentFinderConditionId, out var row))
+        if (sheet.TryGetRow(contentFinderConditionId, out var row))
         {
             var text = row.Name.ToString();
             if (!string.IsNullOrWhiteSpace(text))
@@ -335,12 +432,16 @@ internal sealed class MemApiData : IMemApiData
             return null;
         if (_territoryDutyNameCache.TryGetValue(territoryId, out var cached))
             return cached;
+        if (_dataManager.GameData?.GetExcelSheet<TerritoryType>() is not { } sheet)
+            return null;
 
         string? resolved = null;
-        if (_dataManager.GameData?.GetExcelSheet<TerritoryType>() is { } sheet
-            && sheet.TryGetRow(territoryId, out var row)
+        if (sheet.TryGetRow(territoryId, out var row)
             && row.ContentFinderCondition.RowId != 0)
         {
+            // 若 ContentFinderCondition 表暂不可用，不缓存 null，留待后续重试。
+            if (_dataManager.GameData?.GetExcelSheet<ContentFinderCondition>() is null)
+                return null;
             resolved = GetContentFinderConditionName(row.ContentFinderCondition.RowId);
         }
 
@@ -384,16 +485,24 @@ internal sealed class MemApiData : IMemApiData
         return resolved;
     }
 
-    public IReadOnlyList<DawnDutyInfo> GetDawnSupportedDuties() =>
-        _dawnSupportedDuties ??= CollectDawnSupportedDuties();
+    public IReadOnlyList<DawnDutyInfo> GetDawnSupportedDuties()
+    {
+        if (_dawnSupportedDuties is not null)
+            return _dawnSupportedDuties;
+        var list = CollectDawnSupportedDuties();
+        if (list is null)
+            return [];
+        _dawnSupportedDuties = list;
+        return list;
+    }
 
-    private List<DawnDutyInfo> CollectDawnSupportedDuties()
+    private List<DawnDutyInfo>? CollectDawnSupportedDuties()
     {
         var list = new List<DawnDutyInfo>();
         if (_dataManager.GameData?.GetExcelSheet<DawnContent>() is not { } dawnSheet
             || _dataManager.GameData?.GetExcelSheet<ContentFinderCondition>() is not { } cfcSheet)
         {
-            return list;
+            return null;
         }
 
         var seenCfc = new HashSet<uint>();
@@ -438,19 +547,69 @@ internal sealed class MemApiData : IMemApiData
             return cached.HasValue;
         }
 
-        ActionGeometryInfo? resolved = _dataManager.GetExcelSheet<global::Lumina.Excel.Sheets.Action>() is { } sheet
-            && sheet.TryGetRow(actionId, out var row)
-            ? new ActionGeometryInfo(
+        if (_dataManager.GetExcelSheet<global::Lumina.Excel.Sheets.Action>() is not { } sheet)
+        {
+            info = default;
+            return false;
+        }
+
+        ActionGeometryInfo? resolved = null;
+        if (sheet.TryGetRow(actionId, out var row))
+        {
+            var omenId = (ushort)row.Omen.RowId;
+            var vfxId = row.VFX.RowId;
+            var isAutoGaze = vfxId == 25u && actionId is not (27503u or 33626u);
+            OmenGeometryInfo omenGeom = default;
+            if (omenId != 0 && !TryResolveOmenGeometry(omenId, out omenGeom))
+            {
+                // Omen 表暂不可用时返回无 Omen 兜底但不固化缓存，待表格就绪后重新解析。
+                info = new ActionGeometryInfo(
+                    CastType: row.CastType,
+                    EffectRange: row.EffectRange,
+                    XAxisModifier: row.XAxisModifier,
+                    Range: row.Range,
+                    TargetArea: row.TargetArea,
+                    OmenId: omenId,
+                    VfxId: vfxId,
+                    IsAutoGaze: isAutoGaze);
+                return true;
+            }
+            resolved = new ActionGeometryInfo(
                 CastType: row.CastType,
                 EffectRange: row.EffectRange,
                 XAxisModifier: row.XAxisModifier,
                 Range: row.Range,
                 TargetArea: row.TargetArea,
-                OmenId: (ushort)row.Omen.RowId)
-            : null;
+                OmenId: omenId,
+                ConeHalfAngleRad: omenGeom.ConeHalfAngleRad,
+                DonutInnerRatio: omenGeom.DonutInnerRatio,
+                IsBidirectionalRect: omenGeom.IsBidirectionalRect,
+                HasOmenPath: omenGeom.HasOmenPath,
+                VfxId: vfxId,
+                IsAutoGaze: isAutoGaze);
+        }
         _actionGeometryCache[actionId] = resolved;
         info = resolved ?? default;
         return resolved.HasValue;
+    }
+
+    private bool TryResolveOmenGeometry(ushort omenId, out OmenGeometryInfo parsed)
+    {
+        if (_omenGeometryCache.TryGetValue(omenId, out parsed))
+            return true;
+
+        if (_dataManager.GetExcelSheet<Omen>() is not { } omenSheet)
+        {
+            parsed = default;
+            return false;
+        }
+
+        parsed = omenSheet.TryGetRow(omenId, out var omenRow)
+            ? OmenGeometryParser.Parse(omenRow.Path.ToString())
+            : default;
+
+        _omenGeometryCache[omenId] = parsed;
+        return true;
     }
 
     private static ActionTargetInfo CreateTargetInfo(in global::Lumina.Excel.Sheets.Action row) => new(

@@ -115,6 +115,12 @@ public readonly record struct WorldHints
     /// <summary>当前安全读条上限毫秒；无限制或来源不可用时为 null。</summary>
     public long? MaxCastTimeMs { get; init; }
 
+    /// <summary>
+    /// 当前同源纯驻留上限毫秒（已扣可行行程、必要等待与一次退出余量）；无硬截止且安全时长未知时为 null。
+    /// 仅作为读条/定身的静止预算，不含滑步信用；滑步信用只对确认可滑步的实际动作单独计算。
+    /// </summary>
+    public long? MaxStationaryMs { get; init; }
+
     /// <summary>距离下次停手/上天机制的剩余毫秒；未知或不可用时为 null。</summary>
     public long? NextDowntimeInMs { get; init; }
 
@@ -145,8 +151,23 @@ public readonly record struct WorldHints
     /// <summary>距离下次通用减伤窗口提示的剩余毫秒；无减伤提示时为 null。</summary>
     public long? NextMitigationInMs { get; init; }
 
+    /// <summary>距离下次全屏 AoE/团伤判定的剩余毫秒（独立于自动减伤开关，无提示或来源不可用时为 null）。</summary>
+    public long? NextRaidwideInMs { get; init; }
+
+    /// <summary>距离下次死刑/坦克死刑判定的剩余毫秒（无提示或来源不可用时为 null）。</summary>
+    public long? NextTankBusterInMs { get; init; }
+
+    /// <summary>距离下次必然命中本地玩家的个人/分摊/点名伤害判定的剩余毫秒（无提示或来源不可用时为 null）。</summary>
+    public long? NextPersonalDamageInMs { get; init; }
+
     /// <summary>需要重点抬血/满血解死宣的小队成员槽位位掩码（bit i 对应槽位 i，0 表示无特定点名）。</summary>
     public ulong HealCheckPlayersMask { get; init; }
+
+    /// <summary>需要驱散负面状态的小队成员槽位位掩码（bit i 对应槽位 i，0 表示无特定点名）。</summary>
+    public ulong CleansePartyMask { get; init; }
+
+    /// <summary>即将承受死刑/坦克死刑的小队成员槽位位掩码（bit i 对应槽位 i，0 表示无特定点名）。</summary>
+    public ulong TankBusterPlayersMask { get; init; }
 
     /// <summary>即将到来或当前生效的特殊机制模式。</summary>
     public WorldSpecialMode ImminentSpecialMode { get; init; }
@@ -181,9 +202,21 @@ public readonly record struct WorldHints
     /// <summary>机制避险求解器与宿主防击退技能之间的协同规划模式。</summary>
     public AntiKnockbackPlanMode AntiKnockbackPlan { get; init; }
 
+    /// <summary>近战身位可行性与全局真北协同反馈（默认值 <c>default</c> 的 <see cref="MeleePositionalFeedback.IsAvailable"/> 为 false，安全降级）。</summary>
+    public MeleePositionalFeedback MeleePositional { get; init; }
+
     /// <summary>当前帧是否存在活跃或即将触发的定向格挡/反击护盾提示。</summary>
     public bool DirectionalParryActive => NextDirectionalParryInMs is >= 0;
 
     /// <summary>当前帧是否存在待响应的抬血检定提示或点名掩码。</summary>
     public bool HasPendingHealCheck => NextHealCheckInMs is >= 0 || HealCheckPlayersMask != 0UL;
+
+    /// <summary>距离下次必然命中本地玩家的伤害（全屏团伤与必吃个人/分摊/点名伤害的较早值）剩余毫秒；未知时为 null。</summary>
+    public long? NextGuaranteedSelfDamageInMs => (NextRaidwideInMs, NextPersonalDamageInMs) switch
+    {
+        ({ } r, { } p) => Math.Min(r, p),
+        ({ } r, null) => r,
+        (null, { } p) => p,
+        _ => null
+    };
 }

@@ -18,6 +18,8 @@ internal static class AstrologianHealing
     private const int TankSupportHp = 85;
     private const int GroupSize = 3;
     private const long HoroscopeExpiringMs = 2_500;
+    private const long MacrocosmosLeadMs = 6_000;
+    private const long MacrocosmosMinLeadMs = 750;
     private const long MicrocosmosHoldMarginMs = 3_500;
 
     public static ResolverResult? Gcd(
@@ -36,14 +38,19 @@ internal static class AstrologianHealing
             return null;
 
         var self = frame.Player.ObjectId;
-        var incomingParty = HealerThreatQuery.HasIncomingPartyDamage(frame, timeline, timelineNowMs, 6_000, out var impactInMs, out var kind, out var severity);
+        var incomingParty = HealerThreatQuery.HasIncomingPartyDamage(frame, timeline, timelineNowMs, MacrocosmosLeadMs, out var impactInMs, out var kind, out var severity);
 
-        // 高压多段/流血伤害即将命中前预铺大宇宙（GCD 技不走宿主 Ogcd Mitigation 管线）。
-        if (incomingParty
+        // 仅在团伤即将落地前预铺大宇宙以触发蓄伤返还机制（GCD 技不走宿主 Ogcd Mitigation 管线）。
+        var timelineMacrocosmos = incomingParty
             && (kind is TimelineEncounterEventKind.MultiHit or TimelineEncounterEventKind.Bleed || severity >= TimelineEventSeverity.High)
-            && impactInMs <= 6_000
+            && impactInMs is >= MacrocosmosMinLeadMs and <= MacrocosmosLeadMs;
+        var worldHintMacrocosmos = !incomingParty
+            && TryGetWorldHintRaidwideMs(frame, MacrocosmosLeadMs, out var hintImpactMs)
+            && hintImpactMs >= MacrocosmosMinLeadMs;
+        if ((timelineMacrocosmos || worldHintMacrocosmos)
             && Ready(frame, Macrocosmos)
-            && !HasStatus(frame, self, MacrocosmosStatus))
+            && !HasStatus(frame, self, MacrocosmosStatus)
+            && !PendingEffectQuery.IsActionOnDebounce(frame, Macrocosmos.Key, 1_500))
         {
             return IntentBuild.Gcd(Macrocosmos.Key, ActionTarget.Self);
         }
@@ -58,12 +65,6 @@ internal static class AstrologianHealing
 
         if (hurtCount >= GroupSize && (heavyGroupHurt || !hasStrongHot))
         {
-            if (lowestHeal is { Hp: <= SingleGcdHp } && Ready(frame, Macrocosmos)
-                && !HasStatus(frame, self, MacrocosmosStatus))
-            {
-                return IntentBuild.Gcd(Macrocosmos.Key, ActionTarget.Self);
-            }
-
             if (CanCast(frame, AspectedHelios)
                 && (!HasStatus(frame, self, AspectedHeliosStatus, 2500) && !HasStatus(frame, self, HeliosConjunctionStatus, 2500)
                     || HasStatus(frame, self, HoroscopeStatus)))
@@ -106,6 +107,10 @@ internal static class AstrologianHealing
         var self = frame.Player.ObjectId;
         var lowestHeal = party.LowestWithoutLivingDead;
         var incomingParty = HealerThreatQuery.HasIncomingPartyDamage(frame, timeline, timelineNowMs, 12_000, out var partyImpactMs, out var partyKind, out var partySeverity);
+        // 已有大宇宙时须覆盖至团伤落地 0ms，避免在最后 650ms 读条末段提前引爆小宇宙浪费蓄伤治疗。
+        var holdMicrocosmosForIncoming = (HasStatus(frame, self, MacrocosmosStatus)
+                && HealerThreatQuery.HasActivePartyDamageUntilImpact(frame, timeline, timelineNowMs, MicrocosmosHoldMarginMs, out _, out _, out _))
+            || TryGetWorldHintRaidwideMs(frame, MicrocosmosHoldMarginMs, out _);
         var imminentParty = incomingParty && partyImpactMs <= 4_500;
         var hurt = party.HurtNearPlayer(GroupHealRadius, GroupAbilityHp);
         var heavyHurt = party.HurtNearPlayer(GroupHealRadius, GroupGcdHp);
@@ -155,7 +160,7 @@ internal static class AstrologianHealing
             {
                 var criticalNeed = lowestHeal is { Hp: <= CriticalHp } || party.HurtNearPlayer(MacrocosmosRadius, CriticalGroupHp) >= GroupSize;
                 var safeGroupPop = (party.HurtNearPlayer(MacrocosmosRadius, GroupGcdHp) >= GroupSize || lowestHeal is { Hp: <= SingleGcdHp })
-                    && (!incomingParty || partyImpactMs > MicrocosmosHoldMarginMs);
+                    && !holdMicrocosmosForIncoming;
                 if (criticalNeed || safeGroupPop)
                     return IntentBuild.Ogcd(Microcosmos.Key, target: ActionTarget.Self);
             }
@@ -172,7 +177,7 @@ internal static class AstrologianHealing
             {
                 if (CanActivateHoroscope(frame))
                     return IntentBuild.Ogcd(Horoscope.Key, target: ActionTarget.Self);
-                if (!holdDungeonBurst && !star.Linked && AstrologianStar.CanPlace(frame) && AstrologianStar.TargetPosition(frame, star.WaitOnTrash) is { } starPos)
+                if (!holdDungeonBurst && !star.Linked && AstrologianStar.CanPlace(frame) && AstrologianStar.TargetPosition(frame, star.WaitOnTrash, forHealing: true) is { } starPos)
                     return IntentBuild.Ogcd(EarthlyStar.Key, target: ActionTarget.ForLocation(starPos));
             }
         }
@@ -181,7 +186,7 @@ internal static class AstrologianHealing
         {
             if (HasStatus(frame, self, MacrocosmosStatus) && Ready(frame, Microcosmos)
                 && !PendingEffectQuery.IsActionOnDebounce(frame, Microcosmos.Key, 1_500)
-                && (!incomingParty || partyImpactMs > MicrocosmosHoldMarginMs))
+                && !holdMicrocosmosForIncoming)
             {
                 return IntentBuild.Ogcd(Microcosmos.Key, target: ActionTarget.Self);
             }
@@ -194,9 +199,9 @@ internal static class AstrologianHealing
                 return IntentBuild.Ogcd(CelestialIntersection.Key, target: injured.Target(frame));
         }
 
-        // 普通模式下可为团伤预放，所有地星都落在当前敌人脚下。
+        // 普通模式下可为团伤预放，落点在命中目标的前提下兼顾全队治疗覆盖。
         if (heal && !holdDungeonBurst && !star.Linked && incomingParty && partyImpactMs is >= 3_500 and <= 12_000
-            && AstrologianStar.CanPlace(frame) && AstrologianStar.TargetPosition(frame, star.WaitOnTrash) is { } ground)
+            && AstrologianStar.CanPlace(frame) && AstrologianStar.TargetPosition(frame, star.WaitOnTrash, forHealing: true) is { } ground)
             return IntentBuild.Ogcd(EarthlyStar.Key, target: ActionTarget.ForLocation(ground));
 
         // 死刑前瞻单保：敌方读条或时间轴死刑在 4.5s 内落地时，先给目标坦克挂擢升/交错。
@@ -232,21 +237,42 @@ internal static class AstrologianHealing
             }
         }
 
-        if (mitigate && party.LowestTank is { Hp: <= TankSupportHp } tank)
+        if (mitigate && party.LowestTank is { Hp: <= SingleGcdHp } tank)
         {
-            if (tank.Hp <= SingleGcdHp && Ready(frame, Exaltation)
+            if (Ready(frame, Exaltation)
                 && !HasStatus(frame, tank.Id, ExaltationStatus)
                 && !PendingEffectQuery.IsActionOnDebounce(frame, Exaltation.Key, 1_500, tank.Id))
                 return IntentBuild.Ogcd(Exaltation.Key, target: tank.Target(frame));
-            if (tank.Hp <= SingleGcdHp && !HealerStatusQuery.HasLivingDead(frame, tank.Id)
+            if (!HealerStatusQuery.HasLivingDead(frame, tank.Id)
                 && Ready(frame, CelestialIntersection)
                 && !HasStatus(frame, tank.Id, CelestialIntersectionStatus)
                 && !PendingEffectQuery.IsActionOnDebounce(frame, CelestialIntersection.Key, 1_500, tank.Id))
                 return IntentBuild.Ogcd(CelestialIntersection.Key, target: tank.Target(frame));
-            if (TryPlaySupportCard(frame, tank) is { } tankCard)
-                return tankCard;
         }
-        else if (heal && lowestHeal is { Hp: <= SingleGcdHp } hurtAlly && TryPlaySupportCard(frame, hurtAlly) is { } allyCard)
+
+        return null;
+    }
+
+    /// <summary>
+    /// 非紧急辅助牌（Play II / Play III）：在爆发与核心输出能力技之后填充，避免在团辅窗抢占占卜/发卡/神谕/红王冠或推迟 GCD。
+    /// </summary>
+    public static ResolverResult? OgcdSupportCards(
+        ICombatFrame frame,
+        HealerPartySnapshot party,
+        bool heal)
+    {
+        var mitigate = frame.AutoMitigationEnabled;
+        if (!heal && !mitigate)
+            return null;
+
+        if (mitigate && party.LowestTank is { Hp: <= TankSupportHp } tank
+            && TryPlaySupportCard(frame, tank) is { } tankCard)
+        {
+            return tankCard;
+        }
+
+        if (heal && party.LowestWithoutLivingDead is { Hp: <= SingleGcdHp } hurtAlly
+            && TryPlaySupportCard(frame, hurtAlly) is { } allyCard)
         {
             return allyCard;
         }
@@ -297,6 +323,18 @@ internal static class AstrologianHealing
             return new(CelestialOpposition.Key, ActionTarget.Self);
 
         return null;
+    }
+
+    private static bool TryGetWorldHintRaidwideMs(ICombatFrame frame, long maxMs, out long impactInMs)
+    {
+        if (frame.WorldHints is { IsAvailable: true, NextRaidwideInMs: > 0 and var hintMs } && hintMs <= maxMs)
+        {
+            impactInMs = hintMs;
+            return true;
+        }
+
+        impactInMs = long.MaxValue;
+        return false;
     }
 
     internal static bool HasStarStatus(ICombatFrame frame)

@@ -48,8 +48,36 @@ public interface IMemApiData
     /// 判定依据是物品表自己的字段（FilterGroup / ItemAction / ItemFood），不是硬编码 id 清单。</summary>
     IReadOnlyList<PotionItemInfo> GetPotionItems();
 
+    /// <summary>按物品 ID 查询单个爆发药条目（单行索引查询，避免整表扫描）；非爆发药或物品表不可用时返回 <c>null</c>。</summary>
+    PotionItemInfo? TryGetPotionItem(uint itemId)
+    {
+        if (itemId == 0)
+            return null;
+        var potions = GetPotionItems();
+        for (var i = 0; i < potions.Count; i++)
+        {
+            if (potions[i].ItemId == itemId)
+                return potions[i];
+        }
+        return null;
+    }
+
     /// <summary>列出全部食物，按物品品级降序；来源未提供时返回空表。</summary>
     IReadOnlyList<FoodItemInfo> GetFoodItems() => [];
+
+    /// <summary>按物品 ID 查询单个食物条目（单行索引查询，避免整表扫描）；非食物或物品表不可用时返回 <c>null</c>。</summary>
+    FoodItemInfo? TryGetFoodItem(uint itemId)
+    {
+        if (itemId == 0)
+            return null;
+        var foods = GetFoodItems();
+        for (var i = 0; i < foods.Count; i++)
+        {
+            if (foods[i].ItemId == itemId)
+                return foods[i];
+        }
+        return null;
+    }
 
     /// <summary>列出指定职业在 PvE 中可用的玩家技能（含职业技能与对应职能技能）。</summary>
     IReadOnlyList<JobActionInfo> GetJobActions(JobId job) => [];
@@ -115,14 +143,20 @@ public readonly record struct DawnDutyInfo(
     string Name,
     byte MinLevel);
 
-/// <summary>动作的几何形状与范围参数（来自 Lumina <c>Action</c> 表）。</summary>
+/// <summary>动作的几何形状与范围参数（来自 Lumina <c>Action</c> 与 <c>Omen</c> 表）。</summary>
 public readonly record struct ActionGeometryInfo(
     byte CastType,
     byte EffectRange,
     byte XAxisModifier,
     sbyte Range = 0,
     bool TargetArea = false,
-    ushort OmenId = 0);
+    ushort OmenId = 0,
+    float ConeHalfAngleRad = 0f,
+    float DonutInnerRatio = 0f,
+    bool IsBidirectionalRect = false,
+    bool HasOmenPath = false,
+    uint VfxId = 0,
+    bool IsAutoGaze = false);
 
 // 用于判断仅能抵御某种伤害的技能能否生效。
 public enum ActionDamageType : byte

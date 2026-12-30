@@ -61,7 +61,7 @@ public readonly struct DutyFlowScriptResult
     /// <summary>移动目标三维坐标（用于 <see cref="DutyFlowScriptCommandKind.MoveTo"/>）。</summary>
     public Vector3 TargetPosition { get; init; }
 
-    /// <summary>移动到达停止距离（雅尔姆）。</summary>
+    /// <summary>移动到达停止距离（yalms）。</summary>
     public float StopDistanceYalms { get; init; }
 
     /// <summary>是否声明绕过导航网格直走。</summary>
@@ -85,10 +85,10 @@ public readonly struct DutyFlowScriptResult
     /// <summary>交互后是否必须确认 SelectYesno 弹窗。</summary>
     public bool RequiresYesNo { get; init; }
 
-    /// <summary>搜索交互物件的最大半径（雅尔姆）。</summary>
+    /// <summary>搜索交互物件的最大半径（yalms）。</summary>
     public float SearchRadiusYalms { get; init; }
 
-    /// <summary>允许发起交互的最大距离（雅尔姆）。</summary>
+    /// <summary>允许发起交互的最大距离（yalms）。</summary>
     public float MaxInteractDistanceYalms { get; init; }
 
     /// <summary>未找到物件或靠近前使用的回退坐标。</summary>
@@ -110,7 +110,7 @@ public readonly struct DutyFlowScriptResult
 
     /// <summary>构造移动指令。</summary>
     /// <param name="targetPosition">目标三维坐标。</param>
-    /// <param name="stopDistanceYalms">停止距离（雅尔姆）。</param>
+    /// <param name="stopDistanceYalms">停止距离（yalms）。</param>
     /// <param name="bypassNavmesh">是否声明绕过导航网格。</param>
     /// <param name="shouldJump">是否请求跳跃。</param>
     /// <param name="requestSprint">是否请求疾跑。</param>
@@ -133,8 +133,8 @@ public readonly struct DutyFlowScriptResult
     /// <param name="dataId">目标交互物件 DataId。</param>
     /// <param name="kind">目标物件语义类别。</param>
     /// <param name="requiresYesNo">是否需要确认 SelectYesno 弹窗。</param>
-    /// <param name="searchRadiusYalms">搜索半径（雅尔姆）。</param>
-    /// <param name="maxInteractDistanceYalms">最大交互距离（雅尔姆）。</param>
+    /// <param name="searchRadiusYalms">搜索半径（yalms）。</param>
+    /// <param name="maxInteractDistanceYalms">最大交互距离（yalms）。</param>
     /// <param name="fallbackPosition">可选回退坐标。</param>
     /// <param name="targetGameObjectId">可选指定目标交互物件的 64 位 GameObjectId（0 表示按 DataId 搜索）。</param>
     public static DutyFlowScriptResult Interact(
@@ -193,6 +193,22 @@ public interface IDutyFlowScript
     DutyFlowScriptResult TickStep(in DutyFlowScriptContext ctx);
 }
 
+/// <summary>非阻塞解析副本流程自定义脚本的状态。</summary>
+public enum DutyFlowScriptResolveStatus : byte
+{
+    /// <summary>脚本已编译就绪并可立即执行。</summary>
+    Ready = 0,
+
+    /// <summary>脚本正在后台线程异步编译，调用方应非阻塞等待。</summary>
+    Pending = 1,
+
+    /// <summary>脚本编译、安全扫描或实例化失败（含负缓存命中）。</summary>
+    Failed = 2,
+
+    /// <summary>未找到对应脚本文件或解析器。</summary>
+    NotFound = 3
+}
+
 /// <summary>副本流程脚本解析器（按 <c>ScriptKey</c> 查找或提供脚本实例）。</summary>
 public interface IDutyFlowScriptResolver
 {
@@ -201,4 +217,46 @@ public interface IDutyFlowScriptResolver
     /// <param name="script">成功时返回解析到的脚本实例。</param>
     /// <param name="error">失败时返回可读错误原因。</param>
     bool TryResolve(string scriptKey, out IDutyFlowScript? script, out string error);
+
+    /// <summary>
+    /// 尝试按 <paramref name="scriptKey"/> 与可选的 <paramref name="dutyKey"/>/<paramref name="territoryId"/> 定位提示解析脚本实例，
+    /// 便于宿主在 Pack v2 下按单副本索引/桶 O(1) 定位 <c>duties/&lt;dutyKey&gt;/flow-script.cs</c>。
+    /// </summary>
+    /// <param name="scriptKey">脚本唯一标识键。</param>
+    /// <param name="dutyKey">当前流程所属规范副本键（可为空）。</param>
+    /// <param name="territoryId">当前流程所属地图 TerritoryId（0 表示未提供）。</param>
+    /// <param name="script">成功时返回解析到的脚本实例。</param>
+    /// <param name="error">失败时返回可读错误原因。</param>
+    bool TryResolve(string scriptKey, string? dutyKey, uint territoryId, out IDutyFlowScript? script, out string error)
+        => TryResolve(scriptKey, out script, out error);
+
+    /// <summary>触发指定脚本键集合的非阻塞后台预编译；纯同步解析器可保持空操作。</summary>
+    /// <param name="scriptKeys">待预编译的脚本键集合。</param>
+    /// <param name="dutyKey">当前流程所属规范副本键（可为空）。</param>
+    /// <param name="territoryId">当前流程所属地图 TerritoryId（0 表示未提供）。</param>
+    void Prewarm(IReadOnlyList<string> scriptKeys, string? dutyKey = null, uint territoryId = 0u) { }
+
+    /// <summary>按地图 <paramref name="territoryId"/> 预热关联副本流程脚本（若存在）；默认空操作。</summary>
+    /// <param name="territoryId">进入的副本场景 TerritoryId。</param>
+    void PrewarmForTerritory(uint territoryId) { }
+
+    /// <summary>
+    /// 非阻塞尝试获取脚本实例：后台编译进行中时返回 <see cref="DutyFlowScriptResolveStatus.Pending"/> 而绝不阻塞调用线程；
+    /// 默认回退同步 <see cref="TryResolve(string, string?, uint, out IDutyFlowScript?, out string)"/> 以兼容纯同步实现与测试桩。
+    /// </summary>
+    DutyFlowScriptResolveStatus TryResolveNonBlocking(
+        string scriptKey,
+        string? dutyKey,
+        uint territoryId,
+        out IDutyFlowScript? script,
+        out string error)
+    {
+        if (TryResolve(scriptKey, dutyKey, territoryId, out script, out error) && script is not null)
+            return DutyFlowScriptResolveStatus.Ready;
+
+        script = null;
+        return string.IsNullOrWhiteSpace(error)
+            ? DutyFlowScriptResolveStatus.NotFound
+            : DutyFlowScriptResolveStatus.Failed;
+    }
 }

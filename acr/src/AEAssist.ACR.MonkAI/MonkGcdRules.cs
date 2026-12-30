@@ -1,5 +1,6 @@
 using AEAssist4.ACR.Common;
 using AEAssist4.CombatRoutine.Contracts;
+using AEAssist4.Jobs;
 using AEAssist4.Jobs.Monk;
 using static AEAssist4.Jobs.Monk.MonkActions;
 using static AEAssist4.Jobs.Monk.MonkJobFacts;
@@ -116,6 +117,7 @@ internal static class MonkGcdRules
                 && (!holdThunderclapMoving || frame.Player.IsMoving != true)
                 && frame.WorldHints.IsDashSafe != false
                 && frame.WorldHints.ImminentSpecialMode != WorldSpecialMode.NoMovement
+                && !PendingEffectQuery.WasActionRecentlyRejected(frame, Thunderclap.Key, 500)
                 && distance is > MeleeRange and <= ThunderclapRange
                 && MonkPolicy.ReadyOnTarget(frame, Thunderclap, target, distance is <= ThunderclapRange))
             {
@@ -380,7 +382,8 @@ internal static class MonkGcdRules
         var frame = ctx.Frame;
         var target = ctx.Target;
         var forecast = ctx.Forecast;
-        var hasSelfBlitzTarget = ctx.Hits > 0 || ctx.MeleeReachable;
+        // 自身圆形必杀技（苍气炮/绝空拳/爆裂脚/凤凰舞）均为 5 米范围技，必须按真实圆形命中判定，避免开启长臂猿后空放。
+        var hasSelfBlitzTarget = ctx.Hits > 0;
         var blitzState = FrameQuery.Action(frame, MasterfulBlitz.Key);
         var resolvedOk = ActionReadyQuery.TryReadyResolved(blitzState, MasterfulBlitz, frame.AoeDisabled, out var resolvedBlitzId)
             || (forecast && ActionReadyQuery.TryReadyByResolved(blitzState, MasterfulBlitz,
@@ -518,6 +521,22 @@ internal static class MonkGcdRules
         var hasRaptor = MonkPolicy.HasBeastChakra(in gauge, MonkBeastChakra.Raptor);
         var hasCoeurl = MonkPolicy.HasBeastChakra(in gauge, MonkBeastChakra.Coeurl);
 
+        // 太阳震脚下若猛豹对应身位当前被机制封锁且仍有无身位魔猿/盗龙待补，先补无身位身形，为机制留出 1–2 个 GCD 走位免真北。
+        var expectedCoeurlSide = ctx.Level >= DemolishLevel && gauge.CoeurlFury == 0
+            ? JobActionPositional.Rear
+            : JobActionPositional.Flank;
+        var deferCoeurlForSafety = !ctx.UseAoeCombo
+            && !hasCoeurl
+            && (!hasOpo || !hasRaptor)
+            && ctx.Target is { } pbTarget
+            && ctx.Frame.WorldHints.MeleePositional is { IsAvailable: true } pbFeedback
+            && (pbFeedback.TargetObjectId == 0 || pbFeedback.TargetObjectId == pbTarget.ObjectId)
+            && !pbFeedback.IsWallOrGeometricallyOmni
+            && ((pbFeedback.SafeSectorsNowMask != PositionalSectorMask.None && !pbFeedback.IsSideSafeNow(expectedCoeurlSide))
+                || (pbFeedback.SafeSectorsNowMask == PositionalSectorMask.None
+                    && pbFeedback.SafeSectorsAtHorizonMask != PositionalSectorMask.None
+                    && !pbFeedback.IsSideSafeAtHorizon(expectedCoeurlSide)));
+
         if (!ctx.UseAoeCombo)
         {
             var rofActive = MonkPolicy.HasStatus(ctx.Frame, RiddleOfFireStatus);
@@ -535,14 +554,14 @@ internal static class MonkGcdRules
                     return preRapGen;
                 }
 
-                if (!hasCoeurl && gauge.CoeurlFury == 0
+                if (!hasCoeurl && !deferCoeurlForSafety && gauge.CoeurlFury == 0
                     && PickCoeurlSingle(ctx.Frame, ctx.Level, in gauge, ctx.Target, ctx.WithinMeleeRange, ctx.Forecast) is { } preCoeGen)
                 {
                     return preCoeGen;
                 }
 
                 // 缺失身形均持有功力时，由低到高消耗（猛豹 520 → 盗龙 540 → 魔猿 640.55），将最高威魔猿留进红莲。
-                if (!hasCoeurl
+                if (!hasCoeurl && !deferCoeurlForSafety
                     && PickCoeurlSingle(ctx.Frame, ctx.Level, in gauge, ctx.Target, ctx.WithinMeleeRange, ctx.Forecast) is { } preCoeSpend)
                 {
                     return preCoeSpend;
@@ -574,7 +593,7 @@ internal static class MonkGcdRules
                     return burstRap;
                 }
 
-                if (!hasCoeurl && gauge.CoeurlFury > 0
+                if (!hasCoeurl && !deferCoeurlForSafety && gauge.CoeurlFury > 0
                     && PickCoeurlSingle(ctx.Frame, ctx.Level, in gauge, ctx.Target, ctx.WithinMeleeRange, ctx.Forecast) is { } burstCoe)
                 {
                     return burstCoe;
@@ -586,7 +605,7 @@ internal static class MonkGcdRules
                     return burstRapGen;
                 }
 
-                if (!hasCoeurl
+                if (!hasCoeurl && !deferCoeurlForSafety
                     && PickCoeurlSingle(ctx.Frame, ctx.Level, in gauge, ctx.Target, ctx.WithinMeleeRange, ctx.Forecast) is { } burstCoeGen)
                 {
                     return burstCoeGen;
@@ -764,6 +783,18 @@ internal static class MonkGcdRules
     {
         if (level >= DemolishLevel && gauge.CoeurlFury == 0 && MonkPolicy.ReadyOnTarget(frame, Demolish, target, withinMeleeRange, forecast))
             return Demolish;
+
+        // 持有 1 层猛豹功力时，若机制反馈明确指示侧面被锁且允许重排至安全背面，改打破碎拳避免损失 60 威力或耗费真北。
+        if (level >= DemolishLevel
+            && gauge.CoeurlFury == 1
+            && target is { } enemy
+            && frame.WorldHints.MeleePositional is { IsAvailable: true, CanReorderSafely: true, RecommendedSide: JobActionPositional.Rear } feedback
+            && (feedback.TargetObjectId == 0 || feedback.TargetObjectId == enemy.ObjectId)
+            && MonkPolicy.ReadyOnTarget(frame, Demolish, target, withinMeleeRange, forecast))
+        {
+            return Demolish;
+        }
+
         return MonkPolicy.ReadyOnTarget(frame, SnapPunch, target, withinMeleeRange, forecast) ? SnapPunch : null;
     }
 }

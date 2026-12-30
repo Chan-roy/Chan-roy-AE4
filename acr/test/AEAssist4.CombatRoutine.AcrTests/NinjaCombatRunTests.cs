@@ -473,7 +473,7 @@ public sealed class NinjaCombatRunTests
     [Theory]
     [InlineData(5, false, "feint")]
     [InlineData(15, false, "shade-shift")]
-    [InlineData(5, true, null)]
+    [InlineData(5, true, "shade-shift")]
     public void MitigationPrefersFeintInRangeAndFallsBackToShadeShift(float distance, bool feintCovered, string? expected)
     {
         InRotation(World(), (_, loaded) =>
@@ -2296,6 +2296,167 @@ public sealed class NinjaCombatRunTests
     {
         public TimelineSchedule? Current => schedule;
         public TimelinePhaseState PhaseState => default;
+    }
+
+    [Fact]
+    public void UnlockedSealGatingDowngradesMudraGoalsAndReleasesNinjutsuWithoutStalling()
+    {
+        var frozen = LoadFrozenRotation();
+        var gcd = frozen.ResolverHandlers["Gcd:ninja-gcd"];
+        var lifecycleCtx = new LifecycleContext(1, default);
+        var resolverCtx = new ResolverContext(1, default);
+
+        static ActionStateSnapshot LockChiAndJin(ActionStateSnapshot state) =>
+            state.ActionKey.Value is "chi" or "jin"
+                ? state with { IsUnlocked = false, IsUsable = false }
+                : state.ActionKey.Value == "ten"
+                    ? state with { CurrentCharges = 2, MaximumCharges = 2 }
+                    : state;
+
+        // 1. Lv50 但未解锁地/人印：倒计时不强起预读水遁。
+        var bossEntity = new EntitySnapshot(
+            7, 7, CombatEntityCategory.Hostile, new Vector3(2f, 0f, 0f), 0.5f, 0f,
+            false, false, null, null, true, true, false, false, 100_000, 100_000, 0, 0, null, IsDummy: true);
+        var prePullLocked = BuildResolverFrame(frozen.ActionCatalog, new NinjaGauge(0, 0), inCombat: false,
+            nowMs: 1_000, level: 50, entities: [bossEntity], prePullOpenMs: 3_000, pullWindowOpen: true,
+            actionOverride: LockChiAndJin);
+        frozen.Update?.Invoke(prePullLocked, lifecycleCtx);
+        Assert.Equal(ResolverOutcome.NoDecision, gcd(prePullLocked, resolverCtx).Outcome);
+
+        // 2. 进战后未解锁地/人印：结天印后在 496=1 时直接释放风魔手里剑，不再干等 6 秒超时。
+        var startLocked = BuildResolverFrame(frozen.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 5_000, combatElapsedMs: 5_000, level: 50, entities: [bossEntity],
+            actionOverride: LockChiAndJin);
+        frozen.Update?.Invoke(startLocked, lifecycleCtx);
+        var startDecision = gcd(startLocked, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, startDecision.Outcome);
+        Assert.Equal("ten", startDecision.Intent.ActionKey.Value);
+
+        var releaseFumaFrame = BuildResolverFrame(frozen.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 5_600, combatElapsedMs: 5_600, level: 50, entities: [bossEntity],
+            statuses: [new StatusSnapshot(1, MudraStatusId, 1, 5_400, 1)],
+            actionOverride: s => LockChiAndJin(s) is var locked && locked.ActionKey.Value == "ninjutsu"
+                ? locked with { ResolvedId = 2265u, IsUsable = true }
+                : locked);
+        frozen.Update?.Invoke(releaseFumaFrame, lifecycleCtx);
+        var releaseFumaDecision = gcd(releaseFumaFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, releaseFumaDecision.Outcome);
+        Assert.Equal("ninjutsu", releaseFumaDecision.Intent.ActionKey.Value);
+
+        // 3. 仅有天+地印解锁、人印未解锁：若当前已结天->地（496=9，雷遁成形），即便之前目标为水遁也直接释放雷遁而非卡死。
+        var frozenNoJin = LoadFrozenRotation();
+        var gcdNoJin = frozenNoJin.ResolverHandlers["Gcd:ninja-gcd"];
+        static ActionStateSnapshot LockOnlyJin(ActionStateSnapshot state) =>
+            state.ActionKey.Value == "jin"
+                ? state with { IsUnlocked = false, IsUsable = false }
+                : state.ActionKey.Value == "ten"
+                    ? state with { CurrentCharges = 2, MaximumCharges = 2 }
+                    : state;
+
+        var startRaitonFrame = BuildResolverFrame(frozenNoJin.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 5_000, combatElapsedMs: 5_000, level: 50, entities: [bossEntity],
+            actionOverride: LockOnlyJin);
+        frozenNoJin.Update?.Invoke(startRaitonFrame, lifecycleCtx);
+        Assert.Equal("ten", gcdNoJin(startRaitonFrame, resolverCtx).Intent.ActionKey.Value);
+
+        var secondSealFrame = BuildResolverFrame(frozenNoJin.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 5_600, combatElapsedMs: 5_600, level: 50, entities: [bossEntity],
+            statuses: [new StatusSnapshot(1, MudraStatusId, 1, 5_400, 1)],
+            actionOverride: LockOnlyJin);
+        frozenNoJin.Update?.Invoke(secondSealFrame, lifecycleCtx);
+        Assert.Equal("chi", gcdNoJin(secondSealFrame, resolverCtx).Intent.ActionKey.Value);
+
+        var releaseRaitonFrame = BuildResolverFrame(frozenNoJin.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 6_200, combatElapsedMs: 6_200, level: 50, entities: [bossEntity],
+            statuses: [new StatusSnapshot(1, MudraStatusId, 1, 4_800, 9)],
+            actionOverride: s => LockOnlyJin(s) is var locked && locked.ActionKey.Value == "ninjutsu"
+                ? locked with { ResolvedId = 2267u, IsUsable = true }
+                : locked);
+        frozenNoJin.Update?.Invoke(releaseRaitonFrame, lifecycleCtx);
+        var releaseRaitonDecision = gcdNoJin(releaseRaitonFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, releaseRaitonDecision.Outcome);
+        Assert.Equal("ninjutsu", releaseRaitonDecision.Intent.ActionKey.Value);
+    }
+
+    [Fact]
+    public void UnusableChiWithHostFalseUnlockedDowngradesToFumaAndBreaksMidMudraStall()
+    {
+        // 复现 #388（樵鸣洞 Lv40 同步、未做 35 级职业任务学习地之印）：
+        // 宿主将未习得的地之印误报为 IsUnlocked=true、IsUsable=false，此前每次结天印都会卡死 6 秒直到结印过期。
+        var frozen = LoadFrozenRotation();
+        var gcd = frozen.ResolverHandlers["Gcd:ninja-gcd"];
+        var lifecycleCtx = new LifecycleContext(1, default);
+        var resolverCtx = new ResolverContext(1, default);
+
+        static ActionStateSnapshot HostMisreportsUnlearnedChi(ActionStateSnapshot state) =>
+            state.ActionKey.Value switch
+            {
+                "chi" => state with { IsUnlocked = true, IsUsable = false, CooldownRemainingMs = 0 },
+                "jin" => state with { IsUnlocked = false, IsUsable = false },
+                "ten" => state with { CurrentCharges = 2, MaximumCharges = 2, IsUnlocked = true, IsUsable = true },
+                _ => state
+            };
+
+        var bossEntity = new EntitySnapshot(
+            7, 7, CombatEntityCategory.Hostile, new Vector3(8f, 0f, 0f), 0.5f, 0f,
+            false, false, null, null, true, true, false, false, 47_000, 47_000, 0, 0, null);
+
+        // 1. 远离近战移动触发结印：天之印可用但地之印不可用时，目标自动降级为风魔手里剑，结天印后在忍术队列窗直接出手。
+        var startOutOfMelee = BuildResolverFrame(frozen.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 13_551, combatElapsedMs: 13_551, level: 40, moving: true, entities: [bossEntity],
+            actionOverride: HostMisreportsUnlearnedChi);
+        frozen.Update?.Invoke(startOutOfMelee, lifecycleCtx);
+        var startDecision = gcd(startOutOfMelee, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, startDecision.Outcome);
+        Assert.Equal("ten", startDecision.Intent.ActionKey.Value);
+
+        var releaseFumaFrame = BuildResolverFrame(frozen.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 14_401, combatElapsedMs: 14_401, level: 40, moving: true, entities: [bossEntity],
+            statuses: [new StatusSnapshot(1, MudraStatusId, 1, 5_650, 1)],
+            actionOverride: s => HostMisreportsUnlearnedChi(s) is var patched && patched.ActionKey.Value == "ninjutsu"
+                ? patched with { ResolvedId = 2265u, IsUnlocked = true, IsUsable = true }
+                : patched);
+        frozen.Update?.Invoke(releaseFumaFrame, lifecycleCtx);
+        var releaseFumaDecision = gcd(releaseFumaFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, releaseFumaDecision.Outcome);
+        Assert.Equal("ninjutsu", releaseFumaDecision.Intent.ActionKey.Value);
+
+        // 2. 即便已处于结印态且未记录目标（例如玩家手动按天印后宿主仍报地印 IsUnlocked=true/IsUsable=false）：
+        //    0.5s 结印 GCD 未完时先等待；一旦 GCD 与动画锁归零而地印仍不可用，立即回退释放风魔手里剑而非干等 6 秒。
+        var frozenManualTen = LoadFrozenRotation();
+        var gcdManualTen = frozenManualTen.ResolverHandlers["Gcd:ninja-gcd"];
+
+        var midMudraWaitingGcd = BuildResolverFrame(frozenManualTen.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 20_350, combatElapsedMs: 20_350, level: 40, entities: [bossEntity],
+            statuses: [new StatusSnapshot(1, MudraStatusId, 1, 5_850, 1)],
+            canSubmitGcd: false,
+            actionOverride: s => HostMisreportsUnlearnedChi(s) is var patched && patched.ActionKey.Value == "ninjutsu"
+                ? patched with { ResolvedId = 2265u, IsUnlocked = true, IsUsable = true }
+                : patched);
+        midMudraWaitingGcd = midMudraWaitingGcd with
+        {
+            ExecutionWindow = midMudraWaitingGcd.ExecutionWindow with
+            {
+                GcdDurationMs = 500,
+                GcdRemainingMs = 250,
+                AnimationLockRemainingMs = 150,
+                CanSubmitGcd = true
+            }
+        };
+        frozenManualTen.Update?.Invoke(midMudraWaitingGcd, lifecycleCtx);
+        Assert.Equal(ResolverOutcome.NoDecision, gcdManualTen(midMudraWaitingGcd, resolverCtx).Outcome);
+
+        var midMudraReadyFallback = BuildResolverFrame(frozenManualTen.ActionCatalog, new NinjaGauge(0, 0), inCombat: true,
+            nowMs: 20_650, combatElapsedMs: 20_650, level: 40, entities: [bossEntity],
+            statuses: [new StatusSnapshot(1, MudraStatusId, 1, 5_550, 1)],
+            canSubmitGcd: true,
+            actionOverride: s => HostMisreportsUnlearnedChi(s) is var patched && patched.ActionKey.Value == "ninjutsu"
+                ? patched with { ResolvedId = 2265u, IsUnlocked = true, IsUsable = true }
+                : patched);
+        frozenManualTen.Update?.Invoke(midMudraReadyFallback, lifecycleCtx);
+        var fallbackDecision = gcdManualTen(midMudraReadyFallback, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, fallbackDecision.Outcome);
+        Assert.Equal("ninjutsu", fallbackDecision.Intent.ActionKey.Value);
     }
 
     private sealed class HeadlessHotkeyInput : ICombatHotkeyInput

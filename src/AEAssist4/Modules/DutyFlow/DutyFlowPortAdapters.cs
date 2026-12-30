@@ -1,3 +1,4 @@
+using AEAssist4.CombatRoutine;
 using AEAssist4.Framework.Log;
 using AEAssist4.Framework.MemApi;
 using AEAssist4.Framework.Services;
@@ -26,6 +27,7 @@ internal sealed class HostDutyFlowPort : IDutyFlowPort
     private readonly IMemApiReturn _return;
     private readonly DutyFlowTraceBuffer? _trace;
     private readonly IClock? _clock;
+    private readonly Func<bool>? _isDirectTeleportEnabled;
     private Action<bool>? _onSuspendAutoTargetChanged;
     private Action<bool>? _onCombatSuppressedChanged;
     private bool _dialogAnswered;
@@ -41,7 +43,8 @@ internal sealed class HostDutyFlowPort : IDutyFlowPort
         DutyFlowTraceBuffer? trace = null,
         IClock? clock = null,
         Action<bool>? onSuspendAutoTargetChanged = null,
-        Action<bool>? onCombatSuppressedChanged = null)
+        Action<bool>? onCombatSuppressedChanged = null,
+        Func<bool>? isDirectTeleportEnabled = null)
     {
         _worldInteraction = worldInteraction;
         _dutyControl = dutyControl;
@@ -51,6 +54,7 @@ internal sealed class HostDutyFlowPort : IDutyFlowPort
         _clock = clock;
         _onSuspendAutoTargetChanged = onSuspendAutoTargetChanged;
         _onCombatSuppressedChanged = onCombatSuppressedChanged;
+        _isDirectTeleportEnabled = isDirectTeleportEnabled;
     }
 
     /// <summary>挂载或替换自动选敌挂起状态回调（供集成层衔接 TargetSelectorService）。</summary>
@@ -74,7 +78,11 @@ internal sealed class HostDutyFlowPort : IDutyFlowPort
     public DutyFlowPortCallRecord LastCall { get; private set; }
 
     /// <inheritdoc />
-    public DutyFlowCapabilities Capabilities => DutyFlowCapabilities.ConfirmYesNo | DutyFlowCapabilities.UseReturn | DutyFlowCapabilities.RunScripts;
+    public DutyFlowCapabilities Capabilities =>
+        DutyFlowCapabilities.ConfirmYesNo
+        | DutyFlowCapabilities.UseReturn
+        | DutyFlowCapabilities.RunScripts
+        | (_isDirectTeleportEnabled?.Invoke() == true ? DutyFlowCapabilities.DirectTeleport : DutyFlowCapabilities.None);
 
     /// <inheritdoc />
     public DutyFlowPortResult TryInteract(ulong gameObjectId, uint dataId, DutyInteractableKind kind)
@@ -95,7 +103,8 @@ internal sealed class HostDutyFlowPort : IDutyFlowPort
             _dialogAnswered = false;
         }
 
-        var interacted = _worldInteraction.TryInteract(gameObjectId, checkLineOfSight: true);
+        // DutyFlow 已先导航靠近至交互半径内，禁用原生视线射线避免台座/底座/视角偏斜导致静默无反应。
+        var interacted = _worldInteraction.TryInteract(gameObjectId, checkLineOfSight: false);
         if (interacted && !_dialog.IsOpen())
             _dialogAnswered = false;
 
@@ -299,6 +308,10 @@ internal sealed class HostDutyPrepPort : IDutyPrepPort
         if (item.RecastActive)
             return DutyFlowPortResult.Waiting("ConsumableRecast");
 
+        // 与 P5/P10 共享本次 Update 配额：战斗已尝试请求时等待下次复核，不重复发第二发也不假报消耗成功。
+        if (!FrameworkUpdateScope.TryConsumeActionRequest(ActionRequestSource.DutyFlowConsumable))
+            return DutyFlowPortResult.Waiting("ConsumableBusy");
+
         return _action.TryUseAction(itemId, NativeActionKind.Item, ResolvedActionTarget.ForObjectId(playerGameObjectId)).Succeeded
             ? DutyFlowPortResult.Succeeded
             : DutyFlowPortResult.Waiting("ConsumableRetry");
@@ -328,6 +341,9 @@ internal sealed class HostDutyCyclePort : IDutyCyclePort
         // MemApiDutyControl handles safe AgentDawn / AgentDawnStory opening and returns false for retry.
         return Record("OpenDutyPanel", DutyFlowPortResult.Succeeded);
     }
+
+    /// <inheritdoc />
+    public bool IsLevelingDungeon(uint contentFinderConditionId) => _dutyControl.IsLevelingDungeon(contentFinderConditionId);
 
     /// <inheritdoc />
     public DutyFlowPortResult QueueDuty(

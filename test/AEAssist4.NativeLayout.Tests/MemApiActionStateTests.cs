@@ -7,6 +7,7 @@ using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using FFXIVClientStructs.FFXIV.Client.Game.UI;
 using Lumina;
 using Lumina.Data;
 using Lumina.Excel;
@@ -24,13 +25,17 @@ public sealed class MemApiActionStateTests
     private static NativeActionStubState? _stub;
 
     [Theory]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, true, true)]
-    public void QueuableGcdRequiresBothNativeUnlockAndEnoughLevels(bool nativeUnlock, bool levelEnough, bool usable)
+    [InlineData(true, false, false, false, false)]
+    [InlineData(false, true, false, false, false)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(true, true, true, true, false)]
+    [InlineData(true, true, true, true, true)]
+    public void QueuableGcdRequiresResolvedIdNativeUnlockAndEnoughLevels(bool nativeUnlock, bool levelEnough, bool usable,
+        bool beginsWithZeroId, bool exact)
     {
         const uint canonicalId = 123;
         const uint adjustedId = 456;
+        var observedId = beginsWithZeroId ? 0u : adjustedId;
         var client = DispatchProxyStub.Create<IClientState>((method, _) => method.Name == "get_IsLoggedIn"
             ? true : DispatchProxyStub.Default(method.ReturnType));
         var player = DispatchProxyStub.Create<IPlayerCharacter>((method, _) => DispatchProxyStub.Default(method.ReturnType));
@@ -39,7 +44,9 @@ public sealed class MemApiActionStateTests
         var targets = DispatchProxyStub.Create<ITargetManager>((method, _) => DispatchProxyStub.Default(method.ReturnType));
         var actions = DispatchProxyStub.Create<IMemApiAction>((method, args) => method.Name switch
         {
-            nameof(IMemApiAction.CheckActionChange) => adjustedId,
+            nameof(IMemApiAction.CheckActionChange) => observedId,
+            _ when method.GetParameters() is [{ ParameterType: var parameterType }, ..] && parameterType == typeof(uint)
+                && (uint)args![0]! == 0u => throw new InvalidOperationException($"Sampled ID 0 through {method.Name}"),
             nameof(IMemApiAction.IsUnlocked) => nativeUnlock,
             nameof(IMemApiAction.IsLevelEnough) => (uint)args![0]! == adjustedId && levelEnough,
             nameof(IMemApiAction.GetCooldownMs) => 400f,
@@ -50,9 +57,18 @@ public sealed class MemApiActionStateTests
             clientState: client, playerState: null!, objectTable: objects, partyList: null!, targetManager: targets,
             condition: null!, jobGauges: null!, countdown: null!, duty: null!, actions: actions, combat: null!,
             target: null!, potions: null!, clock: null!, data: null!);
-        ActionSamplerEntry entry = new(new("tool"), canonicalId, (byte)ContractActionKind.Gcd,
-            (byte)ActionTargetCompatibility.Hostile, RequiresReplacementResolution: true);
+        var entry = ActionSamplerEntry.FromCatalogEntry(new ActionCatalogEntry(
+            new("tool"), ContractActionKind.Gcd, canonicalId, ActionTargetCompatibility.Hostile,
+            RequiresReplacementResolution: !exact) { RequiresExactActionId = exact });
         var states = new ActionStateSnapshot[1];
+
+        if (beginsWithZeroId)
+        {
+            Assert.True(source.TryCopyActionStates([entry], states, out var unavailableCount));
+            Assert.Equal(1, unavailableCount);
+            AssertUnavailable(entry, states[0]);
+            observedId = adjustedId;
+        }
 
         Assert.True(source.TryCopyActionStates([entry], states, out var count));
 
@@ -92,6 +108,81 @@ public sealed class MemApiActionStateTests
             Assert.Null(snapshot.RecastGroup);
             Assert.False(snapshot.IsOffCooldown);
             Assert.False(snapshot.IsResourceSufficient);
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeAdjustedActionSamplingSkipsZeroIdAndRecovers(bool exact)
+    {
+        const uint canonicalId = 100;
+        const uint adjustedId = 3558;
+        var api = CreateMemApiAction();
+        var entry = ActionSamplerEntry.FromCatalogEntry(new ActionCatalogEntry(
+            new("test"), ContractActionKind.Gcd, canonicalId, ActionTargetCompatibility.Hostile,
+            RequiresReplacementResolution: !exact) { RequiresExactActionId = exact });
+        var state = new NativeActionStubState { AdjustedByAction = { [canonicalId] = 0 } };
+
+        WithNativeStub(state, () =>
+        {
+            var snapshot = api.SampleActionState(entry, 100, 250, out var resolved, out var unlocked);
+            Assert.Equal(0u, resolved);
+            Assert.False(unlocked);
+            AssertUnavailable(entry, snapshot);
+            Assert.Equal(0, state.ZeroIdChargeQueries);
+        });
+
+        state.AdjustedByAction[canonicalId] = adjustedId;
+        WithNativeStub(state, () =>
+        {
+            var snapshot = api.SampleActionState(entry, 100, 250, out var resolved, out _);
+            Assert.Equal(adjustedId, resolved);
+            Assert.Equal(Availability.Available, snapshot.Availability);
+            Assert.Equal(adjustedId, snapshot.ResolvedId);
+        });
+    }
+
+    private static void AssertUnavailable(in ActionSamplerEntry entry, ActionStateSnapshot snapshot) =>
+        Assert.Equal(new ActionStateSnapshot(entry.Key, Availability.Unavailable, entry.CanonicalId, null, null,
+            null, null, null, null, null, null, null, null, null, null, null), snapshot);
+
+    [Theory]
+    [InlineData(12, 0f, false, 15_000, 0)]
+    [InlineData(12, 12f, false, 12_000, 0)]
+    [InlineData(12, 12f, true, 12_000, 11_000)]
+    [InlineData(57, 0f, false, 0, 0)]
+    public void SingleChargeDurationFallsBackOnlyForAnEmptyNonGcdGroup(
+        int group, float groupSeconds, bool active, long durationMs, long remainingMs)
+    {
+        var api = CreateMemApiAction();
+        var state = new NativeActionStubState
+        {
+            AdjustedByAction = { [100] = 3558 },
+            MaxChargesByAction = { [3558] = 1 },
+            RecastGroupByAction = { [3558] = group },
+            GroupDurationSeconds = { [group] = groupSeconds },
+            SingleChargeMsByAction = { [3558] = 15_000 },
+            OffCooldownByAction = { [3558] = !active },
+            GroupDetails =
+            {
+                [group] = new RecastDetail { IsActive = active, Elapsed = active ? 1f : 0f, Total = groupSeconds },
+            },
+        };
+
+        WithNativeStub(state, () =>
+        {
+            var kind = group == 57 ? ContractActionKind.Gcd : ContractActionKind.Ogcd;
+            var entry = new ActionSamplerEntry(new("single"), 100, (byte)kind,
+                (byte)ActionTargetCompatibility.Hostile, RequiresReplacementResolution: true);
+            var sample = api.SampleActionState(entry, effectiveLevel: 100, animationLockMs: 0, out _, out _);
+            Assert.Equal(3558u, sample.ResolvedId);
+            Assert.Equal((byte)1, sample.MaximumCharges);
+            Assert.Equal(durationMs, sample.CooldownDurationMs);
+            Assert.Equal(remainingMs, sample.CooldownRemainingMs);
+            Assert.Equal(!active, sample.IsOffCooldown);
+            Assert.Equal(TimeSpan.FromMilliseconds(durationMs), api.GetRecastTime(100));
+            Assert.Equal((float)remainingMs, api.GetCooldownMs(100));
         });
     }
 
@@ -273,6 +364,75 @@ public sealed class MemApiActionStateTests
         });
     }
 
+    [Fact]
+    public void QuestLockedActionChecksUnlockLinkOnBothCanonicalAndReplacedIds()
+    {
+        const uint chiCanonicalId = 2261;
+        const uint chiMudraStepId = 18806;
+        const uint chiQuestUnlockLink = 67_222;
+        const uint spinningEdgeId = 2240;
+
+        var api = CreateMemApiAction();
+        api.SeedActionMetaForTest(chiCanonicalId, classJobLevel: 35, unlockLink: chiQuestUnlockLink);
+        api.SeedActionMetaForTest(chiMudraStepId, classJobLevel: 35, unlockLink: 0);
+        api.SeedActionMetaForTest(spinningEdgeId, classJobLevel: 1, unlockLink: 0);
+
+        var state = new NativeActionStubState
+        {
+            AdjustedByAction = { [chiCanonicalId] = chiCanonicalId, [spinningEdgeId] = spinningEdgeId },
+            StatusByAction = { [chiCanonicalId] = 0, [chiMudraStepId] = 0, [spinningEdgeId] = 0 },
+            OffCooldownByAction = { [chiCanonicalId] = true, [chiMudraStepId] = true, [spinningEdgeId] = true },
+            ResourceStatusByAction = { [chiCanonicalId] = 0, [chiMudraStepId] = 0, [spinningEdgeId] = 0 },
+        };
+        var chiEntry = new ActionSamplerEntry(
+            new("chi"),
+            CanonicalId: chiCanonicalId,
+            Kind: (byte)ContractActionKind.Gcd,
+            TargetCompatibility: (byte)ActionTargetCompatibility.Self,
+            RequiresReplacementResolution: true);
+        var spinningEntry = new ActionSamplerEntry(
+            new("spinning-edge"),
+            CanonicalId: spinningEdgeId,
+            Kind: (byte)ContractActionKind.Gcd,
+            TargetCompatibility: (byte)ActionTargetCompatibility.Hostile,
+            RequiresReplacementResolution: false);
+
+        WithNativeStub(state, () =>
+        {
+            // 1. Lv40 未完成 35 级职业任务（UnlockLink 未解锁）：即使 GetActionStatus != 559，地之印仍须判定为未解锁。
+            Assert.False(api.IsUnlocked(chiCanonicalId));
+            var baseLocked = api.SampleActionState(chiEntry, effectiveLevel: 40, animationLockMs: 0, out var baseResolved, out var baseUnlocked);
+            Assert.Equal(chiCanonicalId, baseResolved);
+            Assert.False(baseUnlocked);
+            Assert.False(baseLocked.IsUnlocked);
+            Assert.False(baseLocked.IsUsable);
+
+            // 2. 结印中地之印替换为 18806（自身 UnlockLink=0），仍按规范 ID 2261 的 UnlockLink 判定未解锁。
+            state.AdjustedByAction[chiCanonicalId] = chiMudraStepId;
+            var replacedLocked = api.SampleActionState(chiEntry, effectiveLevel: 40, animationLockMs: 0, out var replacedResolved, out var replacedUnlocked);
+            Assert.Equal(chiMudraStepId, replacedResolved);
+            Assert.False(replacedUnlocked);
+            Assert.False(replacedLocked.IsUnlocked);
+            Assert.False(replacedLocked.IsUsable);
+
+            // 3. 无任务门槛的基础技能（UnlockLink=0）不受影响且无需查询 UIState。
+            var queriesBeforeBasic = state.UnlockLinkQueries;
+            var basic = api.SampleActionState(spinningEntry, effectiveLevel: 40, animationLockMs: 0, out _, out var basicUnlocked);
+            Assert.True(basicUnlocked);
+            Assert.True(basic.IsUnlocked);
+            Assert.True(basic.IsUsable);
+            Assert.Equal(queriesBeforeBasic, state.UnlockLinkQueries);
+
+            // 4. 完成职业任务后（UnlockLink 解锁）：规范与替换态均恢复为已解锁可用。
+            state.UnlockedLinks.Add(chiQuestUnlockLink);
+            Assert.True(api.IsUnlocked(chiCanonicalId));
+            var replacedAfterQuest = api.SampleActionState(chiEntry, effectiveLevel: 40, animationLockMs: 0, out _, out var afterQuestUnlocked);
+            Assert.True(afterQuestUnlocked);
+            Assert.True(replacedAfterQuest.IsUnlocked);
+            Assert.True(replacedAfterQuest.IsUsable);
+        });
+    }
+
     private static MemApiAction CreateMemApiAction()
     {
         var objects = DispatchProxyStub.Create<IObjectTable>((method, _) => DispatchProxyStub.Default(method.ReturnType));
@@ -287,6 +447,7 @@ public sealed class MemApiActionStateTests
         {
             var pinnedDetails = new GCHandle[64];
             var managerPin = default(GCHandle);
+            var uiStatePin = default(GCHandle);
             try
             {
                 if (state is not null)
@@ -303,10 +464,19 @@ public sealed class MemApiActionStateTests
                     managerPin = GCHandle.Alloc(managerBox, GCHandleType.Pinned);
                     state.ManagerBox = managerBox;
                     state.ManagerPointer = (nint)managerPin.AddrOfPinnedObject();
+
+                    var uiStateBuffer = new byte[16];
+                    uiStatePin = GCHandle.Alloc(uiStateBuffer, GCHandleType.Pinned);
+                    state.UiStatePointer = (nint)uiStatePin.AddrOfPinnedObject();
                 }
 
                 _stub = state;
                 ActionManager.Addresses.Instance.Value = state?.ManagerPointer ?? 0;
+                UIState.Addresses.Instance.Value = state?.UiStatePointer ?? 0;
+                UIState.Addresses.IsUnlockLinkUnlockedOrQuestCompleted.Value =
+                    state is not null
+                        ? (nint)(delegate* unmanaged<UIState*, uint, byte, byte, byte>)&StubIsUnlockLinkUnlockedOrQuestCompleted
+                        : 0;
                 ActionManager.Addresses.GetAdjustedActionId.Value = (nint)(delegate* unmanaged<ActionManager*, uint, uint>)&StubGetAdjustedActionId;
                 ActionManager.Addresses.GetMaxCharges.Value = (nint)(delegate* unmanaged<uint, uint, ushort>)&StubGetMaxCharges;
                 ActionManager.Addresses.GetCurrentCharges.Value = (nint)(delegate* unmanaged<ActionManager*, uint, uint>)&StubGetCurrentCharges;
@@ -327,6 +497,8 @@ public sealed class MemApiActionStateTests
             {
                 _stub = null;
                 ActionManager.Addresses.Instance.Value = 0;
+                UIState.Addresses.Instance.Value = 0;
+                UIState.Addresses.IsUnlockLinkUnlockedOrQuestCompleted.Value = 0;
                 ActionManager.Addresses.GetAdjustedActionId.Value = 0;
                 ActionManager.Addresses.GetMaxCharges.Value = 0;
                 ActionManager.Addresses.GetCurrentCharges.Value = 0;
@@ -343,6 +515,8 @@ public sealed class MemApiActionStateTests
 
                 if (managerPin.IsAllocated)
                     managerPin.Free();
+                if (uiStatePin.IsAllocated)
+                    uiStatePin.Free();
                 for (var i = 0; i < pinnedDetails.Length; i++)
                 {
                     if (pinnedDetails[i].IsAllocated)
@@ -357,8 +531,14 @@ public sealed class MemApiActionStateTests
         _stub is { } s && s.AdjustedByAction.TryGetValue(actionId, out var adjusted) ? adjusted : actionId;
 
     [UnmanagedCallersOnly]
-    private static ushort StubGetMaxCharges(uint actionId, uint _) =>
-        _stub is { } s && s.MaxChargesByAction.TryGetValue(actionId, out var max) ? max : (ushort)1;
+    private static ushort StubGetMaxCharges(uint actionId, uint _)
+    {
+        if (_stub is not { } state)
+            return 1;
+        if (actionId == 0)
+            state.ZeroIdChargeQueries++;
+        return state.MaxChargesByAction.TryGetValue(actionId, out var max) ? max : (ushort)1;
+    }
 
     [UnmanagedCallersOnly]
     private static unsafe uint StubGetCurrentCharges(ActionManager* _, uint actionId) =>
@@ -404,11 +584,24 @@ public sealed class MemApiActionStateTests
     private static unsafe uint StubCheckActionResources(ActionManager* _, ActionType __, uint actionId, void* ___) =>
         _stub is { } s && s.ResourceStatusByAction.TryGetValue(actionId, out var res) ? res : 0u;
 
+    [UnmanagedCallersOnly]
+    private static unsafe byte StubIsUnlockLinkUnlockedOrQuestCompleted(UIState* _, uint unlockLinkOrQuestId, byte __, byte ___)
+    {
+        if (_stub is not { } state)
+            return 0;
+        state.UnlockLinkQueries++;
+        return state.UnlockedLinks.Contains(unlockLinkOrQuestId) ? (byte)1 : (byte)0;
+    }
+
     private sealed class NativeActionStubState
     {
         public ActionManager Manager;
         public ActionManager[]? ManagerBox;
         public nint ManagerPointer;
+        public nint UiStatePointer;
+        public int ZeroIdChargeQueries;
+        public int UnlockLinkQueries;
+        public HashSet<uint> UnlockedLinks { get; } = [];
         public Dictionary<uint, uint> AdjustedByAction { get; } = [];
         public Dictionary<uint, ushort> MaxChargesByAction { get; } = [];
         public Dictionary<uint, uint> CurrentChargesByAction { get; } = [];

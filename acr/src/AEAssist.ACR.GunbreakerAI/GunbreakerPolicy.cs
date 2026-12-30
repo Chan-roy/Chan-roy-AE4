@@ -238,7 +238,9 @@ internal sealed class GunbreakerPolicy
     {
         var combo = frame.Player.Combo is { RemainingMs: > 0 } active ? active.LastActionId : 0;
 
-        if (hits > 0 && combo == DemonSlice.CanonicalId && Ready(frame, DemonSlaughter))
+        var allowAreaComboContinue = hits >= 2
+            || (hits > 0 && withinMeleeRange && target is { } enemy && !TargetQuery.IsBossOrHighEndTarget(frame, in enemy));
+        if (allowAreaComboContinue && combo == DemonSlice.CanonicalId && Ready(frame, DemonSlaughter))
             return DemonSlaughter;
 
         var preferAreaCombo = (hits >= 3 || hits == 2 && (level < SolidBarrelLevel
@@ -259,8 +261,7 @@ internal sealed class GunbreakerPolicy
         bool withinMeleeRange, int hits)
     {
         var singleReady = ReadyOnTarget(frame, BurstStrike, target, withinMeleeRange);
-        var singleInRange = withinMeleeRange || singleReady;
-        if (hits >= 2 || (hits > 0 && !singleInRange))
+        if (hits >= 2)
         {
             if (level >= FatedCircleLevel && Ready(frame, FatedCircle))
                 return FatedCircle;
@@ -304,7 +305,7 @@ internal sealed class GunbreakerPolicy
         RoutineGuard.TryActiveLevel(frame, JobId.Gunbreaker, MinLevel, MaxLevel, out level);
 
     internal static bool Ready(ICombatFrame frame, in ActionCatalogEntry action) =>
-        ActionReadyQuery.TryReadyResolved(FrameQuery.Action(frame, action.Key), action, frame.AoeDisabled, out var id)
+        ActionReadyQuery.TryReadyResolved(frame, FrameQuery.Action(frame, action.Key), action, frame.AoeDisabled, out var id)
         && Accepts(action, id);
 
     internal static bool ReadyOnTarget(ICombatFrame frame, in ActionCatalogEntry action, EntitySnapshot? target, bool withinRange) =>

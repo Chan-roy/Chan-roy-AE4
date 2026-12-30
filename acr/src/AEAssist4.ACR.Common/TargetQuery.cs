@@ -16,6 +16,21 @@ public static class TargetQuery
         out ulong? nativeTargetObjectId,
         float? maxRangeYalms = null)
     {
+        if (TryHostileTarget(frame, out target, out nativeTargetObjectId, maxRangeYalms) && !target.IsInvincible)
+            return true;
+
+        target = default;
+        nativeTargetObjectId = null;
+        return false;
+    }
+
+    /// <summary>Resolves a hostile utility target even during damage immunity.</summary>
+    public static bool TryHostileTarget(
+        ICombatFrame frame,
+        out EntitySnapshot target,
+        out ulong? nativeTargetObjectId,
+        float? maxRangeYalms = null)
+    {
         nativeTargetObjectId = null;
         if (!FrameQuery.TryCurrentEntity(frame, out target)
             || TargetSelection.Admit(frame, target.ObjectId) != TargetAdmission.Admitted)
@@ -57,7 +72,7 @@ public static class TargetQuery
 
     /// <summary>范围技能可命中的敌对实体。仇恨列表只参与指定主目标的准入。</summary>
     public static bool CanBeHitByAoe(in EntitySnapshot entity) =>
-        entity is { IsHostile: true, IsTargetable: true, IsDead: false };
+        entity is { IsHostile: true, IsTargetable: true, IsDead: false, IsInvincible: false };
 
     /// <summary>统计给定实体切片中碰撞箱与圆相交的敌对单位。</summary>
     public static int CountHostileInCircle(ReadOnlySpan<EntitySnapshot> entities, Vector3? center, float radiusYalms)
@@ -125,4 +140,15 @@ public static class TargetQuery
     /// </summary>
     public static bool IsBossOrHighEndTarget(ICombatFrame frame, EntitySnapshot? target) =>
         target is { } t && IsBossOrHighEndTarget(frame, in t);
+
+    /// <summary>
+    /// 统一判定目标是否为即将阵亡的非首领普通小怪（排除首领、木桩、玩家角色及血量未知目标），
+    /// 覆盖高难/团本/四人本首领战内刷新的残血小怪（不局限于 <see cref="DungeonTrashQuery.IsDungeonTrash"/>）。
+    /// </summary>
+    public static bool IsDyingNonBossTarget(in EntitySnapshot target, int maxHpPercent = 10) =>
+        target.IsBoss != true
+        && target.IsDummy != true
+        && target.IsPlayerCharacter != true
+        && FrameQuery.HpPercent(target) is { } hp
+        && hp <= maxHpPercent;
 }

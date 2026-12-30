@@ -83,11 +83,31 @@ internal sealed class DragoonPolicy(ICombatTimeline? timelineSource = null)
             return;
         }
 
+        var autoDamageDash = SettingQuery.ReadBoolOrDefault(context, DragoonSettings.AutoDamageDash, true);
+        var level = RoutineGuard.EffectiveLevel(frame);
         var nowMs = TimelineNowMs(frame);
         var fightRemainingMs = _timeline.FightRemainingMs(nowMs);
-        var reserveNow = frame.BurstDisabled || IsTimelineBurstHeld(nowMs, fightRemainingMs, 35_000);
-        // 龙炎冲（96u）与坠星冲（16480u）均为纯爆发冷却；红龙血激活时优先保护坠星冲，不误封 Tier-0 后跳/翼跃。
-        var targetActionId = frame.JobGauge?.Dragoon?.IsLifeOfTheDragonActive == true ? 16480u : 96u;
+        var hasTarget = TargetQuery.TryAttackTarget(frame, out var target, out _, RangedReach);
+        var isDungeonTrash = hasTarget
+            ? DungeonTrashQuery.IsDungeonTrash(frame, in target)
+            : (frame.Encounter.IsDungeon == true && frame.Encounter.InBossBattle != true);
+        var lifeActive = frame.JobGauge?.Dragoon?.IsLifeOfTheDragonActive == true;
+        var missingPowerSurge = level >= DisembowelLevel && Remaining(frame, PowerSurgeStatus) <= 0;
+        var raidBuffActive = hasTarget && ReadRaidBuffRemainingCached(frame, target.ObjectId) > 0;
+        var inBurstWindow = Remaining(frame, LanceChargeStatus) > 0
+            || Remaining(frame, BattleLitanyStatus) > 0
+            || lifeActive
+            || raidBuffActive;
+        var reserveNow = !autoDamageDash
+            || frame.BurstDisabled
+            || isDungeonTrash
+            || IsTimelineBurstHeld(nowMs, fightRemainingMs, 35_000)
+            || missingPowerSurge
+            || !inBurstWindow;
+        // 龙炎冲（96u）与坠星冲（16480u）均为纯爆发冷却；红龙血激活且坠星冲已解锁就绪时保护坠星冲，不误封 Tier-0 后跳/翼跃。
+        var stardiverReady = lifeActive && level >= StardiverLevel
+            && FrameQuery.Action(frame, Stardiver.Key) is { IsUnlocked: true, CooldownRemainingMs: <= 0 };
+        var targetActionId = stardiverReady ? 16480u : 96u;
         AcrMobilityLeasePublisher.PublishBurstPoolOnlyRevoke(frame, context, reserveNow, targetActionId);
     }
 
@@ -160,14 +180,180 @@ internal sealed class DragoonPolicy(ICombatTimeline? timelineSource = null)
         out string? matchedRuleId) =>
         state.Policy.EvaluateGcdCore(frame, state.Context, mode, out matchedRuleId, state.AimedAt, state.LineHits);
 
-    /// <summary>预测下一发 GCD 战技所需的身位方向，供宿主身位提示 fact 使用。</summary>
+    /// <summary>预测下一发 GCD 战技所需的身位方向，供宿主身位提示 fact 使用（远离躲机制时不置空）。</summary>
     internal byte EvaluateDesiredPositional(ICombatFrame frame, ICallbackContext? context)
     {
-        if (!MeleePositionalQuery.CanEvaluate(frame, TrueNorthStatus, out _))
-            return JobActionPositional.None;
+        var plan = EvaluatePositionalPlan(frame, context);
+        return plan.TrueNorthBuffActive ? JobActionPositional.None : plan.Primary.RequiredSide;
+    }
 
-        var predicted = ForecastGcd(frame, context, GcdEvalMode.ForecastConstrained, out _);
-        return MeleePositionalQuery.FromPredictedGcd(frame, TrueNorthStatus, in predicted);
+    /// <summary>
+    /// 构建忽略近战 3 码射程约束的 8 步前瞻龙骑士身位计划（零堆分配）：
+    /// 沿 5 段双循环精确展开樱花怒放(背)→山境酷刑(背)与苍穹刺→龙牙龙爪(侧)，供机制预站位与宿主全局真北规划器协同。
+    /// </summary>
+    internal MeleePositionalPlan EvaluatePositionalPlan(ICombatFrame frame, ICallbackContext? context)
+    {
+        _ = context;
+        if (!MeleePositionalQuery.CanEvaluateForPlan(frame, out var target, out var trueNorthActive, RangedReach)
+            || !TryState(frame, out var level, out var gauge)
+            || level < ChaosThrustLevel)
+        {
+            return MeleePositionalPlan.None;
+        }
+
+        _timeline.Refresh(timelineSource);
+        var publishedAtMs = unchecked((int)frame.Header.SampledAtMs);
+        var withinMelee = FrameQuery.HitboxDistanceYalms(frame.Player, target) is <= MeleeRange;
+
+        var planFlags = MeleePositionalPlanFlags.None;
+        if (trueNorthActive)
+            planFlags |= MeleePositionalPlanFlags.TrueNorthBuffActive;
+        if (!withinMelee)
+            planFlags |= MeleePositionalPlanFlags.RangeUnconstrainedForecast;
+
+        if (!frame.AoeDisabled && level >= DoomSpikeLevel && LineHits(frame, in target, null) >= 3)
+            return MeleePositionalPlan.Create(target.ObjectId, publishedAtMs, planFlags, ReadOnlySpan<MeleePositionalStep>.Empty);
+
+        var burstCongested = HasStatus(frame, LanceChargeStatus)
+            || Remaining(frame, BattleLitanyStatus) > 0
+            || gauge.IsLifeOfTheDragonActive
+            || HasStatus(frame, StarcrossReadyStatus)
+            || HasStatus(frame, NastrondReadyStatus)
+            || HasStatus(frame, DragonsFlightStatus)
+            || HasStatus(frame, DiveReadyStatus);
+        if (burstCongested)
+            planFlags |= MeleePositionalPlanFlags.BurstWeaveCongested;
+
+        var gcdMs = MeleePositionalQuery.EffectiveGcdDurationMs(frame, 2_500);
+        var etaMs = MeleePositionalQuery.NextGcdEtaMs(frame);
+        var nowMs = _tracker.Snapshot.TimelineNowMs(frame);
+        var fightRemainingMs = _timeline.FightRemainingMs(nowMs);
+        var downtimeInMs = _timeline.NextDowntimeInMs(nowMs);
+        if (frame.WorldHints.IsAvailable && frame.WorldHints.NextDowntimeInMs is >= 0 and var hintDowntime)
+            downtimeInMs = Math.Min(downtimeInMs, hintDowntime);
+        var saveBurst = !frame.DungeonSaveBurstDisabled;
+        var simCombo = frame.Player.Combo is { RemainingMs: > 0 } active ? active.LastActionId : 0u;
+
+        var dotStatusId = level >= ChaoticSpringLevel ? ChaoticSpringStatus : ChaosThrustStatus;
+        var simPowerSurgeMs = Remaining(frame, PowerSurgeStatus);
+        var simDotMs = FrameQuery.OwnedStatusRemaining(frame, target.ObjectId, dotStatusId) ?? 0;
+        var dotBlacklisted = _timeline.IsDotBlacklisted(target.DataId);
+        var dyingNonBoss = TargetQuery.IsDyingNonBossTarget(in target, maxHpPercent: 15);
+        var pack = MeasureTrashCached(frame, in target);
+        var dyingTrash = pack.IsDungeonTrash && saveBurst && pack.IsDyingPack();
+
+        Span<MeleePositionalStep> steps = stackalloc MeleePositionalStep[MeleePositionalPlan.MaxSteps];
+        var count = 0;
+
+        for (var i = 0; i < MeleePositionalPlan.MaxSteps; i++)
+        {
+            var stepEta = etaMs + i * gcdMs;
+            var elapsedStepMs = i == 0 ? etaMs : gcdMs;
+            simPowerSurgeMs = Math.Max(0, simPowerSurgeMs - elapsedStepMs);
+            simDotMs = Math.Max(0, simDotMs - elapsedStepMs);
+
+            var posFlags = MeleePositionalStepFlags.Committed | MeleePositionalStepFlags.AllowsTrueNorth;
+            if (burstCongested)
+                posFlags |= MeleePositionalStepFlags.WeaveCongested | MeleePositionalStepFlags.BurstCritical;
+
+            if (simCombo is FangAndClawId or WheelingThrustId && level >= DrakesbaneLevel)
+            {
+                steps[count++] = new MeleePositionalStep(stepEta, JobActionPositional.None, 0, 0, 0, MeleePositionalStepFlags.None);
+                simCombo = 0;
+            }
+            else if (simCombo is FullThrustId or HeavensThrustId && level >= FangAndClawLevel)
+            {
+                steps[count++] = new MeleePositionalStep(stepEta, JobActionPositional.Flank, 40, 0, 0, posFlags);
+                simCombo = FangAndClawId;
+            }
+            else if (simCombo is ChaosThrustId or ChaoticSpringId && level >= WheelingThrustLevel)
+            {
+                steps[count++] = new MeleePositionalStep(stepEta, JobActionPositional.Rear, 40, 0, 0, posFlags);
+                simCombo = WheelingThrustId;
+            }
+            else if (simCombo is VorpalThrustId or LanceBarrageId && level >= FullThrustLevel)
+            {
+                steps[count++] = new MeleePositionalStep(stepEta, JobActionPositional.None, 0, 0, 0, MeleePositionalStepFlags.None);
+                simCombo = FullThrustId;
+            }
+            else if (simCombo is DisembowelId or SpiralBlowId && level >= ChaosThrustLevel)
+            {
+                steps[count++] = new MeleePositionalStep(stepEta, JobActionPositional.Rear, 40, 0, 0, posFlags);
+                simCombo = ChaosThrustId;
+                simDotMs = ChaosDotDurationMs;
+            }
+            else if (simCombo is TrueThrustId or RaidenThrustId)
+            {
+                steps[count++] = new MeleePositionalStep(stepEta, JobActionPositional.None, 0, 0, 0, MeleePositionalStepFlags.None);
+                var stepFightRem = fightRemainingMs == long.MaxValue ? long.MaxValue : Math.Max(0, fightRemainingMs - stepEta);
+                var stepDowntime = downtimeInMs == long.MaxValue ? long.MaxValue : Math.Max(0, downtimeInMs - stepEta);
+                var stepNowMs = nowMs + stepEta;
+                var takeDisembowel = ShouldTakeSimulatedDisembowelBranch(
+                    level,
+                    gcdMs,
+                    simPowerSurgeMs,
+                    simDotMs,
+                    target.DataId,
+                    dotBlacklisted,
+                    dyingTrash,
+                    dyingNonBoss,
+                    stepNowMs,
+                    stepFightRem,
+                    stepDowntime);
+                if (takeDisembowel)
+                {
+                    simCombo = DisembowelId;
+                    simPowerSurgeMs = PowerSurgeDurationMs;
+                }
+                else
+                {
+                    simCombo = VorpalThrustId;
+                }
+            }
+            else
+            {
+                steps[count++] = new MeleePositionalStep(stepEta, JobActionPositional.None, 0, 0, 0, MeleePositionalStepFlags.None);
+                simCombo = TrueThrustId;
+            }
+        }
+
+        return MeleePositionalPlan.Create(target.ObjectId, publishedAtMs, planFlags, steps[..count]);
+    }
+
+    private bool ShouldTakeSimulatedDisembowelBranch(
+        byte level,
+        long gcdMs,
+        long powerSurgeLeft,
+        long dotRemaining,
+        uint targetDataId,
+        bool dotBlacklisted,
+        bool dyingTrash,
+        bool dyingNonBoss,
+        long nowMs,
+        long fightRemainingMs,
+        long downtimeInMs)
+    {
+        if (level < DisembowelLevel || dyingTrash)
+            return false;
+
+        var powerSurgeCoversFight = fightRemainingMs != long.MaxValue && powerSurgeLeft >= fightRemainingMs;
+        if (level < ChaosThrustLevel)
+            return !powerSurgeCoversFight && powerSurgeLeft <= 4 * gcdMs;
+
+        var effectivePsRefreshMs = dyingNonBoss ? 5_000L : PowerSurgeRefreshThresholdMs;
+        if (!powerSurgeCoversFight && powerSurgeLeft <= effectivePsRefreshMs)
+            return true;
+
+        if (fightRemainingMs > DotBreakEvenThresholdMs && powerSurgeLeft <= 20_000
+            && (downtimeInMs is > 0 and <= 6_000 || AllTargetsUntargetableSoon(nowMs, 6_000)))
+            return true;
+
+        if (dyingNonBoss || fightRemainingMs < DotBreakEvenThresholdMs || downtimeInMs < DotBreakEvenThresholdMs)
+            return false;
+
+        return !dotBlacklisted
+            && !IsTargetUntargetableSoon(targetDataId, nowMs, DotBreakEvenThresholdMs)
+            && dotRemaining <= DotRefreshThresholdMs;
     }
 
     internal ResolverResult ForecastGcd(
@@ -345,12 +531,14 @@ internal sealed class DragoonPolicy(ICombatTimeline? timelineSource = null)
         if (pack.IsDungeonTrash && saveBurst && pack.IsDyingPack())
             return false;
 
+        var dyingNonBoss = TargetQuery.IsDyingNonBossTarget(in target, maxHpPercent: 15);
         var powerSurgeLeft = Remaining(frame, PowerSurgeStatus);
         var powerSurgeCoversFight = fightRemainingMs != long.MaxValue && powerSurgeLeft >= fightRemainingMs;
         if (level < ChaosThrustLevel)
             return !powerSurgeCoversFight && powerSurgeLeft <= 4 * gcdMs;
 
-        if (!powerSurgeCoversFight && powerSurgeLeft <= PowerSurgeRefreshThresholdMs)
+        var effectivePsRefreshMs = dyingNonBoss ? 5_000L : PowerSurgeRefreshThresholdMs;
+        if (!powerSurgeCoversFight && powerSurgeLeft <= effectivePsRefreshMs)
             return true;
 
         if (fightRemainingMs > DotBreakEvenThresholdMs && powerSurgeLeft <= 20_000
@@ -361,7 +549,8 @@ internal sealed class DragoonPolicy(ICombatTimeline? timelineSource = null)
             return false;
 
         var dotStatusId = level >= ChaoticSpringLevel ? ChaoticSpringStatus : ChaosThrustStatus;
-        if (!_timeline.IsDotBlacklisted(target.DataId)
+        if (!dyingNonBoss
+            && !_timeline.IsDotBlacklisted(target.DataId)
             && !IsTargetUntargetableSoon(target.DataId, nowMs, DotBreakEvenThresholdMs))
         {
             var dotRemaining = FrameQuery.OwnedStatusRemaining(frame, target.ObjectId, dotStatusId) ?? 0;
@@ -423,28 +612,8 @@ internal sealed class DragoonPolicy(ICombatTimeline? timelineSource = null)
 
     internal bool IsTargetUntargetableSoon(uint dataId, long nowMs, long windowMs)
     {
-        if (timelineSource?.Current?.Targets is not { Count: > 0 } targets)
-            return false;
-
-        var checkAt = nowMs + windowMs;
-        for (var i = 0; i < targets.Count; i++)
-        {
-            var target = targets[i];
-            if (target.DataId != dataId)
-                continue;
-            if (target.DespawnMs <= checkAt)
-                return true;
-            var intervals = target.Targetable;
-            if (intervals.Count == 0)
-                return false;
-            for (var j = 0; j < intervals.Count; j++)
-            {
-                if (intervals[j].StartMs <= nowMs && intervals[j].EndMs >= nowMs)
-                    return intervals[j].EndMs < checkAt;
-            }
-            return true;
-        }
-        return false;
+        var window = AcrTimelineView.TargetWindow(timelineSource?.Current?.Targets, dataId, nowMs);
+        return window.DespawnMs <= nowMs + windowMs || window.AvailableRemainingMs < windowMs;
     }
 
     internal bool AllTargetsUntargetableSoon(long nowMs, long windowMs)
@@ -489,7 +658,7 @@ internal sealed class DragoonPolicy(ICombatTimeline? timelineSource = null)
     internal static bool Ready(ICombatFrame frame, in ActionCatalogEntry action, ulong? native = null, bool forecast = false)
     {
         var state = FrameQuery.Action(frame, action.Key);
-        if (ActionReadyQuery.TryReadyResolved(state, action, frame.AoeDisabled, out var current)
+        if (ActionReadyQuery.TryReadyResolved(frame, state, action, frame.AoeDisabled, out var current, ignoreGcdRetryDeferral: forecast)
             && Accepts(action, current) && ActionReadyQuery.AcceptsNativeTarget(state, native))
             return true;
 

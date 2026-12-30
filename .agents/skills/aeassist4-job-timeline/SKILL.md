@@ -51,7 +51,7 @@ dotnet $CliDll export-capabilities --acr-dir <ACRDir> --out-dir ./capabilities
 
 ### 2. Audit Mechanics & Generate Initial `.job.json` + `scripts/P*.cs`
 
-Use a built-in profile (`astrologian`, `bard`, `blackmage`, `machinist`, `paladin`, `sage`, `samurai`, `scholar`, `warrior`, `whitemage`) or a custom profile JSON path:
+Use any built-in profile from `job-profiles/` (all 21 standard combat jobs: `astrologian`, `bard`, `blackmage`, `dancer`, `darkknight`, `dragoon`, `gunbreaker`, `machinist`, `monk`, `ninja`, `paladin`, `pictomancer`, `reaper`, `redmage`, `sage`, `samurai`, `scholar`, `summoner`, `viper`, `warrior`, `whitemage`) or a custom profile JSON path:
 
 ```powershell
 # Audit phase-local mechanic bindings and gaps in the encounter
@@ -83,7 +83,7 @@ Edit or author `scripts/*.cs` using `ITimelineJobPlan`:
   - Use `OnMechanic(...)` with `TimelineAnchor.Impact` or `TimelineAnchor.Start` for encounter-bound mitigations. Chain `.RetryUntilWindowEnd()` after `.UseCommand(...)` when a cooldown may come ready slightly inside the trigger window (throttled retry until accepted or window expires, at most once).
   - Use `OnCountdown(remainingMs, windowMs = 500)` for pre-pull actions (e.g. `-1000ms` potion) and `OnPullInit()` for once-per-pull initialization (fires at countdown start or first combat frame without advancing the combat phase clock).
   - Use `OnPhaseEnter`, `AtPhaseTime`, `OnStatusApplied`, `OnStatusRemoved(statusId, scope)` (or phase-scoped `OnStatusRemoved(phaseId, statusId, scope)`), `OnBossCast`, `OnCombatEvent`, and `OnPhaseFrame` for reactive triggers.
-- **Framework commands & mutations**: alongside ACR-declared commands/mutations, every job timeline can invoke the host command `"host.sprint"` (cooldown-checked Sprint) and framework mutations `"burst.on"` / `"burst.off"`, `"interrupt.on"` / `"interrupt.off"`, and `"aoe.on"` / `"aoe.off"` (auto-restored on phase exit / combat end).
+- **Framework commands & mutations**: alongside ACR-declared commands/mutations, every job timeline can invoke host commands from `FrameworkHostCommands` (`"host.sprint"`, `"host.potion"`, `"host.face.away"`) and framework mutations `"burst.on"` / `"burst.off"`, `"interrupt.on"` / `"interrupt.off"`, and `"aoe.on"` / `"aoe.off"` (auto-restored on phase exit / combat end).
 - **Controlled TargetSelector & UI notifications (`ITimelineJobContext`)**:
   - `ctx.SuspendAutoTarget(phaseBound = true)` / `ctx.ResumeAutoTarget()` to pause/resume host auto-targeting for mechanic phases.
   - `ctx.SetTargetSelectorPriority(TimelineTargetPriority priority, bool phaseBound = true)` (`Default`, `Nearest`, `HighestMaxHp`, `LowestMaxHp`, `HighestCurrentHp`, `LowestCurrentHp`).
@@ -121,11 +121,24 @@ dotnet $CliDll validate `
   --job <fight.job.json> `
   --capabilities $CapabilitiesDir
 
-# Deploy validated encounter + job + scripts[] to AEAssist4 Timelines/<repo>/ (with .bak backup)
-dotnet $CliDll deploy --encounter <fight.encounter.json> --job <fight.job.json> --repo <repoId>
+# Deploy validated encounter + job + flat scripts[] to <packsDir>/<packId>/duties/<dutyKey>/timeline/ (with .bak backup)
+dotnet $CliDll deploy --encounter <fight.encounter.json> --job <fight.job.json> --packs-dir <packsDir> --pack-id <id>
 ```
 
 - When `--capabilities` is omitted, `validate` automatically searches `./capabilities`, `<cliDir>/capabilities`, and `<cliDir>/../capabilities` (or exports from `--acr-dir`).
-- `--repo <id>` deploys to `Timelines/<id>/` (custom/author repository ID); `_baseline` is reserved for official baselines and requires `--allow-baseline`.
+- `--packs-dir <dir>` is the user-writable Packs root; `--pack-id <id>` defaults to `local`; `_official` is read-only and rejected.
+- `--bundled-packs-dir <dir>` is accepted by `studio` (read-only bundled Packs root); `init --packs-dir <dir>` persists the default `packsDir` in `timeline-cli.json`.
+
+### 6. Content Pack Layout & Index Validation
+
+Schema v4 axes/scripts (plus optional sibling `forecast.json`, or `<slug>.forecast.json` for external `.encounter.json`) live in the Pack v2 content pack bundle: official `data/packs/_official/duties/<dutyKey>/timeline/{encounter.json,jobs/<acrId>/<dutyKey>.job.json}` (shipped as `Packs/_official/duties/<dutyKey>/timeline/...`, with flat `P*.cs` scripts folded into `jobAxis.files[]`), user/deployed `<packsDir>/<packId>/duties/<dutyKey>/timeline/...`. At runtime the host reads official content from `Packs/_official`; `deploy --packs-dir <packsDir> --pack-id <id>` is the user-pack write path.
+
+In an AEAssist4 repository checkout, `data/packs/_official/pack.json` + `index/` is the read-only Pack v2 3-tier Merkle bundle index; validate it (index + job/encounter hashes + folded script hashes + forecast bindings, L1–L3) from the repo root — this is read-only and does not deploy or rewrite anything:
+
+```powershell
+dotnet $CliDll validate --level=all --pack data/packs/_official
+```
+
+`--pack` cannot be combined with `--encounter`/`--job`/`--file`. After editing pack timeline job axes/scripts or encounter/forecast files, regenerate the index with the repo-only `dotnet Output/Tools/DutyDataGen/AEAssist4.DutyDataGen.dll index --pack data/packs/_official` and re-run the `--pack` check. Per-axis `validate --level=all --encounter ... --job ...` remains the L4/L5 path.
 
 See [references/job-schema-v4.md](references/job-schema-v4.md) for the `.job.json` schema v4 and `JobPlanProjection` reference.

@@ -9,12 +9,16 @@ namespace AEAssist.ACR.RedMageAI;
 internal static class RedMageOgcdRules
 {
 
+    /// <summary>为赤复活准备即刻咏唱的稳定规则标识。</summary>
+    internal const string RaiseSwiftcastRuleId = "rdm.ogcd.raise-swiftcast";
+
     /// <summary>自顶向下求值的静态 oGCD 优先级规则表。</summary>
     public static readonly PriorityRule<RedMageContext>[] Rules =
     [
         new("rdm.ogcd.opener-potion", OpenerBurstPotion),
         new("rdm.ogcd.embolden", EmboldenRule),
         new("rdm.ogcd.second-blade-weave", SecondBladeWeave),
+        new(RaiseSwiftcastRuleId, RaiseSwiftcastRule),
         new("rdm.ogcd.manafication", ManaficationRule),
         new("rdm.ogcd.potion", BurstPotion),
         new("rdm.ogcd.sustained-short-cd", SustainedShortCd),
@@ -71,9 +75,29 @@ internal static class RedMageOgcdRules
             && RedMagePolicy.ShortCooldownSoon(ctx.Frame, EnchantedRedoublementRecastMs)
             && bladeWindow.GcdRemainingMs is { } bladeLeft && bladeLeft <= EnchantedMeleeShortRecastMs / 2
             && bladeLeft >= secondWeaveClose;
-        var rangedBurst = ctx.IsRepeatBurstWindow && ctx.EmboldenReady && !ctx.InCombo && ctx.ReadySelf(Manafication)
-            && !ctx.CanReach(EnchantedRiposte, MeleeRange)
-            && ctx.CanReach(RangedRiposte, SpellRange);
+
+        // 复数爆发窗仅在当下可短时完成双决断对齐（已在近战 1/2 段且可达有蓝，或非连击立即可进自然 50/50 魔剑且魔元化可配对）时短暂等第三剑；
+        // 魔元不足、已入收尾段（核爆/神圣/焦热）、已持魔法剑术或够不到近战时，120s 鼓励转好即开。
+        var canPairManafication = ctx.Level < ManaficationLevel
+            || FrameQuery.Action(ctx.Frame, Manafication.Key) is { IsUnlocked: true, CooldownRemainingMs: <= 6_000 };
+        var midMeleeBladeReachable = ctx.ManaStacks is 1 or 2
+            && RedMagePolicy.TryPendingMeleeComboStep(in ctx, out var nextBlade, out var nextBladeRange, out var nextBladeCost)
+            && ctx.WhiteMana >= nextBladeCost
+            && ctx.BlackMana >= nextBladeCost
+            && (!ctx.Frame.AoeDisabled || !nextBlade.IsOffensiveAoe)
+            && ctx.CanReach(nextBlade, nextBladeRange);
+        var readyToEnterNaturalMelee = !ctx.InCombo
+            && Math.Min(ctx.WhiteMana, ctx.BlackMana) >= RedMagePolicy.MeleeEntryManaCost(ctx.Level)
+            && ctx.ShouldEnterMelee
+            && (ctx.CanReach(EnchantedRiposte, MeleeRange)
+                || (ctx.AoeMelee && ctx.CanReach(EnchantedMoulinet, MoulinetRange)));
+        var holdForDoubleResolution = ctx.IsRepeatBurstWindow
+            && !ctx.ThirdBlade
+            && !lateSecond
+            && ctx.Swordplay == 0
+            && !ctx.ManaficationRange
+            && canPairManafication
+            && (midMeleeBladeReachable || readyToEnterNaturalMelee);
 
         var waitForOpenerManafication = !ctx.IsRepeatBurstWindow
             && !ctx.InCombo
@@ -84,8 +108,8 @@ internal static class RedMageOgcdRules
             && (FrameQuery.OwnedStatusRemaining(ctx.Frame, ctx.Frame.Player.ObjectId, BurstPotionGuard.MedicatedStatusId) > 0
                 || FrameQuery.RecentlyUsedAction(ctx.Frame, Potion.Key, 2_000));
 
-        if ((!ctx.IsRepeatBurstWindow || ctx.ThirdBlade || lateSecond || rangedBurst)
-            && !waitForBlade && !waitForOpenerManafication && ctx.EmboldenReady && !ctx.HoldDungeonBurst && !ctx.WaitForAllyEmbolden
+        if (!holdForDoubleResolution
+            && !waitForBlade && !waitForOpenerManafication && ctx.EmboldenReady && !ctx.HoldDungeonBurst
             && !ctx.TimelineBurstHold && !ctx.DowntimeBurstHold && ctx.FightRemainingMs > 8_000)
         {
             return SelfAbility(Embolden, allowIdle: true);
@@ -106,6 +130,26 @@ internal static class RedMageOgcdRules
             return Strike(ContreSixte);
 
         return ResolverResult.NoDecision;
+    }
+
+    // 1.6. 自动赤复活即刻准备：倒地队友已达复活延迟且不在魔三连保护期、手头无连续咏唱/即刻时织入即刻咏唱。
+    internal static ResolverResult RaiseSwiftcastRule(in RedMageContext ctx)
+    {
+        if (ctx.SecondBladeEmboldenHold
+            || ctx.HoldForPairedManafication
+            || ctx.Level < SwiftcastLevel
+            || ctx.Dualcast
+            || ctx.Swift
+            || ctx.Accel
+            || ctx.DualcastPending
+            || PendingEffectQuery.IsActionOnDebounce(ctx.Frame, Swiftcast.Key, 1_500)
+            || !ctx.ReadySelf(Swiftcast)
+            || !RedMagePolicy.TryFindRaiseTarget(in ctx, out _))
+        {
+            return ResolverResult.NoDecision;
+        }
+
+        return SelfAbility(Swiftcast, allowIdle: true);
     }
 
     // 2. 魔元化：单窗口常规开启或双决断第三剑后与鼓励对齐，禁爆发/停手/道中残血保留。
@@ -279,6 +323,7 @@ internal static class RedMageOgcdRules
             || PendingEffectQuery.IsActionOnDebounce(ctx.Frame, Swiftcast.Key, 1_500)
             || RedMagePolicy.HasStatus(ctx.Frame, GrandImpactReadyStatus)
             || ctx.Dualcast
+            || RedMagePolicy.TryFindRaiseTarget(in ctx, out _)
             || !ctx.ReadySelf(Acceleration))
         {
             return ResolverResult.NoDecision;

@@ -6,7 +6,6 @@ using AEAssist4.Framework.Di;
 using AEAssist4.Framework.Log;
 using AEAssist4.Framework.MemApi;
 using AEAssist4.Framework.Modules;
-using AEAssist4.Framework.OnlineData;
 using AEAssist4.Mechanics;
 
 namespace AEAssist4.TargetSelector;
@@ -17,7 +16,6 @@ internal sealed class TargetSelectorService(
     Configuration configuration,
     IMemApiTarget targets,
     IEnumerable<IDutyTargetRule> dutyRules,
-    OnlineDataCenter? onlineData = null,
     CombatTimelineService? timeline = null,
     StatusDamageGate? statusDamageGate = null,
     MechanicsWorldHintsChannel? mechanicsHints = null,
@@ -32,11 +30,12 @@ internal sealed class TargetSelectorService(
     private const float DefaultDirectionalParryHalfAngleRad = MathF.PI * 0.25f;
 
     private readonly EnemyTargetRanker _ranker = new(MergeDutyRules(dutyRules, builtInCatalog?.Rules), targets.CanAttackUnflaggedBattleNpc);
-    private readonly Func<IReadOnlySet<uint>?>? _invincibleStatus = onlineData is null ? null : () => onlineData.InvincibleStatus;
     private readonly StatusDamageGate? _statusDamageGate = statusDamageGate;
     private readonly HashSet<ulong> _statusGateBypassBuffer = new(8);
     private HashSet<ulong> _excludedTargets = [];
     private HashSet<ulong> _nextExcludedTargets = [];
+    private HashSet<ulong> _damageExcludedTargets = [];
+    private HashSet<ulong> _nextDamageExcludedTargets = [];
     private HashSet<ulong> _preferredTargets = new(8);
     private HashSet<ulong> _nextPreferredTargets = new(8);
     private HashSet<ulong> _blockedTargets = new(16);
@@ -49,6 +48,8 @@ internal sealed class TargetSelectorService(
     private ulong? _programmaticPreviousTarget;
     private long _programmaticSwitchUntilMs;
     private (ulong ObjectId, uint DataId)? _automaticTarget;
+    private (ulong ObjectId, uint DataId)? _virtualAttackTarget;
+    private bool _lastSelectionIsVirtualTarget;
     private (ulong? ObjectId, bool Ready) _lastExclusiveTargetState;
     private ulong _lastPriorityTargetsFingerprint;
     private readonly PriorityTargetIdentity[] _manualHoldKnownPriorityTargets = new PriorityTargetIdentity[EncounterMechanicSink.MaxPriorityTargets];
@@ -60,7 +61,8 @@ internal sealed class TargetSelectorService(
     private (bool AutoSelectEnabled, bool PrioritizeAttackMarkers, TargetSelectorPriority Priority,
         ushort? ActiveFateId, bool InDeepDungeon, bool AllowUnengagedInDeepDungeon, bool WaitingForDuty,
         bool TimelineSuspended, bool ExternalSuspended, TimelineTargetPriority TimelinePriority,
-        TimelineTargetSwitchPolicy TimelineSwitchPolicy, float TimelineSwitchMaxRangeYalms) _strategy;
+        TimelineTargetSwitchPolicy TimelineSwitchPolicy, float TimelineSwitchMaxRangeYalms,
+        bool AttackEnemiesWhileTargetingAlly) _strategy;
     private long _nextEvaluationAtMs;
     private long _preserveCurrentUntilMs;
     // AoE提供者是否在场。它在启用/暂停/停止/计划切换时会变，而"没有提供者"的那一帧
@@ -84,15 +86,24 @@ internal sealed class TargetSelectorService(
     private bool _timelineSwitchPolicyPhaseBound;
     private bool _lastSwitchTriggeredByDutyRule;
     private string? _lastSwitchDutyRuleNameKey;
+    private SmartTargetScene? _lastScene;
 
     public bool LastSwitchTriggeredByDutyRule => _lastSwitchTriggeredByDutyRule;
     public string? LastSwitchDutyRuleNameKey => _lastSwitchDutyRuleNameKey;
+    public bool LastSelectionIsVirtualTarget => _lastSelectionIsVirtualTarget;
     public bool IsExternalAutoTargetSuspended => _externalAutoTargetSuspended;
+    public TargetSelectorRuntimeState RuntimeState => new(
+        _externalAutoTargetSuspended,
+        _timelineAutoTargetSuspended,
+        _lastScene?.ToString() ?? "None",
+        _automaticTarget?.ObjectId ?? 0UL,
+        _virtualAttackTarget?.ObjectId ?? 0UL,
+        _lastSelectionIsVirtualTarget,
+        _lastSwitchTriggeredByDutyRule,
+        _lastSwitchDutyRuleNameKey,
+        _timelinePriorityOverride);
 
-    internal TargetSelectorService(Configuration configuration, IMemApiTarget targets, IEnumerable<IDutyTargetRule> dutyRules,
-        Func<IReadOnlySet<uint>?> invincibleStatus, IMechanicPriorityTargetSource? priorityTargetSource = null)
-        : this(configuration, targets, dutyRules, priorityTargetSource: priorityTargetSource)
-        => _invincibleStatus = invincibleStatus;
+    public void InvalidateEvaluationThrottle() => _nextEvaluationAtMs = 0;
 
     internal static IEnumerable<IDutyTargetRule> MergeDutyRules(
         IEnumerable<IDutyTargetRule> dutyRules,
@@ -218,6 +229,7 @@ internal sealed class TargetSelectorService(
         aoeDecision = default;
         _lastSwitchTriggeredByDutyRule = false;
         _lastSwitchDutyRuleNameKey = null;
+        _lastSelectionIsVirtualTarget = false;
         var inDeepDungeon = frame.Encounter.InDeepDungeon == true;
         // 通用副本等待起始圈解开。深层迷宫检查敌人自身的进战状态。
         var waitingForDuty = frame.Encounter.IsDutyStarted == false && !inDeepDungeon;
@@ -229,25 +241,33 @@ internal sealed class TargetSelectorService(
             || TargetSelection.PhaseOf(frame) == TargetSelectionPhase.Countdown)
         {
             _scope = null;
+            _excludedTargets.Clear();
+            _damageExcludedTargets.Clear();
             _preferredTargets.Clear();
             _blockedTargets.Clear();
             _parriedTargets.Clear();
             _manualSelectedTargetId = 0UL;
+            _virtualAttackTarget = null;
             _lastExclusiveTargetState = default;
             _lastPriorityTargetsFingerprint = 0UL;
             ClearManualHoldPrioritySnapshot();
             _aoeDecision = default;
             _aoeHostileCount = 0;
+            _lastScene = null;
             return false;
         }
 
         var scope = (frame.Header.TerritoryId, frame.Header.RuntimeSessionId, frame.Player.ObjectId);
         var now = frame.Header.SampledAtMs;
-        var current = frame.CurrentTarget.ObjectId;
+        var realCurrent = frame.CurrentTarget.ObjectId;
+        var current = realCurrent;
 
         var activePrioritySource = priorityTargetSource ?? ((object?)mechanicsHints as IMechanicPriorityTargetSource);
         if (activePrioritySource?.SuppressActions == true)
+        {
+            _virtualAttackTarget = null;
             return false;
+        }
         PriorityTargetSpec singlePrioritySpec = default;
         ReadOnlySpan<PriorityTargetSpec> prioritySpecs = default;
         var priorityFingerprint = 0UL;
@@ -270,6 +290,7 @@ internal sealed class TargetSelectorService(
         {
             _scope = scope;
             _excludedTargets.Clear();
+            _damageExcludedTargets.Clear();
             _preferredTargets.Clear();
             _blockedTargets.Clear();
             _parriedTargets.Clear();
@@ -280,6 +301,7 @@ internal sealed class TargetSelectorService(
             _programmaticPreviousTarget = null;
             _programmaticSwitchUntilMs = 0;
             _automaticTarget = null;
+            _virtualAttackTarget = null;
             _lastExclusiveTargetState = default;
             _lastPriorityTargetsFingerprint = 0UL;
             ClearManualHoldPrioritySnapshot();
@@ -288,45 +310,95 @@ internal sealed class TargetSelectorService(
             _aoeDecision = default;
             _aoeHostileCount = 0;
         }
-        else if (current != _observedTarget)
+
+        var useVirtualTarget = settings.Enabled
+            && settings.AttackEnemiesWhileTargetingAlly
+            && realCurrent is > 0
+            && IsAllyHardTarget(in frame, realCurrent.Value);
+        if (useVirtualTarget)
         {
-            // 客户端目标状态回写可能滞后 1–2 帧：在短暂同步宽限窗内仍观测到切换前的旧目标时，
-            // 不误判为玩家手动切目标，避免清空自动状态并绕过 150ms 节流造成 8ms 内重复切目标。
-            if (IsWithinProgrammaticSwitchGrace(in frame, current, now))
+            // 从敌对硬目标切到队友时保留原敌对目标作为虚拟攻击目标，避免输出断档或乱跳。
+            if (_virtualAttackTarget is null
+                && _observedTarget is > 0 and var prevHardId
+                && !IsAllyHardTarget(in frame, prevHardId)
+                && TargetSelection.TryFindEntity(frame, prevHardId, out var prevEntity)
+                && prevEntity.IsDead == false && prevEntity.CurrentHp is not (0 or 1) && prevEntity.IsTargetable == true
+                && ((prevEntity.Category == CombatEntityCategory.Hostile && prevEntity.IsHostile == true)
+                    || _ranker.IsMechanicTargetEntity(in frame, in prevEntity))
+                && IsWithinRange(in frame, in prevEntity, SelectionRangeYalms))
             {
-                // 等待客户端回写确认；保留 _observedTarget、_automaticTarget 与节流截止时刻。
+                _virtualAttackTarget = (prevEntity.ObjectId, prevEntity.DataId);
             }
-            else
+
+            // 队友之间切换硬目标不清空虚拟敌对目标，也不触发手动切敌保护。
+            _observedTarget = realCurrent;
+            _manualSelectedTargetId = 0UL;
+            _programmaticPreviousTarget = null;
+            _programmaticSwitchUntilMs = 0;
+            _automaticTarget = null;
+            _preserveCurrentUntilMs = now;
+            ClearManualHoldPrioritySnapshot();
+
+            if (_virtualAttackTarget is { } activeVirtual && !IsVirtualTargetRetainable(in frame, activeVirtual))
             {
-                _observedTarget = current;
-                _manualSelectedTargetId = current is > 0 ? current.Value : 0UL;
-                _programmaticPreviousTarget = null;
-                _programmaticSwitchUntilMs = 0;
-                _automaticTarget = null;
-                _preserveCurrentUntilMs = current is > 0 ? now + ManualSelectionHoldMs : now;
-                // 记录手动选敌瞬间已存在的机制优先目标与时间轴 focus 集合（零分配）：
-                // 仅当此后新刷出当时尚未在表中的 priority > 0 目标或新波次 focus 时打破手动锁定。
-                if (current is > 0)
-                {
-                    CaptureManualHoldPrioritySnapshot(prioritySpecs);
-                    CaptureManualHoldTimelineFocusSnapshot(
-                        (_explicitTimelineSchedule ?? timeline?.Current)?.Targets,
-                        frame.Encounter.CombatElapsedMs);
-                }
-                else
-                {
-                    ClearManualHoldPrioritySnapshot();
-                }
+                _virtualAttackTarget = null;
                 _nextEvaluationAtMs = now;
                 _aoeDecision = default;
                 _aoeHostileCount = 0;
             }
         }
-        else if (_programmaticSwitchUntilMs != 0)
+        else
         {
-            _programmaticPreviousTarget = null;
-            _programmaticSwitchUntilMs = 0;
+            _virtualAttackTarget = null;
+            if (realCurrent != _observedTarget)
+            {
+                // 客户端目标状态回写可能滞后 1–2 帧：在短暂同步宽限窗内仍观测到切换前的旧目标时，
+                // 不误判为玩家手动切目标，避免清空自动状态并绕过 150ms 节流造成 8ms 内重复切目标。
+                if (IsWithinProgrammaticSwitchGrace(in frame, realCurrent, now))
+                {
+                    // 等待客户端回写确认；保留 _observedTarget、_automaticTarget 与节流截止时刻。
+                }
+                else
+                {
+                    _observedTarget = realCurrent;
+                    _manualSelectedTargetId = realCurrent is > 0 ? realCurrent.Value : 0UL;
+                    _programmaticPreviousTarget = null;
+                    _programmaticSwitchUntilMs = 0;
+                    _automaticTarget = null;
+                    _preserveCurrentUntilMs = realCurrent is > 0 ? now + ManualSelectionHoldMs : now;
+                    // 记录手动选敌瞬间已存在的机制优先目标与时间轴 focus 集合（零分配）：
+                    // 仅当此后新刷出当时尚未在表中的 priority > 0 目标或新波次 focus 时打破手动锁定。
+                    if (realCurrent is > 0)
+                    {
+                        CaptureManualHoldPrioritySnapshot(prioritySpecs);
+                        CaptureManualHoldTimelineFocusSnapshot(
+                            (_explicitTimelineSchedule ?? timeline?.Current)?.Targets,
+                            frame.Encounter.CombatElapsedMs);
+                    }
+                    else
+                    {
+                        ClearManualHoldPrioritySnapshot();
+                    }
+                    _nextEvaluationAtMs = now;
+                    _aoeDecision = default;
+                    _aoeHostileCount = 0;
+                }
+            }
+            else if (_programmaticSwitchUntilMs != 0)
+            {
+                _programmaticPreviousTarget = null;
+                _programmaticSwitchUntilMs = 0;
+            }
         }
+
+        current = useVirtualTarget ? _virtualAttackTarget?.ObjectId : realCurrent;
+        var evalFrame = useVirtualTarget
+            ? frame with
+            {
+                CurrentTarget = new CurrentTargetSnapshot(current),
+                Player = frame.Player with { CurrentTargetObjectId = current }
+            }
+            : frame;
 
         var priorityTargetsChanged = priorityFingerprint != _lastPriorityTargetsFingerprint;
         _lastPriorityTargetsFingerprint = priorityFingerprint;
@@ -334,9 +406,11 @@ internal sealed class TargetSelectorService(
 
         if (waitingForDuty && !SmartTargetContext.IsFieldTreasureHuntArea(frame))
         {
+            _virtualAttackTarget = null;
             _nextEvaluationAtMs = now;
             _aoeDecision = default;
             _aoeHostileCount = 0;
+            _lastScene = null;
             return false;
         }
 
@@ -348,7 +422,7 @@ internal sealed class TargetSelectorService(
         var strategy = (settings.Enabled, settings.PrioritizeAttackMarkers, settings.Priority,
             frame.Encounter.ActiveFateId, inDeepDungeon, allowUnengaged, waitingForDuty,
             _timelineAutoTargetSuspended, _externalAutoTargetSuspended, _timelinePriorityOverride,
-            _timelineSwitchPolicy, _timelineSwitchMaxRangeYalms);
+            _timelineSwitchPolicy, _timelineSwitchMaxRangeYalms, settings.AttackEnemiesWhileTargetingAlly);
         if (provider != _aoeProvider || strategy != _strategy)
         {
             _aoeProvider = provider;
@@ -366,23 +440,31 @@ internal sealed class TargetSelectorService(
         }
 
         var keepCurrentHardTarget = settings.KeepCurrentTarget && current is > 0;
-        if (keepCurrentHardTarget && !canScoreAoe && !hasActiveRequestedTarget)
-            return false;
-
-        // 脱战且视野内没有任何敌对实体时，跳过全量 512 状态与 256 实体的排除扫描。
-        var inCombat = (frame.Encounter.InCombat ?? frame.Player.InCombat) == true;
+        var inCombat = (evalFrame.Encounter.InCombat ?? evalFrame.Player.InCombat) == true;
+        // Neutral duty targets may be protected even before combat starts; refresh before KeepCurrentTarget early return
+        // so IsDamageExcluded stays current for secondary DoT / AoE filtering even when auto-switching is held.
         var exclusionsChanged = false;
-        if (inCombat || HasHostileEntity(frame.Entities.Span))
+        _nextBlockedTargets.Clear();
+        if (inCombat || HasHostileOrInvincibleEntity(frame.Entities.Span))
         {
             // 排除目标变化后立即重评硬目标和上一发 AoE 的覆盖范围。
             exclusionsChanged = RefreshExcludedTargets(frame, settings);
         }
-        else if (_excludedTargets.Count > 0 || _preferredTargets.Count > 0)
+        else if (_excludedTargets.Count > 0 || _preferredTargets.Count > 0 || _damageExcludedTargets.Count > 0)
         {
             _excludedTargets.Clear();
+            _damageExcludedTargets.Clear();
             _preferredTargets.Clear();
             exclusionsChanged = true;
         }
+
+        var lockedTargetReplacementRule = keepCurrentHardTarget && settings.Enabled && inCombat
+            && now >= _preserveCurrentUntilMs && !_timelineAutoTargetSuspended && !_externalAutoTargetSuspended
+            && activePrioritySource?.ForbidAllTargets != true
+            && mechanicsHints is not { IsMechanicsSolverActive: true, ForbidAllTargets: true }
+            ? _ranker.GetLockedTargetReplacementRule(in evalFrame) : null;
+        if (keepCurrentHardTarget && lockedTargetReplacementRule is null && !canScoreAoe && !hasActiveRequestedTarget)
+            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
         var blockedChanged = RefreshBlockedTargets(frame, now);
         var directionalParries = activePrioritySource is not null ? activePrioritySource.DirectionalParries : default;
         var parriedChanged = RefreshParriedTargets(in frame, directionalParries);
@@ -392,16 +474,25 @@ internal sealed class TargetSelectorService(
             || (activePrioritySource?.ForbiddenDirectionsActive ?? false);
         var currentId = current ?? 0UL;
         var (_, currentInvalidOrUndamageable, currentParryBlocked) =
-            InspectCurrentTarget(in frame, current, directionalParries);
+            InspectCurrentTarget(in evalFrame, current, directionalParries);
+        var requestedEntity = default(EntitySnapshot);
+        var eligibleRequest = hasActiveRequestedTarget && settings.Enabled
+            && TargetSelection.TryFindEntity(evalFrame, _timelineRequestedTargetId, out requestedEntity)
+            && IsEligibleTarget(in evalFrame, in requestedEntity)
+            && !_parriedTargets.Contains(requestedEntity.ObjectId)
+            && IsWithinRange(in evalFrame, in requestedEntity, RequestedTargetMaxRangeYalms);
+        // 立即解除失效的目标锁定，请求过期前仍可重试。
+        if (settings.Enabled && hasActiveRequestedTarget && current == _timelineRequestedTargetId && !eligibleRequest)
+            currentInvalidOrUndamageable = true;
         var currentUrgentSwitch = !settings.KeepCurrentTarget && (currentInvalidOrUndamageable || currentParryBlocked);
         var currentAliveAndEligible = current is > 0
             && !currentInvalidOrUndamageable
             && !currentParryBlocked
-            && IsCurrentTargetAliveAndEligible(in frame, currentId, 0f);
+            && IsCurrentTargetAliveAndEligible(in evalFrame, currentId, 0f);
         if (_manualSelectedTargetId != 0UL && (_manualSelectedTargetId != currentId || !currentAliveAndEligible))
             _manualSelectedTargetId = 0UL;
         var deferSwitchForCast = switchPolicy is TimelineTargetSwitchPolicy.WaitCastEnd or TimelineTargetSwitchPolicy.LazyTurret
-            && frame.Player.IsCasting == true
+            && evalFrame.Player.IsCasting == true
             && currentAliveAndEligible;
         var gazeDefer = switchPolicy is TimelineTargetSwitchPolicy.WaitCastEnd or TimelineTargetSwitchPolicy.LazyTurret
             && gazeActive
@@ -417,8 +508,8 @@ internal sealed class TargetSelectorService(
         //        新刷入目标或当前目标不可伤时打破 1200ms 手动锁定；
         // <=0 软建议，严格遵守软策略与 LazyTurret。
         var blockRankerSwitch = false;
-        if (!prioritySpecs.IsEmpty
-            && TryResolveBestPriorityTarget(in frame, prioritySpecs, directionalParries, out var prioritySpec, out var priorityEntity))
+        if (lockedTargetReplacementRule is null && !prioritySpecs.IsEmpty
+            && TryResolveBestPriorityTarget(in evalFrame, prioritySpecs, directionalParries, out var prioritySpec, out var priorityEntity))
         {
             var priority = prioritySpec.Priority;
             var onPriorityTarget = current == priorityEntity.ObjectId;
@@ -433,21 +524,25 @@ internal sealed class TargetSelectorService(
                 {
                     blockRankerSwitch = true;
                     if (!canScoreAoe)
-                        return false;
+                        return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                 }
                 else if (gazeActive && currentAliveAndEligible
-                    && (frame.WorldHints.MaxCastTimeMs != 0 || !frame.HoldCasts))
+                    && (evalFrame.WorldHints.MaxCastTimeMs != 0 || !evalFrame.HoldCasts))
                 {
                     _nextEvaluationAtMs = now;
                     blockRankerSwitch = true;
                     if (!canScoreAoe)
-                        return false;
+                        return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                 }
                 else if (keepCurrentHardTarget)
                 {
                     blockRankerSwitch = true;
                     if (!canScoreAoe)
-                        return false;
+                        return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
+                }
+                else if (useVirtualTarget)
+                {
+                    return TryCommitVirtualTarget(in priorityEntity, current, now, "virtual_mechanics_priority", out selectedObjectId);
                 }
                 else if (TryCommitPriorityTarget(in priorityEntity, current, now, priority, out selectedObjectId))
                 {
@@ -467,30 +562,32 @@ internal sealed class TargetSelectorService(
                     {
                         blockRankerSwitch = true;
                         if (!canScoreAoe)
-                            return false;
+                            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                     }
-                    else if (deferSwitchForCast || (priority >= 100 && frame.Player.IsCasting == true && currentAliveAndEligible))
+                    else if (deferSwitchForCast || (priority >= 100 && evalFrame.Player.IsCasting == true && currentAliveAndEligible))
                     {
                         _nextEvaluationAtMs = now;
                         blockRankerSwitch = true;
                         if (!canScoreAoe)
-                            return false;
+                            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                     }
                     else if (gazeDefer)
                     {
                         _nextEvaluationAtMs = now;
                         blockRankerSwitch = true;
                         if (!canScoreAoe)
-                            return false;
+                            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                     }
                     else if (keepCurrentHardTarget)
                     {
                         blockRankerSwitch = true;
                         if (!canScoreAoe)
-                            return false;
+                            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                     }
                     else if (manualHoldAllowsPriority)
                     {
+                        if (useVirtualTarget)
+                            return TryCommitVirtualTarget(in priorityEntity, current, now, "virtual_mechanics_priority", out selectedObjectId);
                         if (TryCommitPriorityTarget(in priorityEntity, current, now, priority, out selectedObjectId))
                             return true;
                         blockRankerSwitch = true;
@@ -508,27 +605,29 @@ internal sealed class TargetSelectorService(
                 {
                     blockRankerSwitch = true;
                     if (!canScoreAoe)
-                        return false;
+                        return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                 }
                 else if (deferNormalSwitch)
                 {
                     _nextEvaluationAtMs = now;
                     blockRankerSwitch = true;
                     if (!canScoreAoe)
-                        return false;
+                        return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                 }
                 else if (keepCurrentHardTarget)
                 {
                     blockRankerSwitch = true;
                     if (!canScoreAoe)
-                        return false;
+                        return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
                 }
                 else if (manualHoldAllowsPriority
-                    && IsWithinRange(in frame, in priorityEntity, effectiveMaxRange)
+                    && IsWithinRange(in evalFrame, in priorityEntity, effectiveMaxRange)
                     && !(switchPolicy == TimelineTargetSwitchPolicy.LazyTurret
                         && currentAliveAndEligible
-                        && IsCurrentTargetAliveAndEligible(in frame, currentId, effectiveMaxRange)))
+                        && IsCurrentTargetAliveAndEligible(in evalFrame, currentId, effectiveMaxRange)))
                 {
+                    if (useVirtualTarget)
+                        return TryCommitVirtualTarget(in priorityEntity, current, now, "virtual_mechanics_priority", out selectedObjectId);
                     if (TryCommitPriorityTarget(in priorityEntity, current, now, priority, out selectedObjectId))
                         return true;
                 }
@@ -536,25 +635,29 @@ internal sealed class TargetSelectorService(
         }
 
         // 时间轴显式目标仲裁槽：尊重无敌/不可选/视线阻挡/手动宽限期，独立于自动选敌暂缓生效。
-        if (!blockRankerSwitch && hasActiveRequestedTarget && settings.Enabled && now >= _preserveCurrentUntilMs)
+        if (lockedTargetReplacementRule is null && !blockRankerSwitch && eligibleRequest && now >= _preserveCurrentUntilMs)
         {
             if (current == _timelineRequestedTargetId)
             {
                 if (!canScoreAoe)
-                    return false;
+                    return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
             }
             else if (deferNormalSwitch)
             {
                 _nextEvaluationAtMs = now;
                 if (!canScoreAoe)
-                    return false;
+                    return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
             }
             else if (keepCurrentHardTarget)
             {
                 if (!canScoreAoe)
-                    return false;
+                    return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
             }
-            else if (TryApplyTimelineRequestedTarget(in frame, current, now, out selectedObjectId))
+            else if (useVirtualTarget)
+            {
+                return TryCommitVirtualTarget(in requestedEntity, current, now, "virtual_timeline_request", out selectedObjectId);
+            }
+            else if (TryCommitTimelineRequestedTarget(in requestedEntity, current, now, out selectedObjectId))
             {
                 return true;
             }
@@ -562,17 +665,18 @@ internal sealed class TargetSelectorService(
 
         var currentBlocked = !settings.KeepCurrentTarget && current is > 0 && _blockedTargets.Contains(currentId);
         var aoeTargetBlocked = _aoeDecision.IsValid && _blockedTargets.Contains(_aoeDecision.ObjectId);
+        var trackedTarget = useVirtualTarget ? _virtualAttackTarget : _automaticTarget;
         var automaticTargetDisengaged = inDeepDungeon && !settings.KeepCurrentTarget
-            && _automaticTarget is { } tracked && tracked.ObjectId == current
-            && !CanKeepDeepDungeonTarget(frame, tracked.ObjectId, allowUnengaged);
-        var liveHostileCount = canScoreAoe ? CountLiveHostileEntities(frame.Entities.Span) : 0;
+            && trackedTarget is { } tracked && tracked.ObjectId == current
+            && !CanKeepDeepDungeonTarget(evalFrame, tracked.ObjectId, allowUnengaged);
+        var liveHostileCount = canScoreAoe ? CountLiveHostileEntities(evalFrame.Entities.Span) : 0;
         var aoeDecisionStale = _aoeDecision.IsValid
             && (liveHostileCount < _aoeHostileCount
                 || liveHostileCount <= 1
-                || !IsCachedAoeActionReady(frame, _aoeDecision.ActionKey));
-        var exclusiveTargetId = settings.Enabled ? _ranker.GetExclusiveTarget(frame) : null;
+                || !IsCachedAoeActionReady(evalFrame, _aoeDecision.ActionKey));
+        var exclusiveTargetId = settings.Enabled ? _ranker.GetExclusiveTarget(evalFrame) : null;
         var exclusiveTargetReady = exclusiveTargetId is { } reqId
-            && TargetSelection.TryFindEntity(frame, reqId, out var reqEntity)
+            && TargetSelection.TryFindEntity(evalFrame, reqId, out var reqEntity)
             && reqEntity.IsDead == false
             && reqEntity.CurrentHp is not (0 or 1)
             && reqEntity.IsTargetable == true;
@@ -592,67 +696,90 @@ internal sealed class TargetSelectorService(
             || aoeDecisionStale;
         if (!bypassThrottle && now < _nextEvaluationAtMs
             && (!_aoeDecision.IsValid
-                || (!inDeepDungeon || IsEngaged(frame, _aoeDecision.ObjectId))
-                    && _ranker.IsAllowedByDuty(frame, _aoeDecision.ObjectId)))
+                || (!inDeepDungeon || IsEngaged(evalFrame, _aoeDecision.ObjectId))
+                    && _ranker.IsAllowedByDuty(evalFrame, _aoeDecision.ObjectId)))
         {
-            if (_aoeDecision.IsValid && TargetSelection.Admit(frame, _aoeDecision.ObjectId) == TargetAdmission.Admitted)
+            if (_aoeDecision.IsValid && TargetSelection.Admit(evalFrame, _aoeDecision.ObjectId) == TargetAdmission.Admitted)
                 aoeDecision = _aoeDecision;
-            return false;
+            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
         }
 
         _nextEvaluationAtMs = now + EvaluationIntervalMs;
         _aoeDecision = default;
         _aoeHostileCount = 0;
-        var context = SmartTargetContext.Resolve(frame);
+        var context = SmartTargetContext.Resolve(evalFrame);
+        _lastScene = context.Scene;
         var timelineTargets = (_explicitTimelineSchedule ?? timeline?.Current)?.Targets;
         var priorityOverride = MapTimelinePriority(_timelinePriorityOverride);
         // 手动点选保留仅压制同级常规目标切换，当前目标已死/无敌/1HP/不可伤/被定向格挡时不阻塞强制切火。
         var preserveManualTarget = now < _preserveCurrentUntilMs && !currentUrgentSwitch;
-        var hasNewTimelineFocus = HasNewTimelineFocusSinceManual(timelineTargets, frame.Encounter.CombatElapsedMs);
+        var hasNewTimelineFocus = HasNewTimelineFocusSinceManual(timelineTargets, evalFrame.Encounter.CombatElapsedMs);
         var suppressTimelineFocusOverride = _manualSelectedTargetId != 0UL
             && _manualSelectedTargetId == currentId
             && currentAliveAndEligible
             && !hasNewTimelineFocus;
-        var ranked = _ranker.Pick(frame, settings, preserveCurrent: preserveManualTarget,
+        var ranked = _ranker.Pick(evalFrame, settings, preserveCurrent: preserveManualTarget,
             out aoeDecision, out var triggeredDutyRule, canScoreAoe ? aoe : null, epoch, _excludedTargets, context, treasureHuntOnly: waitingForDuty,
-            automaticTargetId: _automaticTarget?.ObjectId,
+            automaticTargetId: trackedTarget?.ObjectId,
             timelineTargets: timelineTargets,
             priorityOverride: priorityOverride,
             blockedTargets: _blockedTargets,
             parriedTargets: _parriedTargets.Count > 0 ? _parriedTargets : null,
             preferredTargets: _preferredTargets.Count > 0 ? _preferredTargets : null,
-            suppressTimelineFocusOverride: suppressTimelineFocusOverride);
+            suppressTimelineFocusOverride: suppressTimelineFocusOverride,
+            lockedTargetReplacementRule: lockedTargetReplacementRule);
         _aoeDecision = aoeDecision;
         _aoeHostileCount = aoeDecision.IsValid ? liveHostileCount : 0;
         if (!settings.Enabled || _timelineAutoTargetSuspended || _externalAutoTargetSuspended)
-            return false;
+            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
         if (blockRankerSwitch)
-            return false;
-        if (hasActiveRequestedTarget && current == _timelineRequestedTargetId)
-            return false;
+            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
+        if (lockedTargetReplacementRule is null && eligibleRequest && current == _timelineRequestedTargetId)
+            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
 
         if (deferNormalSwitch)
         {
             _nextEvaluationAtMs = now;
-            return false;
+            return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
         }
 
         if (ranked is not { } candidate)
         {
             // 没有替代目标时，只释放选择器自己留下的已被排除或超出活动范围的目标。
-            if (settings.KeepCurrentTarget || _automaticTarget is not { } automatic || automatic.ObjectId != current)
-                return false;
+            if (settings.KeepCurrentTarget || trackedTarget is not { } automatic || automatic.ObjectId != current)
+                return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
 
             var excluded = automaticTargetDisengaged || _excludedTargets.Contains(automatic.ObjectId)
-                || _ranker.GetExclusiveTarget(frame) is { } required && required != automatic.ObjectId
-                || context.Scene == SmartTargetScene.Field && frame.EnemyList.IsAvailable && !frame.EnemyList.Contains(automatic.ObjectId)
-                    && (!TargetSelection.TryFindEntity(frame, automatic.ObjectId, out var fieldTarget)
-                        || !SmartTargetContext.CanSelectUnlistedFieldTarget(frame, fieldTarget))
+                || _ranker.GetExclusiveTarget(evalFrame) is { } required && required != automatic.ObjectId
+                || context.Scene == SmartTargetScene.Field && evalFrame.EnemyList.IsAvailable && !evalFrame.EnemyList.Contains(automatic.ObjectId)
+                    && (!TargetSelection.TryFindEntity(evalFrame, automatic.ObjectId, out var fieldTarget)
+                        || !SmartTargetContext.CanSelectUnlistedFieldTarget(evalFrame, fieldTarget))
                 || (context.Scene is SmartTargetScene.Fate or SmartTargetScene.Hunt
-                    && TargetSelection.TryFindEntity(frame, automatic.ObjectId, out var entity)
-                    && !SmartTargetContext.IsFieldTreasureHuntEnemy(frame, entity)
-                    && !context.Allows(frame, entity));
-            if (!excluded || !targets.TryClearTarget(automatic.ObjectId, automatic.DataId))
+                    && TargetSelection.TryFindEntity(evalFrame, automatic.ObjectId, out var entity)
+                    && !SmartTargetContext.IsFieldTreasureHuntEnemy(evalFrame, entity)
+                    && !context.Allows(evalFrame, entity));
+            if (!excluded)
+                return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
+
+            if (useVirtualTarget)
+            {
+                _virtualAttackTarget = null;
+                _lastSelectionIsVirtualTarget = false;
+                if (CombatLog.IsActive)
+                {
+                    CombatLog.Info(
+                        CombatLogCategory.Target,
+                        "target.switch",
+                        nameof(TargetSelectorService),
+                        null,
+                        CombatLog.Field("kind", "virtual_clear"),
+                        CombatLog.Field("previousId", automatic.ObjectId),
+                        CombatLog.Field("selectedId", 0UL));
+                }
+                return false;
+            }
+
+            if (!targets.TryClearTarget(automatic.ObjectId, automatic.DataId))
                 return false;
 
             RecordProgrammaticTargetChange(current, nextTarget: null, now);
@@ -675,10 +802,17 @@ internal sealed class TargetSelectorService(
             && candidate.ObjectId != lazyCurrentId
             && !currentUrgentSwitch)
         {
-            var isExclusiveSwitch = _ranker.GetExclusiveTarget(frame) is { } exclusiveId
+            var isExclusiveSwitch = _ranker.GetExclusiveTarget(evalFrame) is { } exclusiveId
                 && exclusiveId == candidate.ObjectId;
-            if (!isExclusiveSwitch && IsCurrentTargetAliveAndEligible(in frame, lazyCurrentId, effectiveMaxRange))
-                return false;
+            if (!isExclusiveSwitch && IsCurrentTargetAliveAndEligible(in evalFrame, lazyCurrentId, effectiveMaxRange))
+                return useVirtualTarget && ReturnVirtualTarget(in evalFrame, out selectedObjectId);
+        }
+
+        if (useVirtualTarget)
+        {
+            _lastSwitchTriggeredByDutyRule = triggeredDutyRule is not null;
+            _lastSwitchDutyRuleNameKey = triggeredDutyRule?.Info?.NameKey;
+            return TryCommitVirtualTarget(in candidate, current, now, "virtual_select", out selectedObjectId);
         }
 
         // 副本规则或客户端的攻击判定允许部分战斗 NPC 绕过敌对标志。
@@ -711,22 +845,84 @@ internal sealed class TargetSelectorService(
         return true;
     }
 
-    private bool TryApplyTimelineRequestedTarget(in CombatFrame frame, ulong? current, long now, out ulong selectedObjectId)
+    private bool IsAllyHardTarget(in CombatFrame frame, ulong objectId)
+    {
+        if (objectId == 0)
+            return false;
+        if (objectId == frame.Player.ObjectId)
+            return true;
+        if (!TargetSelection.TryFindEntity(frame, objectId, out var entity))
+            return IsPartyMember(in frame, objectId);
+        if (entity.Category is not (CombatEntityCategory.PartyMember or CombatEntityCategory.Friendly))
+            return false;
+        if (entity.IsHostile == true)
+            return false;
+        if (_ranker.IsMechanicTargetEntity(in frame, in entity))
+            return false;
+        // 无敌对标志但客户端判定可攻击的战斗 NPC 属于机制/敌对目标，不按友方硬目标保留。
+        if (entity.IsPlayerCharacter != true
+            && entity.BattleNpcNameId is not null
+            && entity.IsDead == false && entity.CurrentHp is > 1 && entity.IsTargetable == true
+            && targets.CanAttackUnflaggedBattleNpc(objectId, entity.DataId))
+            return false;
+        return true;
+    }
+
+    private bool IsVirtualTargetRetainable(in CombatFrame frame, (ulong ObjectId, uint DataId) virtualTarget)
+    {
+        if (!TargetSelection.TryFindEntity(frame, virtualTarget.ObjectId, out var entity))
+            return false;
+        if (entity.DataId != virtualTarget.DataId)
+            return false;
+        if (entity.IsDead != false || entity.CurrentHp == 0 || entity.IsTargetable != true)
+            return false;
+        return IsWithinRange(in frame, in entity, SelectionRangeYalms);
+    }
+
+    private bool ReturnVirtualTarget(in CombatFrame evalFrame, out ulong selectedObjectId)
+    {
+        if (_virtualAttackTarget is { } active && IsVirtualTargetRetainable(in evalFrame, active))
+        {
+            _lastSelectionIsVirtualTarget = true;
+            selectedObjectId = active.ObjectId;
+            return true;
+        }
+        _virtualAttackTarget = null;
+        _lastSelectionIsVirtualTarget = false;
+        selectedObjectId = 0;
+        return false;
+    }
+
+    private bool TryCommitVirtualTarget(
+        in EntitySnapshot entity,
+        ulong? previousVirtualId,
+        long now,
+        string logKind,
+        out ulong selectedObjectId)
+    {
+        _virtualAttackTarget = (entity.ObjectId, entity.DataId);
+        _preserveCurrentUntilMs = now;
+        ClearManualHoldPrioritySnapshot();
+        _lastSelectionIsVirtualTarget = true;
+        selectedObjectId = entity.ObjectId;
+        if (previousVirtualId != entity.ObjectId && CombatLog.IsActive)
+        {
+            CombatLog.Info(
+                CombatLogCategory.Target,
+                "target.switch",
+                nameof(TargetSelectorService),
+                null,
+                CombatLog.Field("kind", logKind),
+                CombatLog.Field("previousId", previousVirtualId ?? 0UL),
+                CombatLog.Field("selectedId", entity.ObjectId),
+                CombatLog.Field("dataId", entity.DataId));
+        }
+        return true;
+    }
+
+    private bool TryCommitTimelineRequestedTarget(in EntitySnapshot entity, ulong? current, long now, out ulong selectedObjectId)
     {
         selectedObjectId = 0;
-        var requestedId = _timelineRequestedTargetId;
-        if (requestedId == 0 || requestedId == frame.Player.ObjectId)
-            return false;
-        if (!TargetSelection.TryFindEntity(frame, requestedId, out var entity))
-            return false;
-        if (entity.IsDead != false || entity.CurrentHp == 0 || entity.CurrentHp == 1 || entity.IsTargetable != true)
-            return false;
-        if (_excludedTargets.Contains(requestedId) || _blockedTargets.Contains(requestedId))
-            return false;
-        if (FrameQuery.HitboxDistanceYalms(frame.Player, entity) is not { } distance
-            || !float.IsFinite(distance) || distance > RequestedTargetMaxRangeYalms)
-            return false;
-
         var selected = entity is { Category: CombatEntityCategory.Hostile, IsHostile: true }
             ? targets.TrySetHostileTarget(entity.ObjectId, entity.DataId, current)
             : targets.TrySetMechanicTarget(entity.ObjectId, entity.DataId, current);
@@ -927,10 +1123,11 @@ internal sealed class TargetSelectorService(
     }
 
     private bool IsEligiblePriorityEnemy(in CombatFrame frame, in EntitySnapshot entity)
+        => entity is { Category: CombatEntityCategory.Hostile, IsHostile: true } && IsEligibleTarget(in frame, in entity);
+
+    private bool IsEligibleTarget(in CombatFrame frame, in EntitySnapshot entity)
     {
         if (entity.ObjectId == 0 || entity.ObjectId == frame.Player.ObjectId)
-            return false;
-        if (entity.Category != CombatEntityCategory.Hostile || entity.IsHostile != true)
             return false;
         if (entity.IsDead != false || entity.CurrentHp == 0 || entity.CurrentHp == 1 || entity.IsTargetable != true)
             return false;
@@ -1069,29 +1266,48 @@ internal sealed class TargetSelectorService(
         return count;
     }
 
-    private static bool HasHostileEntity(ReadOnlySpan<EntitySnapshot> entities)
+    private static bool HasHostileOrInvincibleEntity(ReadOnlySpan<EntitySnapshot> entities)
     {
         for (var i = 0; i < entities.Length; i++)
         {
             ref readonly var entity = ref entities[i];
-            if (entity.Category == CombatEntityCategory.Hostile || entity.IsHostile == true)
+            if (entity.Category == CombatEntityCategory.Hostile || entity.IsHostile == true || entity.IsInvincible)
                 return true;
         }
         return false;
     }
 
+    public bool IsDamageExcluded(in CombatFrame frame, in EntitySnapshot entity)
+    {
+        var id = entity.ObjectId;
+        if (id == 0UL || id == frame.Player.ObjectId || entity.IsInvincible || entity.IsHostile != true)
+            return false;
+        if (_damageExcludedTargets.Contains(id))
+            return true;
+        return !_ranker.IsAllowedByDuty(in frame, id);
+    }
+
     private bool RefreshExcludedTargets(in CombatFrame frame, TargetSelectorSettings settings)
     {
         _nextExcludedTargets.Clear();
+        _nextDamageExcludedTargets.Clear();
         _nextPreferredTargets.Clear();
-        if (_invincibleStatus?.Invoke() is { } statusIds)
-            foreach (ref readonly var status in frame.Statuses.Span)
-                if (statusIds.Contains(status.StatusId))
-                    _nextExcludedTargets.Add(status.TargetObjectId);
         foreach (ref readonly var entity in frame.Entities.Span)
-            if (entity.CurrentHp == 1 || settings.ExcludeIgnoreMarkedTargets && entity.HasIgnoreMarker
-                || settings.ExcludeTrainingDummies && entity.IsDummy == true)
+        {
+            // Temporary blocks allow a switch, but never clear the target on their own.
+            if (entity.IsInvincible)
+                _nextBlockedTargets.Add(entity.ObjectId);
+            if (entity.CurrentHp == 1)
+            {
                 _nextExcludedTargets.Add(entity.ObjectId);
+                _nextDamageExcludedTargets.Add(entity.ObjectId);
+            }
+            else if (settings.ExcludeIgnoreMarkedTargets && entity.HasIgnoreMarker
+                || settings.ExcludeTrainingDummies && entity.IsDummy == true)
+            {
+                _nextExcludedTargets.Add(entity.ObjectId);
+            }
+        }
         if (_statusDamageGate is not null)
         {
             _statusGateBypassBuffer.Clear();
@@ -1104,6 +1320,7 @@ internal sealed class TargetSelectorService(
                     continue;
                 }
                 _nextExcludedTargets.Add(candidateId);
+                _nextDamageExcludedTargets.Add(candidateId);
             }
         }
         if (mechanicsHints is { IsMechanicsSolverActive: true })
@@ -1125,6 +1342,9 @@ internal sealed class TargetSelectorService(
         if (excludedChanged)
             (_excludedTargets, _nextExcludedTargets) = (_nextExcludedTargets, _excludedTargets);
 
+        if (!_damageExcludedTargets.SetEquals(_nextDamageExcludedTargets))
+            (_damageExcludedTargets, _nextDamageExcludedTargets) = (_nextDamageExcludedTargets, _damageExcludedTargets);
+
         var preferredChanged = !_preferredTargets.SetEquals(_nextPreferredTargets);
         if (preferredChanged)
             (_preferredTargets, _nextPreferredTargets) = (_nextPreferredTargets, _preferredTargets);
@@ -1144,7 +1364,10 @@ internal sealed class TargetSelectorService(
             {
                 ref readonly var entity = ref entities[i];
                 if (entity.Category == CombatEntityCategory.Hostile || entity.IsHostile == true)
+                {
                     _nextExcludedTargets.Add(entity.ObjectId);
+                    _nextDamageExcludedTargets.Add(entity.ObjectId);
+                }
             }
             return;
         }
@@ -1155,6 +1378,7 @@ internal sealed class TargetSelectorService(
             if (spec.EntityId != 0UL)
             {
                 _nextExcludedTargets.Add(spec.EntityId);
+                _nextDamageExcludedTargets.Add(spec.EntityId);
             }
             else if (spec.DataId != 0u)
             {
@@ -1162,7 +1386,10 @@ internal sealed class TargetSelectorService(
                 {
                     ref readonly var entity = ref entities[i];
                     if (entity.DataId == spec.DataId)
+                    {
                         _nextExcludedTargets.Add(entity.ObjectId);
+                        _nextDamageExcludedTargets.Add(entity.ObjectId);
+                    }
                 }
             }
         }
@@ -1396,7 +1623,6 @@ internal sealed class TargetSelectorService(
 
     private bool RefreshBlockedTargets(in CombatFrame frame, long now)
     {
-        _nextBlockedTargets.Clear();
         foreach (ref readonly var entry in frame.BlockedTargets.Span)
             if (entry.ExpiresAtMs > now)
                 _nextBlockedTargets.Add(entry.ObjectId);

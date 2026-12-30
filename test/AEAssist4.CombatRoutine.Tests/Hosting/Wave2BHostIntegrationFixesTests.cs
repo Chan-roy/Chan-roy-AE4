@@ -21,7 +21,7 @@ namespace AEAssist4.CombatRoutine.Tests.Hosting;
 
 /// <summary>
 /// Wave 2B-1 宿主跨模块接线回归测试：覆盖 DutyFlow 宿主反馈与生命周期、CombatRoutine 停手预测/异常隔离/外部抑制、
-/// TimelineFaceAway 经统一运动仲裁收口与去 BMR 误绑、StopFlush 临界帧防断条、CastHold 饥饿破锁及 MockMemApiMovement 停步惯性。
+/// TimelineFaceAway 经统一运动仲裁收口、StopFlush 临界帧防断条、CastHold 饥饿破锁及 MockMemApiMovement 停步惯性。
 /// </summary>
 public sealed class Wave2BHostIntegrationFixesTests : IDisposable
 {
@@ -280,6 +280,9 @@ public sealed class Wave2BHostIntegrationFixesTests : IDisposable
         var world = new SimulatedCombatWorld();
         var provider = BuildProvider(world, out var config);
         var plan = config.DutyFlow.GetActiveRunPlan();
+        // 满级角色指定副本，确保进入战备修理流程。
+        plan.SelectionMode = DutySelectionMode.SpecificDuty;
+        plan.TargetTerritoryId = Territory;
         plan.RepairMode = DutyRepairMode.NpcRepair;
         plan.RepairThresholdPercent = 50;
         plan.NpcRepairSearchRangeYalms = 30f;
@@ -295,6 +298,8 @@ public sealed class Wave2BHostIntegrationFixesTests : IDisposable
         // 装备损坏且 OnPaid 不修复（模拟金币不足）→ NPC 修理打开窗口并确认后耐久仍未改善 → DutyCycleOrchestrator 转入 Error。
         control.Durability = new EquipmentDurabilitySummary(10, 10, 1, HasBrokenItem: true);
         repair.RepairNpcDataIds.Add(1001234u);
+        var costConfirmed = false;
+        repair.OnPaid = () => costConfirmed = true;
 
         world.SetHeader(OutsideTerritory, 1);
         world.SetPlayer(world.Player with { PositionYalms = Vector3.Zero, Level = 100 });
@@ -308,6 +313,7 @@ public sealed class Wave2BHostIntegrationFixesTests : IDisposable
             StepAll(provider, world, routine, duty, movement, advanceMs: 500);
 
         Assert.Equal(DutyCycleState.Error, duty.CycleState);
+        Assert.True(costConfirmed);
         Assert.False(config.DutyFlow.Enabled);
 
         if (repair.IsWindowOpen)
@@ -426,13 +432,11 @@ public sealed class Wave2BHostIntegrationFixesTests : IDisposable
     }
 
     [Fact]
-    public void TimelineFaceAwayRoutesThroughMovementArbiterSuppressesFacingWithoutBmrAndRespectsPriorities()
+    public void TimelineFaceAwayRoutesThroughMovementArbiterSuppressesFacingAndRespectsPriorities()
     {
         var world = new SimulatedCombatWorld();
         var provider = BuildProvider(world, out var config);
-        // 关闭 BMR、关闭 DutyFlow、关闭 Mechanics 自动移动：验证 FaceAway 仍可独立通过仲裁器生效且拦截面向技能。
         config.CombatRoutine.IsEnabled = true;
-        config.CombatRoutine.BossModIntegrationEnabled = false;
         config.DutyFlow.Enabled = false;
         config.Mechanics.Enabled = false;
         config.Mechanics.ControlMovement = false;
@@ -458,7 +462,7 @@ public sealed class Wave2BHostIntegrationFixesTests : IDisposable
         var faceAway = Assert.IsAssignableFrom<IFaceAwayControl>(routine);
         Assert.True(faceAway.FaceAway(1500));
 
-        // 1. P5 执行后：FaceAway 不绕过仲裁器直写朝向；但面向目标技能在关闭 BMR 时仍被 SuppressTargetFacingActions 拦截！
+        // 1. P5 执行后：FaceAway 不绕过仲裁器直写朝向；面向目标技能仍被 SuppressTargetFacingActions 拦截。
         StepCombatFrame(provider, world, routine, advanceMs: 50);
         Assert.Equal(0f, world.Player.FacingRadians, 3);
         Assert.Empty(routine.Snapshot.Attempts);
@@ -632,11 +636,13 @@ public sealed class Wave2BHostIntegrationFixesTests : IDisposable
         // 1. 当前已在读条时：绝不强行打断正在进行的读条（ForceCancelCast == false）。
         var castRes = world.TryUseAction(HardcastSpellId, NativeActionKind.Action, ResolvedActionTarget.ForObjectId(BossObjectId));
         Assert.True(castRes.Succeeded);
+        // 先让读条接近完成，再从本次起步观察开始计 800ms 上限：同一次起步只建立一次，不得刷新。
+        world.Advance(1_500);
         StepCombatFrame(provider, world, routine, advanceMs: 50);
         Assert.Equal(HardcastSpellId, world.CastingActionId);
 
-        // 2. 当前读条完成后：P5 暂缓新硬读条，留出起跑窗打破活锁。
-        world.Advance(2100);
+        // 2. 当前读条完成后（仍在同一次 800ms 起步机会内）：P5 暂缓新硬读条，留出起跑窗打破活锁。
+        world.Advance(600);
         Assert.Equal(0u, world.CastingActionId);
         StepCombatFrame(provider, world, routine, advanceMs: 50);
         Assert.Empty(routine.Snapshot.Attempts);
@@ -978,5 +984,43 @@ public sealed class Wave2BHostIntegrationFixesTests : IDisposable
         public bool IsPositionSafe(in CombatFrame frame, Vector3 destination) => true;
         public bool IsDashSafe(in CombatFrame frame, Vector3 from, Vector3 to) => true;
         public void Reset() { }
+    }
+
+    [Fact]
+    public void HostDutyFlowPortTryInteract_DisablesNativeLineOfSightCheck()
+    {
+        var interaction = new RecordingWorldInteractionStub();
+        var world = new SimulatedCombatWorld();
+        var port = new HostDutyFlowPort(
+            interaction,
+            new MockMemApiDutyControl(world),
+            new StickyEventDialogStub(),
+            new MockMemApiReturn());
+
+        var result = port.TryInteract(1073770437UL, 2009760u, DutyInteractableKind.Generic);
+
+        Assert.True(result.IsSucceeded);
+        Assert.Equal(1073770437UL, interaction.LastEntityId);
+        Assert.Equal(false, interaction.LastCheckLineOfSight);
+    }
+
+    private sealed class RecordingWorldInteractionStub : IMemApiWorldInteraction
+    {
+        public ulong LastEntityId { get; private set; }
+        public bool? LastCheckLineOfSight { get; private set; }
+
+        public int CopyInteractables(Span<WorldInteractableSnapshot> destination, float maxDistanceYalms = 60f) => 0;
+        public bool TryGetInteractable(ulong entityId, out WorldInteractableSnapshot interactable)
+        {
+            interactable = default;
+            return false;
+        }
+
+        public bool TryInteract(ulong entityId, bool checkLineOfSight = true)
+        {
+            LastEntityId = entityId;
+            LastCheckLineOfSight = checkLineOfSight;
+            return true;
+        }
     }
 }

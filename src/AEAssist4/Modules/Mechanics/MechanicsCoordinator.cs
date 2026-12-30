@@ -2,6 +2,7 @@ using System.Numerics;
 using AEAssist4.CombatRoutine;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.Config;
+using AEAssist4.Framework.Log;
 using AEAssist4.Framework.MemApi;
 using AEAssist4.Framework.Modules;
 using AEAssist4.ImGuiEx.Controls;
@@ -24,7 +25,11 @@ public enum MechanicsTakeoverReason : byte
     /// <summary>Un-immunized imminent knockback pre-positioning window.</summary>
     KnockbackPrePosition = 4,
     /// <summary>Gaze or forced-march facing lock active.</summary>
-    FacingLock = 5
+    FacingLock = 5,
+    /// <summary>Calm-frame melee positional micro-steering without active hazards.</summary>
+    PositionalSteer = 6,
+    /// <summary>Non-hazard combat attack-ring walk approach.</summary>
+    CombatApproach = 7
 }
 
 /// <summary>Read-only diagnostic entry for a single combinatorial slot solver stage.</summary>
@@ -61,12 +66,19 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
     private readonly TacticalPlannerRuntime _plannerRuntime;
     private readonly TacticalActuationBridge _actuationBridge;
     private readonly IMobilityLeaseChannel? _mobilityLeaseChannel;
+    private readonly MechanicsPluginConflictGuard? _conflictGuard;
     private readonly bool _ownsPlannerRuntime;
 
     private MobilityLease _mobilityLease;
     private bool _hasManualMobilityLeaseOverride;
+    private Vector2 _freezingPreferredDir;
     private bool _wasActive;
     private bool _wasControllingMovement;
+    private bool _lastRaisePositionUnsafe;
+    private long? _lastRaiseNextAoeInMs;
+    private CombatLogSession? _lastInactiveLogSession;
+    private string? _lastInactiveLogFile;
+    private byte _lastLoggedInactiveSignature;
     private bool _disposed;
 
     /// <summary>构造瘦机制避险协调门面（DI 与直接单元测试共用同一入口，零破坏兼容）。</summary>
@@ -94,11 +106,15 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
         CombatObjectiveBuilder? objectiveBuilder = null,
         TacticalPlannerRuntime? plannerRuntime = null,
         TacticalActuationBridge? actuationBridge = null,
-        IMobilityLeaseChannel? mobilityLeaseChannel = null)
+        IMobilityLeaseChannel? mobilityLeaseChannel = null,
+        IMeleePositionalPlanChannel? positionalPlanChannel = null,
+        ITimelinePositionalGuidanceChannel? positionalGuidance = null,
+        MechanicsPluginConflictGuard? conflictGuard = null)
     {
         _configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
         _encounterHost = encounterHost ?? throw new ArgumentNullException(nameof(encounterHost));
         _mobilityLeaseChannel = mobilityLeaseChannel;
+        _conflictGuard = conflictGuard;
         ArgumentNullException.ThrowIfNull(hazardSensor);
         ArgumentNullException.ThrowIfNull(solveDispatcher);
         ArgumentNullException.ThrowIfNull(hintsChannel);
@@ -113,7 +129,8 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
             patchSampler,
             condition,
             auras,
-            movementArbiter);
+            movementArbiter,
+            conflictGuard: conflictGuard);
 
         _objectiveBuilder = objectiveBuilder ?? new CombatObjectiveBuilder(
             configuration,
@@ -125,7 +142,10 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
             actions,
             auras,
             movementArbiter,
-            timelineSnapshot);
+            timelineSnapshot,
+            services,
+            positionalPlanChannel,
+            positionalGuidance);
 
         _ownsPlannerRuntime = plannerRuntime is null;
         _plannerRuntime = plannerRuntime ?? new TacticalPlannerRuntime(
@@ -179,6 +199,27 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
     /// <summary>最近一帧向战斗调度器提交的主动离散位移预约请求（无预约时为 null）。</summary>
     public MobilityScheduleRequest? LastMobilityRequest => _actuationBridge.LastMobilityRequest;
 
+    /// <summary>最近一次位移归属观测结果（仅匹配落点且安全时允许重锚）。</summary>
+    public DisplacementAttributionOutcome LastDisplacementOutcome => _actuationBridge.LastDisplacementOutcome;
+
+    /// <summary>当前是否允许按实测位置重锚。</summary>
+    public bool LastDisplacementReanchorAllowed => _actuationBridge.LastDisplacementReanchorAllowed;
+
+    /// <summary>允许重锚时使用的实测位置 XZ。</summary>
+    public Vector2 LastDisplacementReanchorPositionXZ => _actuationBridge.LastDisplacementReanchorPositionXZ;
+
+    /// <summary>当前位移归属阶段。</summary>
+    public DisplacementAttributionPhase DisplacementPhase => _actuationBridge.DisplacementPhase;
+
+    /// <summary>是否仍跟踪在途位移预期。</summary>
+    public bool HasDisplacementExpectation => _actuationBridge.HasDisplacementExpectation;
+
+    /// <summary>最近一帧构造的活跃凝视与禁止朝向弧段切片。</summary>
+    public ReadOnlySpan<ForbiddenFacingArc> LastForbiddenArcs => _objectiveBuilder.ForbiddenArcs;
+
+    /// <summary>最近一帧有效方向约束快照（多眼/反向/薄冰/强制移动/显式锁向/格挡/全局禁向）。</summary>
+    public FacingConstraintSnapshot LastFacingGate => _objectiveBuilder.LastFacingGate;
+
     /// <summary>最近一帧求得的有效目标规约。</summary>
     public GoalSpec LastEffectiveGoal => _objectiveBuilder.LastEffectiveGoal;
 
@@ -187,6 +228,15 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
 
     /// <summary>最近一帧构造的全职业连续战斗输出价值场。</summary>
     public CombatValueField LastCombatValueField => _objectiveBuilder.LastCombatValueField;
+
+    /// <summary>最近一帧宿主与机制协同产出的近战身位可行性与真北规划反馈。</summary>
+    public MeleePositionalFeedback LastMeleePositionalFeedback => _objectiveBuilder.LastMeleePositionalFeedback;
+
+    /// <summary>最近一帧近战身位执行协调状态机终态。</summary>
+    public PositionalExecutionState LastPositionalExecutionState => _objectiveBuilder.LastPositionalExecutionState;
+
+    /// <summary>最近一帧本地玩家是否处于移动即打断的引导/定身态（如忍者天地人、武士默想）。</summary>
+    internal bool LastChannelFreezeActive => _objectiveBuilder.LastChannelFreezeActive;
 
     /// <summary>最近一帧映射的可用离散位移能力缓冲。</summary>
     public MobilityOptionBuffer LastMobilityOptions => _objectiveBuilder.LastMobilityOptions;
@@ -211,6 +261,20 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
 
     /// <summary>Latest micro-movement and facing-lock request for <see cref="MovementArbiter"/>.</summary>
     public MicroMovementRequest LatestMicroRequest => _actuationBridge.LatestMicroRequest;
+
+    /// <summary>读取当前帧机制感知的站位危险与必吃 AoE 倒计时（供无移动接管时的复活无敌保护复用）。</summary>
+    internal void ReadRaiseDangerHints(out bool isPositionUnsafe, out long? nextAoeInMs)
+    {
+        if (!_wasActive || _disposed)
+        {
+            isPositionUnsafe = false;
+            nextAoeInMs = null;
+            return;
+        }
+
+        isPositionUnsafe = _lastRaisePositionUnsafe;
+        nextAoeInMs = _lastRaiseNextAoeInMs;
+    }
 
     /// <summary>Whether the last evaluated frame considered the player position safe.</summary>
     public bool LastPlayerThoughtSafe => _plannerRuntime.LastPlayerThoughtSafe;
@@ -270,14 +334,40 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
     public int CopySlotDebugEntries(Span<SlotDebugEntry> destination) => _objectiveBuilder.CopySlotDebugEntries(destination);
 
     /// <inheritdoc />
-    public bool RequiresFullFrameSampling => _configuration.Mechanics.ComputeIsEffectivelyActive();
+    public bool RequiresFullFrameSampling =>
+        _conflictGuard?.EnforceAutoDisableIfBlocked(_configuration) != true
+        && _configuration.Mechanics.ComputeIsEffectivelyActive();
 
     /// <inheritdoc />
-    public bool IsRadarVisible => _configuration.Mechanics.Radar.Enabled && _plannerRuntime.HasRadarSnapshot;
+    public bool IsRadarVisible =>
+        _conflictGuard?.IsBlocked != true
+        && _configuration.Mechanics.Radar.Enabled
+        && _plannerRuntime.HasRadarSnapshot;
 
     /// <inheritdoc />
     public bool Is3DProjectionEnabled =>
-        _configuration.Mechanics.Enabled && _configuration.Mechanics.Radar.ShowWorld3DOverlay && _plannerRuntime.HasRadarSnapshot;
+        _conflictGuard?.IsBlocked != true
+        && _configuration.Mechanics.Enabled
+        && _configuration.Mechanics.Radar.ShowWorld3DOverlay
+        && _plannerRuntime.HasRadarSnapshot;
+
+    /// <summary>当前是否因冲突避险插件而被阻塞。</summary>
+    internal bool IsConflictBlocked => _conflictGuard?.IsBlocked == true;
+
+    /// <summary>当前检测到的冲突避险插件名称（无冲突为空串）。</summary>
+    internal string ConflictingPluginName => _conflictGuard?.ConflictingPluginName ?? string.Empty;
+
+    /// <summary>当检测到冲突插件时立即自动关闭开关、释放控制并清空可视快照。</summary>
+    internal void DeactivateIfConflictBlocked()
+    {
+        if (_conflictGuard?.EnforceAutoDisableIfBlocked(_configuration) != true)
+            return;
+
+        if (_wasActive)
+            DeactivateAndRelease();
+        else
+            _plannerRuntime.ClearVisualSnapshot();
+    }
 
     /// <inheritdoc />
     public RadarOrientationMode OrientationMode => _configuration.Mechanics.Radar.Orientation;
@@ -295,17 +385,33 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
             return;
 
         var settings = _configuration.Mechanics;
-        var active = settings.ComputeIsEffectivelyActive();
-        if (!active || frame.Encounter.IsPvp == true)
+        var isConflictBlocked = _conflictGuard?.EnforceAutoDisableIfBlocked(_configuration) == true;
+        var active = !isConflictBlocked && settings.ComputeIsEffectivelyActive();
+        var isPvp = frame.Encounter.IsPvp == true;
+        if (!active || isPvp)
         {
-            if (_wasActive)
+            var wasActive = _wasActive;
+            if (wasActive)
                 DeactivateAndRelease();
+            else if (isConflictBlocked)
+                _plannerRuntime.ClearVisualSnapshot();
+            MaybeLogInactiveState(in frame, settings, isPvp, isConflictBlocked, wasActive);
             return;
+        }
+
+        if (!_wasActive)
+        {
+            _lastInactiveLogSession = null;
+            _lastInactiveLogFile = null;
+            _lastLoggedInactiveSignature = 0;
         }
 
         var controlMove = settings.Enabled && settings.ControlMovement;
         if (_wasControllingMovement && !controlMove)
+        {
+            _freezingPreferredDir = Vector2.Zero;
             _actuationBridge.HandleControlMovementDisabled();
+        }
         _wasControllingMovement = controlMove;
         _wasActive = true;
 
@@ -313,6 +419,7 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
         var perception = _perception.EnsurePerceivedForFrame(in frame);
         if (perception.DidResetRun)
         {
+            _freezingPreferredDir = Vector2.Zero;
             _objectiveBuilder.Reset();
             _plannerRuntime.ResetTransientAndInvalidateEpoch(resetUnplannedHits: true);
             _actuationBridge.ResetTransient();
@@ -324,8 +431,13 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
 
         if (!perception.IsFrameExecutable)
         {
+            _lastRaisePositionUnsafe = false;
+            _lastRaiseNextAoeInMs = null;
+            _freezingPreferredDir = Vector2.Zero;
+            _perception.SetAntiKnockbackPlanned(false);
             _objectiveBuilder.ClearFrameTransient();
             _plannerRuntime.ResetTransientAndInvalidateEpoch(resetUnplannedHits: false);
+            _plannerRuntime.ClearVisualSnapshot();
             _actuationBridge.ClearForUnavailableFrame(resetActuationCoordinator: false);
             return;
         }
@@ -342,6 +454,7 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
             isCombatStopped,
             _actuationBridge.IsCombatRoutineEnabled(),
             in effectiveLease);
+        _perception.SetAntiKnockbackPlanned(objective.AntiKnockbackPlan == AntiKnockbackPlanMode.PlanAUseAntiKnockback);
 
         // 3. 求解运行时层：合并 FutureHazards 并驱动同步/异步多层求解器。
         var solveOut = _plannerRuntime.Solve(
@@ -349,7 +462,17 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
             _perception,
             in perception,
             _objectiveBuilder,
-            in objective);
+            in objective,
+            controlMovement: controlMove);
+
+        _lastRaisePositionUnsafe = solveOut.PlayerInDangerHint;
+        var activeSink = _perception.Sink;
+        float? earliestAoeSec = null;
+        if (activeSink.NextRaidwideInSec is { } nextRwSec && float.IsFinite(nextRwSec) && nextRwSec >= 0f)
+            earliestAoeSec = nextRwSec;
+        if (activeSink.NextPersonalDamageInSec is { } nextPdSec && float.IsFinite(nextPdSec) && nextPdSec >= 0f)
+            earliestAoeSec = earliestAoeSec is { } curSec ? MathF.Min(curSec, nextPdSec) : nextPdSec;
+        _lastRaiseNextAoeInMs = earliestAoeSec is { } aoeSec ? (long)MathF.Floor(aoeSec * 1000f) : null;
 
         // 4. 执行桥接层：驱动 MovementArbiter、非平面执行、冲刺预约、主动离散位移闭环与 WorldHints 发布。
         var actuationResult = _actuationBridge.Execute(
@@ -362,7 +485,8 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
             in solveOut,
             controlMove,
             isCombatPaused,
-            isCombatStopped);
+            isCombatStopped,
+            ref _freezingPreferredDir);
 
         // 5. 吃伤观测与双缓冲雷达/3D 引导快照发布。
         _plannerRuntime.RecordAndVisualize(
@@ -382,9 +506,19 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
     /// <inheritdoc />
     public void OnFrameUnavailable()
     {
+        if (_conflictGuard?.EnforceAutoDisableIfBlocked(_configuration) == true && _wasActive)
+        {
+            DeactivateAndRelease();
+            return;
+        }
+
+        _lastRaisePositionUnsafe = false;
+        _lastRaiseNextAoeInMs = null;
+        _freezingPreferredDir = Vector2.Zero;
         _perception.OnFrameUnavailable();
         _objectiveBuilder.ClearFrameTransient();
         _plannerRuntime.ResetTransientAndInvalidateEpoch(resetUnplannedHits: true);
+        _plannerRuntime.ClearVisualSnapshot();
         _actuationBridge.ClearForUnavailableFrame(resetActuationCoordinator: true);
     }
 
@@ -402,6 +536,9 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
             return;
 
         _disposed = true;
+        _lastInactiveLogSession = null;
+        _lastInactiveLogFile = null;
+        _lastLoggedInactiveSignature = 0;
         DeactivateAndRelease();
         _encounterHost.Dispose();
         if (_ownsPlannerRuntime)
@@ -412,12 +549,75 @@ public sealed class MechanicsCoordinator : ICombatFrameConsumer, IMicroMovementS
     {
         _wasActive = false;
         _wasControllingMovement = false;
+        _lastRaisePositionUnsafe = false;
+        _lastRaiseNextAoeInMs = null;
         _mobilityLease = default;
         _hasManualMobilityLeaseOverride = false;
+        _freezingPreferredDir = Vector2.Zero;
         _perception.DeactivateAndRelease();
         _objectiveBuilder.Reset();
         _actuationBridge.DeactivateAndRelease();
         _plannerRuntime.StopAndRelease();
+    }
+
+    /// <summary>在机制避险未激活或处于 PvP 跳过时，按战斗日志文件与开关状态变化单次记录原因，避免每帧刷屏。</summary>
+    private void MaybeLogInactiveState(
+        in CombatFrame frame,
+        MechanicsSettings settings,
+        bool isPvp,
+        bool isConflictBlocked,
+        bool wasActive)
+    {
+        var radarOn = settings.Radar?.Enabled == true;
+        var sceneOn = settings.Radar?.ShowWorld3DOverlay == true;
+        var signature = (byte)(0x20
+            | (settings.Enabled ? 0x01 : 0)
+            | (settings.ControlMovement ? 0x02 : 0)
+            | (radarOn ? 0x04 : 0)
+            | (sceneOn ? 0x08 : 0)
+            | (isPvp ? 0x10 : 0)
+            | (isConflictBlocked ? 0x40 : 0));
+
+        var session = CombatLog.Current;
+        var hasActiveFight = session is { IsFightActive: true };
+        var activeFile = hasActiveFight ? session!.ActiveFilePath : null;
+
+        var changedForFight = hasActiveFight
+            && (!ReferenceEquals(session, _lastInactiveLogSession)
+                || !string.Equals(activeFile, _lastInactiveLogFile, StringComparison.Ordinal)
+                || signature != _lastLoggedInactiveSignature);
+        var transitionOff = wasActive && signature != _lastLoggedInactiveSignature;
+        if (!changedForFight && !transitionOff)
+            return;
+
+        _lastInactiveLogSession = hasActiveFight ? session : null;
+        _lastInactiveLogFile = activeFile;
+        _lastLoggedInactiveSignature = signature;
+
+        var reason = isConflictBlocked
+            ? "plugin_conflict"
+            : isPvp
+                ? "pvp"
+                : !settings.Enabled
+                    ? "disabled"
+                    : "no_output_channel";
+
+        CoreLogger.Info($"Mechanics inactive: reason={reason} enabled={settings.Enabled} controlMove={settings.ControlMovement} radar={radarOn} world3d={sceneOn} pvp={isPvp} wasActive={wasActive} territory={frame.Encounter.TerritoryId ?? 0u}");
+
+        if (hasActiveFight)
+        {
+            var encounterInfo = _encounterHost.GetDebugInfo();
+            CombatLog.TrustContext(
+                encounterInfo.DutyKey,
+                $"Inactive:{reason}",
+                activeModule: null,
+                stageId: null,
+                controlMovement: settings.Enabled && settings.ControlMovement,
+                bossEngaged: false,
+                arenaGateAllows: false,
+                arenaFields: null,
+                src: nameof(MechanicsCoordinator));
+        }
     }
 
     #region Backward-Compatible Internal Forwarding Helpers for Regression Tests

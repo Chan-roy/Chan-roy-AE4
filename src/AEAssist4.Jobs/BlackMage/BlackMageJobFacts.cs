@@ -6,7 +6,7 @@ namespace AEAssist4.Jobs.BlackMage;
 public static class BlackMageJobFacts
 {
     /// <summary>职业事实哈希；须与 <see cref="ComputeFactsHash"/> 保持一致。</summary>
-    public const string FactsHash = "2832ab2fdac1ce564733b544776b6f5d6fccb686e673fb2d7c86ff1f381a2b35";
+    public const string FactsHash = "7eb0ef01d29d1a84b3f25dc41a8b861cb8aa5061e4ed9558eda7be3f3a8daf74";
 
     public const byte MinLevel = 1;
     public const byte MaxLevel = 100;

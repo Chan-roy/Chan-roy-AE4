@@ -124,16 +124,30 @@ public sealed class UniversalCombatGoalAndClearanceTests
             new MechanicsUnplannedHitTracker(),
             combatGoalChannel: null); // 显式脱离 DutyFlow
 
-        // 1. 无危险空转帧：保留 LastEffectiveGoal 诊断但绝不抢占玩家移动。
+        // 1a. 无危险平静帧且玩家已在背面安全身位内：保留 LastEffectiveGoal 诊断且绝不抢占玩家移动。
+        var satisfiedIdleFrame = MakeFrame(
+            JobId.Samurai,
+            JobRole.MeleeDps,
+            playerPos: new Vector3(0f, 0f, -4.0f),
+            bossFacingRad: 0f,
+            comboLastActionId: SamuraiActions.Jinpu.CanonicalId);
+        coord.OnCombatFrame(in satisfiedIdleFrame, isCombatPaused: false, isCombatStopped: false);
+        Assert.Equal(GoalKind.PositionalSector, coord.LastEffectiveGoal.Kind);
+        Assert.False(coord.LastTakeoverActive);
+
+        // 1b. 无危险平静帧且玩家站在侧后交界短距范围（~1.6y <= 3.5y，GCD 剩余 1.2s <= 1.4s 触发窗）需背面身位：平静帧近战身位解锁接管微步，目标指向背面扇区。
         var idleFrame = MakeFrame(
             JobId.Samurai,
             JobRole.MeleeDps,
-            playerPos: new Vector3(0f, 0f, 4.0f),
+            playerPos: new Vector3(3.5f, 0f, -2.0f),
             bossFacingRad: 0f,
-            comboLastActionId: SamuraiActions.Jinpu.CanonicalId);
+            comboLastActionId: SamuraiActions.Jinpu.CanonicalId,
+            gcdRemainingMs: 1_200L);
         coord.OnCombatFrame(in idleFrame, isCombatPaused: false, isCombatStopped: false);
         Assert.Equal(GoalKind.PositionalSector, coord.LastEffectiveGoal.Kind);
-        Assert.False(coord.LastTakeoverActive);
+        Assert.True(coord.LastTakeoverActive);
+        Assert.True(coord.LatestMicroRequest.TargetPoint3D.Z < -2.0f,
+            $"Expected calm-frame positional steer toward Rear (-Z), got {coord.LatestMicroRequest.TargetPoint3D}");
 
         // 2. Boss 读条 5y 点名圆 AoE：动态收敛额外安全余量，落点必须保持在近战攻击环（hitbox 3.0 + 3.0 = 6.0y）内，且不篡改持久化设置。
         var bossCasting = new EntitySnapshot(
@@ -185,7 +199,8 @@ public sealed class UniversalCombatGoalAndClearanceTests
         JobRole role,
         Vector3 playerPos,
         float bossFacingRad,
-        uint comboLastActionId = 0u)
+        uint comboLastActionId = 0u,
+        long gcdRemainingMs = 0L)
     {
         var boss = new EntitySnapshot(
             BossId, 1002u, CombatEntityCategory.Hostile, Vector3.Zero, 3.0f, bossFacingRad,
@@ -206,7 +221,27 @@ public sealed class UniversalCombatGoalAndClearanceTests
                 Combo = combo
             },
             CurrentTarget = new CurrentTargetSnapshot(BossId),
-            Entities = new[] { boss }
+            Entities = new[] { boss },
+            ExecutionWindow = new ExecutionWindow(
+                GcdCycle: 1,
+                GcdDurationMs: 2_150L,
+                GcdRemainingMs: gcdRemainingMs,
+                GcdQueueOpenMs: 500L,
+                AnimationLockRemainingMs: 0L,
+                EstimatedLatencyMs: 50L,
+                SafetyMarginMs: 100L,
+                WeaveLockBudgetMs: 600L,
+                WeavesThatFit: 1,
+                AllowedWeaves: 1,
+                ConfirmedWeaveCount: 0,
+                SubmittedWeaveReservations: 0,
+                SubmittedReservations: 0,
+                RemainingWeaveCapacity: 1,
+                CanSubmitGcd: gcdRemainingMs <= 500L,
+                OgcdQueueOpen: true,
+                CanSubmitOgcd: true,
+                SecondHalfOpen: gcdRemainingMs <= 1_075L,
+                ClosedForCycle: false)
         };
     }
 }

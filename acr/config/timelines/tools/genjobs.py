@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
-BASELINE_DIR = TOOLS_DIR.parent / '_baseline'
 REPO_ROOT = TOOLS_DIR.parents[3]
 FIXJOB = TOOLS_DIR / 'fixjob.py'
 PROFILES_DIR = REPO_ROOT / 'acr' / 'config' / 'job-profiles'
@@ -22,8 +21,7 @@ PROFILES = [
 ]
 WORK = str(REPO_ROOT / 'artifacts' / 'timeline-gen' / 'jobs-work')
 REPORT = str(REPO_ROOT / 'artifacts' / 'timeline-gen' / 'reports' / 'jobs.json')
-ENCOUNTER_DIR = str(BASELINE_DIR / 'encounters')
-JOB_DIR = str(BASELINE_DIR / 'jobs')
+DUTIES_DIR = str(REPO_ROOT / 'data' / 'packs' / '_official' / 'duties')
 
 
 def category(slug):
@@ -68,8 +66,12 @@ def strip_unverified_evidence(enc_path):
 
 
 def one(enc, profile, acr, label):
-    slug = os.path.basename(enc).replace('.encounter.json', '')
-    dst = os.path.join(JOB_DIR, category(slug), acr, f'{slug}.job.json')
+    base = os.path.basename(enc)
+    if base == 'encounter.json':
+        slug = os.path.basename(os.path.dirname(os.path.dirname(enc)))
+    else:
+        slug = base.replace('.encounter.json', '')
+    dst = os.path.join(DUTIES_DIR, slug, 'timeline', 'jobs', acr, f'{slug}.job.json')
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     tmp = os.path.join(WORK, f'{slug}.{acr}.job.json')
     os.makedirs(WORK, exist_ok=True)

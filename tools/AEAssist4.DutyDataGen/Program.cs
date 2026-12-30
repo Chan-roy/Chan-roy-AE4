@@ -1,6 +1,8 @@
 using System.Text;
 using System.Text.Json;
 using AEAssist4.DutyDataGen.Bmr;
+using AEAssist4.DutyDataGen.ContentPacks;
+using AEAssist4.DutyDataGen.Deathwall;
 using AEAssist4.Mechanics;
 
 namespace AEAssist4.DutyDataGen;
@@ -27,16 +29,28 @@ public static class Program
             return RecordingCommand.Run(args);
         if (command == "import-bmr")
             return BmrTranspilerCommand.Run(args);
+        if (command == "import-bmr-overworld")
+            return BmrOverworldImporter.Run(args);
+        if (command == "export-bmr-timelines")
+            return BmrTimelineExporter.Run(args);
+        if (command == "export-bmr-extras")
+            return BmrExtrasExporter.Run(args);
         if (command == "audit-bmr")
             return BmrAuditCommand.Run(args);
         if (command == "diff-facts")
             return Ae4FactDiffCommand.Run(args);
+        if (command == "mine-deathwall")
+            return DeathwallMineCommand.Run(args);
+        if (command == "audit-navigation")
+            return NavigationAuditCommand.Run(args);
 
         try
         {
             return command switch
             {
-                "validate" => RunValidate(ParseStrictOptions(args, ["data", "max-errors", "cache-dir"], ["all", "strict-warnings", "no-script-cache"])),
+                "validate" => RunValidate(ParseValidateOptions(args)),
+                "index" => ContentPackCommand.RunIndex(args),
+                "validate-pack" => ContentPackCommand.RunValidatePack(args),
                 "export-metadata" => RunExportMetadata(ParseStrictOptions(args, ["maplist", "out"], [])),
                 _ => InvalidCommand(command)
             };
@@ -54,12 +68,69 @@ public static class Program
         }
     }
 
-    private static int RunValidate(Dictionary<string, string> options)
+    private static (Dictionary<string, string> Options, List<string> DutyKeys) ParseValidateOptions(string[] args)
     {
+        var allowedValues = new HashSet<string>(["data", "max-errors", "cache-dir"], StringComparer.OrdinalIgnoreCase);
+        var allowedFlags = new HashSet<string>(["all", "strict-warnings", "no-script-cache"], StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var dutyKeys = new List<string>();
+        var seenDutyKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (var i = 1; i < args.Length; i++)
+        {
+            var token = args[i];
+            if (!token.StartsWith("--", StringComparison.Ordinal))
+                throw new ArgumentException($"Unexpected positional argument: '{token}'.");
+
+            var key = token[2..];
+            if (string.IsNullOrEmpty(key))
+                throw new ArgumentException("Empty option name '--'.");
+
+            if (allowedFlags.Contains(key))
+            {
+                if (!map.TryAdd(key, "true"))
+                    throw new ArgumentException($"Duplicate option: '--{key}'.");
+                continue;
+            }
+
+            if (string.Equals(key, "duty", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    throw new ArgumentException("Missing value for option '--duty'.");
+
+                var raw = args[++i];
+                var addedAny = false;
+                foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (seenDutyKeys.Add(part))
+                        dutyKeys.Add(part);
+                    addedAny = true;
+                }
+                if (!addedAny)
+                    throw new ArgumentException("Option '--duty' cannot be empty.");
+                continue;
+            }
+
+            if (!allowedValues.Contains(key))
+                throw new ArgumentException($"Unknown option: '--{key}'.");
+
+            if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                throw new ArgumentException($"Missing value for option '--{key}'.");
+
+            if (!map.TryAdd(key, args[++i]))
+                throw new ArgumentException($"Duplicate option: '--{key}'.");
+        }
+
+        return (map, dutyKeys);
+    }
+
+    private static int RunValidate((Dictionary<string, string> Options, List<string> DutyKeys) parsed)
+    {
+        var (options, dutyKeys) = parsed;
         var dataDir = options.GetValueOrDefault("data");
         if (string.IsNullOrWhiteSpace(dataDir))
         {
-            Console.Error.WriteLine("[validate] Missing required option --data <path-to-data/duties>");
+            Console.Error.WriteLine("[validate] Missing required option --data <path-to-data/packs/_official>");
             return 1;
         }
 
@@ -74,8 +145,14 @@ public static class Program
 
         var cacheDir = options.GetValueOrDefault("cache-dir");
         var bypassCache = options.ContainsKey("no-script-cache");
-        var report = DutyDataValidator.ValidateDirectory(dataDir, cacheDir, bypassCache);
+        var report = DutyDataValidator.ValidateDirectory(
+            dataDir,
+            cacheDir,
+            bypassCache,
+            dutyKeys.Count > 0 ? dutyKeys : null);
         Console.WriteLine($"[validate] Directory     : {Path.GetFullPath(dataDir)}");
+        if (dutyKeys.Count > 0)
+            Console.WriteLine($"[validate] DutyFilter    : {string.Join(", ", dutyKeys)}");
         Console.WriteLine($"[validate] Duties        : {report.DutyCount}");
         Console.WriteLine($"[validate] Strategies    : {report.StrategyFileCount}");
         Console.WriteLine($"[validate] Waymarks      : {report.WaymarkFileCount}");
@@ -253,11 +330,18 @@ public static class Program
     {
         Console.WriteLine("AEAssist4.DutyDataGen - Pure JSON duty data export and validation CLI");
         Console.WriteLine("Usage:");
-        Console.WriteLine("  validate --data <dir> [--cache-dir <dir>] [--no-script-cache] [--max-errors <n>] [--all] [--strict-warnings]");
+        Console.WriteLine("  validate --data <data/packs/_official> [--duty <key[,key...]> ...] [--cache-dir <dir>] [--no-script-cache] [--max-errors <n>] [--all] [--strict-warnings]");
+        Console.WriteLine("  index --pack <dir> [--pack-id <id>] [--origin official|managed|local] [--source-id <id>] [--version <ver>] [--priority <n>]");
+        Console.WriteLine("  validate-pack --pack <dir> [--max-errors <n>] [--all]");
         Console.WriteLine("  export-metadata --maplist <maplist.json> --out <duties.json> (legacy bootstrapper; superseded by DutyDataGen.Lumina sync-metadata)");
         BmrTranspilerCommand.PrintUsage();
+        BmrOverworldImporter.PrintUsage();
+        BmrTimelineExporter.PrintUsage();
+        BmrExtrasExporter.PrintUsage();
         BmrAuditCommand.PrintUsage();
         Ae4FactDiffCommand.PrintUsage();
         RecordingCommand.PrintUsage();
+        DeathwallMineCommand.PrintUsage();
+        NavigationAuditCommand.PrintUsage();
     }
 }

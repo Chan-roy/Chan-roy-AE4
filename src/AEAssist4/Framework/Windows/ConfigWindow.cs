@@ -39,16 +39,23 @@ internal sealed class ConfigWindow
     private readonly Card _storageAndToolsCard;
     private readonly Action _openLogDirAction;
     private readonly Action _openInstallDirAction;
-    private readonly Action _openBundledTimelinesDirAction;
-    private readonly Action _openBundledDutiesDirAction;
+    private readonly Action _openBundledPacksDirAction;
     private readonly Action _openBundledAcrDirAction;
-    private readonly Action _openTimelinesDirAction;
-    private readonly Action _openDutiesDirAction;
+    private readonly Action _openPacksDirAction;
     private readonly Action _openAcrDirAction;
     private readonly Action _openToolsDirAction;
     private string? _combatLogActionStatus;
     private string _dataRootInput;
     private string _lastSyncedDataRootOverride;
+    private string? _cachedBundledPacksPath;
+    private bool _cachedBundledPacksExists;
+    private string? _cachedBundledAcrPath;
+    private bool _cachedBundledAcrExists;
+    private string? _cachedInstallDirPath;
+    private string? _cachedInstallDirLabel;
+    private string? _cachedDataDirPath;
+    private string? _cachedDataDirLabel;
+    private string? _cachedStorageLang;
     private string? _dataRootStatus;
     private bool _dataRootStatusIsError;
 
@@ -85,11 +92,9 @@ internal sealed class ConfigWindow
 
         _openLogDirAction = () => OpenDirectorySafe(ResolveLogDirectory());
         _openInstallDirAction = () => OpenDirectorySafe(_pathLayout?.RuntimeRoot ?? App.BaseDirectory);
-        _openBundledTimelinesDirAction = () => OpenExistingDirectorySafe(_pathLayout?.BundledTimelinesDirectory);
-        _openBundledDutiesDirAction = () => OpenExistingDirectorySafe(_pathLayout?.BundledDutiesDirectory);
+        _openBundledPacksDirAction = () => OpenExistingDirectorySafe(_pathLayout?.BundledPacksDirectory);
         _openBundledAcrDirAction = () => OpenExistingDirectorySafe(_pathLayout?.BundledAcrRootDirectory);
-        _openTimelinesDirAction = () => OpenDirectorySafe(_pathLayout?.TimelinesDirectory ?? App.TimelinesDirectory);
-        _openDutiesDirAction = () => OpenDirectorySafe(_pathLayout?.DutiesDirectory ?? string.Empty);
+        _openPacksDirAction = () => OpenDirectorySafe(_pathLayout?.PacksDirectory ?? string.Empty);
         _openAcrDirAction = () => OpenDirectorySafe(_pathLayout?.AcrRootDirectory ?? string.Empty);
         _openToolsDirAction = () => OpenDirectorySafe(_pathLayout?.ToolsDirectory ?? _pathLayout?.TimelineSkillsDirectory ?? string.Empty);
     }
@@ -119,7 +124,7 @@ internal sealed class ConfigWindow
         UiText.Wrapped(App.Loc("config.probe_hint")); // 将每帧战斗状态（WORLD 行）写入日志，仅排障时开启（默认关闭）。
 
         var probeEnabled = _configuration.Probe.Enabled;
-        if (ConfigCheckbox.Draw(App.Loc("config.probe_enabled"), ref probeEnabled)) // 记录世界探针日志
+        if (ConfigCheckbox.Draw(SettingSearch.Label("config.probe_enabled"), ref probeEnabled)) // 记录世界探针日志
         {
             _configuration.Probe.Enabled = probeEnabled;
             _configuration.Save(_pluginInterface);
@@ -136,7 +141,7 @@ internal sealed class ConfigWindow
         UiText.Wrapped(_localization.Translate("config.waymark_peers_hint")); // 默认关闭。仅副本脱战时可用，关闭后既不发起也不应答他人查询；结果仅显示在本地聊天栏。
 
         var discoveryEnabled = settings.Enabled;
-        if (ConfigCheckbox.Draw(_localization.Translate("config.waymark_peers_enabled"), ref discoveryEnabled)) // 启用查询与自动应答
+        if (ConfigCheckbox.Draw(SettingSearch.Label("config.waymark_peers_enabled"), ref discoveryEnabled)) // 启用查询与自动应答
         {
             settings.Enabled = discoveryEnabled;
             _configuration.Save(_pluginInterface);
@@ -145,7 +150,7 @@ internal sealed class ConfigWindow
         using (UiLayout.Disabled(!settings.Enabled))
         {
             var autoQuery = settings.AutoQueryOnDutyStart;
-            if (ConfigCheckbox.Draw(_localization.Translate("config.waymark_peers_auto_query_on_duty_start"), ref autoQuery)) // 进本限制圈解除时自动查询
+            if (ConfigCheckbox.Draw(SettingSearch.Label("config.waymark_peers_auto_query_on_duty_start"), ref autoQuery)) // 进本限制圈解除时自动查询
             {
                 settings.AutoQueryOnDutyStart = autoQuery;
                 _configuration.Save(_pluginInterface);
@@ -190,28 +195,37 @@ internal sealed class ConfigWindow
         var installDir = _pathLayout?.RuntimeRoot ?? App.BaseDirectory;
         var dataRootDir = _pathLayout?.EffectiveDataRootDirectory ?? string.Empty;
         var installHint = App.Loc("config.storage_open_install_hint"); // 本地修改在下次更新时会被覆盖；如需自定义请改到下方用户数据目录。
+        if (!string.Equals(_cachedStorageLang, installHint, StringComparison.Ordinal))
+        {
+            _cachedStorageLang = installHint;
+            _cachedInstallDirLabel = null;
+            _cachedDataDirLabel = null;
+        }
+        if (_cachedInstallDirLabel is null || !string.Equals(_cachedInstallDirPath, installDir, StringComparison.Ordinal))
+        {
+            _cachedInstallDirPath = installDir;
+            _cachedInstallDirLabel = App.Loc("config.storage_install_dir", installDir); // 安装目录：{0}
+        }
+        if (_cachedDataDirLabel is null || !string.Equals(_cachedDataDirPath, dataRootDir, StringComparison.Ordinal))
+        {
+            _cachedDataDirPath = dataRootDir;
+            _cachedDataDirLabel = App.Loc("config.storage_data_dir", dataRootDir); // 用户数据目录：{0}
+        }
 
         UiLayout.Spacer();
-        UiText.Disabled(App.Loc("config.storage_install_dir", installDir)); // 安装目录：{0}
+        UiText.Disabled(_cachedInstallDirLabel);
         UiText.Wrapped(App.Loc("config.storage_install_hint")); // 只读内置基线；本地修改在下次更新时会被覆盖，如需自定义请放到下方用户数据目录。
         if (ScaledButton.Draw(App.Loc("config.storage_open_install"))) // 打开安装目录
             _openInstallDirAction();
         UiTooltip.ForLast(installHint);
-        if (HasExistingDirectory(_pathLayout?.BundledTimelinesDirectory))
+        if (HasCachedDirectory(_pathLayout?.BundledPacksDirectory, ref _cachedBundledPacksPath, ref _cachedBundledPacksExists))
         {
             UiLayout.SameLine();
-            if (ScaledButton.Draw(App.Loc("config.storage_open_bundled_timelines"))) // 内置时间轴
-                _openBundledTimelinesDirAction();
+            if (ScaledButton.Draw(App.Loc("config.storage_open_bundled_packs"))) // 内置内容包
+                _openBundledPacksDirAction();
             UiTooltip.ForLast(installHint);
         }
-        if (HasExistingDirectory(_pathLayout?.BundledDutiesDirectory))
-        {
-            UiLayout.SameLine();
-            if (ScaledButton.Draw(App.Loc("config.storage_open_bundled_duties"))) // 内置副本流程
-                _openBundledDutiesDirAction();
-            UiTooltip.ForLast(installHint);
-        }
-        if (HasExistingDirectory(_pathLayout?.BundledAcrRootDirectory))
+        if (HasCachedDirectory(_pathLayout?.BundledAcrRootDirectory, ref _cachedBundledAcrPath, ref _cachedBundledAcrExists))
         {
             UiLayout.SameLine();
             if (ScaledButton.Draw(App.Loc("config.storage_open_bundled_acr"))) // 内置 ACR
@@ -220,16 +234,13 @@ internal sealed class ConfigWindow
         }
 
         UiLayout.Spacer();
-        UiText.Disabled(App.Loc("config.storage_data_dir", dataRootDir)); // 用户数据目录：{0}
+        UiText.Disabled(_cachedDataDirLabel);
         UiText.Wrapped(App.Loc("config.storage_data_hint")); // 可写持久化，更新时保留；无自定义内容时子目录为空属正常。
         if (ScaledButton.Draw(App.Loc("config.storage_open_log"))) // 日志
             _openLogDirAction();
         UiLayout.SameLine();
-        if (ScaledButton.Draw(App.Loc("config.storage_open_timelines"))) // 时间轴
-            _openTimelinesDirAction();
-        UiLayout.SameLine();
-        if (ScaledButton.Draw(App.Loc("config.storage_open_duties"))) // 副本流程
-            _openDutiesDirAction();
+        if (ScaledButton.Draw(App.Loc("config.storage_open_packs"))) // 内容包
+            _openPacksDirAction();
         UiLayout.SameLine();
         if (ScaledButton.Draw(App.Loc("config.storage_open_acr"))) // ACR
             _openAcrDirAction();
@@ -245,10 +256,9 @@ internal sealed class ConfigWindow
         }
 
         UiLayout.Spacer();
-        UiLayout.Width(320f, () =>
-        {
-            _ = UiInput.Text(App.Loc("config.storage_override_label") + "##DataRootOverride", ref _dataRootInput, 512); // 自定义数据根目录
-        });
+        var dataRootLabel = SettingSearch.Label("config.storage_override_label") + "##DataRootOverride"; // 自定义数据根目录
+        using (UiLayout.WithLabeledItemWidth(320f, dataRootLabel))
+            _ = UiInput.Text(dataRootLabel, ref _dataRootInput, 512);
         UiTooltip.ForLast(App.Loc("config.storage_override_hint")); // 留空使用默认 pluginConfigs/AEAssist4/；填入绝对路径后重载插件生效。
 
         if (ScaledButton.Draw(App.Loc("config.storage_save_btn"))) // 保存路径
@@ -338,6 +348,16 @@ internal sealed class ConfigWindow
     private static bool HasExistingDirectory(string? directory)
         => !string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory);
 
+    private static bool HasCachedDirectory(string? directory, ref string? cachedPath, ref bool cachedExists)
+    {
+        if (!string.Equals(cachedPath, directory, StringComparison.Ordinal))
+        {
+            cachedPath = directory;
+            cachedExists = HasExistingDirectory(directory);
+        }
+        return cachedExists;
+    }
+
     private void OpenExistingDirectorySafe(string? directory)
     {
         if (!HasExistingDirectory(directory))
@@ -420,7 +440,7 @@ internal sealed class ConfigWindow
         UiText.Wrapped(App.Loc("config.debug_rpc_hint")); // 在本地开启只读调试接口供排障用（默认关闭；端口与令牌见日志目录 debug-rpc.json）。
 
         var rpcEnabled = _configuration.DebugRpc.Enabled;
-        if (ConfigCheckbox.Draw(App.Loc("config.debug_rpc_enabled"), ref rpcEnabled)) // 启用调试接口
+        if (ConfigCheckbox.Draw(SettingSearch.Label("config.debug_rpc_enabled"), ref rpcEnabled)) // 启用调试接口
         {
             _configuration.DebugRpc.Enabled = rpcEnabled;
             _configuration.Save(_pluginInterface);

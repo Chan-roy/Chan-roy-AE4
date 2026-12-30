@@ -213,7 +213,10 @@ internal sealed class WarriorPolicy
         bool withinMeleeRange, int hits, bool refreshTempest)
     {
         var combo = frame.Player.Combo is { RemainingMs: > 0 } active ? active.LastActionId : 0;
-        if (hits > 0 && combo == Overpower.CanonicalId && Ready(frame, Tempest))
+        var allowAreaComboContinue = hits >= 2
+            || (hits > 0 && withinMeleeRange && target is { } enemy && !TargetQuery.IsBossOrHighEndTarget(frame, in enemy))
+            || (hits > 0 && refreshTempest && level is >= TempestAoeLevel and < TempestSingleLevel);
+        if (allowAreaComboContinue && combo == Overpower.CanonicalId && Ready(frame, Tempest))
             return Tempest;
 
         // 拉小怪时覆盖两只即可起手打范围连击。40–49 级也可用秘银暴风建立战场风暴。
@@ -306,7 +309,7 @@ internal sealed class WarriorPolicy
         RoutineGuard.TryActiveLevel(frame, JobId.Warrior, 1, 100, out level);
 
     internal static bool Ready(ICombatFrame frame, in ActionCatalogEntry action) =>
-        ActionReadyQuery.TryReadyResolved(FrameQuery.Action(frame, action.Key), action, frame.AoeDisabled, out var id)
+        ActionReadyQuery.TryReadyResolved(frame, FrameQuery.Action(frame, action.Key), action, frame.AoeDisabled, out var id)
         && Accepts(action, id);
 
     // 无敌对标志的当前目标必须由游戏逐技能确认；超出常规射程时仍查原生射程和视线。

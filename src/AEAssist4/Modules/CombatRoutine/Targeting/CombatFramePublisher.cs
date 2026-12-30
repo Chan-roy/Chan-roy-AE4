@@ -75,6 +75,9 @@ public interface ICombatFrameSnapshotSource
         name = null;
         return false;
     }
+
+    // 读取当前场地标点快照（模拟世界可经此向发布帧直接供给标点；默认空快照）。
+    FieldWaymarkSnapshot ReadFieldWaymarks() => default;
 }
 
 // 战斗帧发布回调委托：按只读引用传入帧体，避免大结构体按值拷贝。
@@ -104,6 +107,7 @@ public sealed class CombatFramePublisher
     private FramePublishDiagnostics _diagnostics;
     // 量谱钳位诊断用的职业定义查找。默认走 `JobCatalog`；测试可以注入。
     private readonly Func<JobGaugeKind, IJobDefinition?> _gaugeDefinitionResolver;
+    internal Func<IReadOnlySet<uint>?>? InvincibleStatus { get; init; }
 
     public CombatFramePublisher(ICombatFrameSnapshotSource source, TargetMemory memory, int entityCapacity = 256, int partyCapacity = 8, int statusCapacity = 512, int eventCapacity = 256, IReadOnlyList<ActionSamplerEntry>? declaredActions = null, int actionStateCapacity = 256, int enemyListCapacity = 64, int blockedTargetCapacity = 16, TargetRejectionMemory? rejections = null, Func<JobGaugeKind, IJobDefinition?>? gaugeDefinitionResolver = null, CombatRoutineSettings? settings = null)
     {
@@ -161,6 +165,21 @@ public sealed class CombatFramePublisher
         ArgumentNullException.ThrowIfNull(callback);
         return TryPublishCore(new ValueFrameCallback(callback));
     }
+
+    private static bool HasPotentialEnemy(ReadOnlySpan<EntitySnapshot> entities)
+    {
+        foreach (ref readonly var entity in entities)
+            if (IsPotentialEnemy(in entity))
+                return true;
+        return false;
+    }
+
+    // Some attackable duty NPCs stay friendly until the native target check.
+    private static bool IsPotentialEnemy(in EntitySnapshot entity) =>
+        entity.Category != CombatEntityCategory.PartyMember
+        && (entity.Category == CombatEntityCategory.Hostile || entity.IsHostile == true
+            || entity is { Category: CombatEntityCategory.Friendly, IsPlayerCharacter: not true, IsAllianceMember: false }
+                && (entity.ObjectKind == EntityObjectKind.BattleNpc || entity.BattleNpcNameId is not null));
 
     private bool TryPublishCore<TCallback>(TCallback callback) where TCallback : struct, IFrameCallback
     {
@@ -312,6 +331,31 @@ public sealed class CombatFramePublisher
         var statusIndex = StatusIndex.Build(buffer.StatusIndexBucketsView.Memory, buffer.StatusIndexNextView.Memory, sampledStatuses);
         var entityIndex = EntityIndex.Build(buffer.EntityIndexBucketsView.Memory, sampledEntities);
         _memory.InvalidateRecycledEntities(sampledEntities, entityIndex);
+        if (!sampledStatuses.IsEmpty && (encounter.InCombat == true || HasPotentialEnemy(sampledEntities)))
+        {
+            var invincible = InvincibleStatus is { } readInvincible ? readInvincible() : null;
+            var checkInvincible = invincible is { Count: > 0 };
+            foreach (ref readonly var status in sampledStatuses)
+            {
+                if (status.TargetObjectId == playerValue.ObjectId)
+                    continue;
+                var isInvincibleStatus = checkInvincible && invincible!.Contains(status.StatusId);
+                var isOmniStatus = status.StatusId == JobActionPositional.OmnidirectionalStatusId
+                    && FrameQuery.IsStatusActive(in status);
+                if (!isInvincibleStatus && !isOmniStatus)
+                    continue;
+                var slot = entityIndex.IndexOf(sampledEntities, status.TargetObjectId);
+                if (slot < 0)
+                    continue;
+                ref var entity = ref sampledEntities[slot];
+                if (!IsPotentialEnemy(in entity))
+                    continue;
+                if (isInvincibleStatus && !entity.IsInvincible)
+                    entity = entity with { IsInvincible = true };
+                if (isOmniStatus && entity.IsOmnidirectional != true)
+                    entity = entity with { IsOmnidirectional = true };
+            }
+        }
 
         // ExecutionWindow/两份历史由 scheduler 在包侧回调前补齐；发布帧只承载采样面。
         // 视线拒绝记忆没有"可用性"这一档：宿主没喂过它就是空的，空就是真的没有。
@@ -337,7 +381,8 @@ public sealed class CombatFramePublisher
             EnemyList = enemyList,
             BlockedTargets = buffer.BlockedTargetsView.Slice(blockedCount),
             EntityIndex = entityIndex,
-            HasAnyDispellableStatus = hasDispellable
+            HasAnyDispellableStatus = hasDispellable,
+            FieldWaymarks = _source.ReadFieldWaymarks()
         };
         callback.Invoke(in frame);
         Published();

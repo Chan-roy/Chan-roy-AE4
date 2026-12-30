@@ -48,7 +48,7 @@ internal sealed class EnemyTargetRanker(IEnumerable<IDutyTargetRule> dutyRules, 
         ulong? automaticTargetId = null, IReadOnlyList<TimelineTarget>? timelineTargets = null,
         TargetSelectorPriority? priorityOverride = null, IReadOnlySet<ulong>? blockedTargets = null,
         IReadOnlySet<ulong>? parriedTargets = null, IReadOnlySet<ulong>? preferredTargets = null,
-        bool suppressTimelineFocusOverride = false)
+        bool suppressTimelineFocusOverride = false, IDutyTargetRule? lockedTargetReplacementRule = null)
     {
         aoeDecision = default;
         triggeredDutyRule = null;
@@ -141,29 +141,29 @@ internal sealed class EnemyTargetRanker(IEnumerable<IDutyTargetRule> dutyRules, 
             var unlistedAttackableNpc = attackableNpc && !onEnemyList;
             var canSelect = hostile || mechanicTarget || unlistedAttackableNpc;
             var isParried = parriedTargets?.Contains(id) == true;
-            var undamageable = blocked.Contains(id)
+            var excluded = entity.IsInvincible || blocked.Contains(id)
                 || entity.CurrentHp == 1
-                || excludedTargets?.Contains(id) == true
-                || isParried;
+                || excludedTargets?.Contains(id) == true;
             if (id == current)
             {
                 // 保留玩家选中的队友、友方或交互物，也不为它们推送AoE建议。
                 if (!canSelect && automaticTargetId != id)
                     return null;
                 // 手动点选保留仅适用于存活、可伤且未被副本规则排除或定向格挡的目标，不阻塞强制转火。
-                if (preserveCurrent && alive && !undamageable && TryGetDutyPriority(rules, frame, entity, out _, out _, out _))
+                if (preserveCurrent && alive && !excluded && !isParried && TryGetDutyPriority(rules, frame, entity, out _, out _, out _))
                     keepCurrent = true;
             }
 
             if ((!hostile && !mechanicTarget && !attackableNpc) || !alive)
                 continue;
-            // 四人本等固定副本中，即使本地玩家尚未进战（如 NPC 队友先行接敌），正在与小队交战的敌对单位也应纳入候选。
+            // 四人本等固定副本中，即使本地玩家尚未进战（如 NPC 队友先行接敌），正在与小队交战的敌对单位也应纳入候选；
+            // 24 人大型任务中正在与其他联盟玩家交战的敌人同样应在脱战优先排序中高于未开怪目标。
             var partyCombatTarget = inActiveFixedDuty && !onEnemyList && hostile && entity.InCombat == true
                 && IsPartyTarget(frame, entity.CurrentTargetObjectId);
+            var allianceCombatTarget = inActiveFixedDuty && !fieldTreasureHuntArea && !onEnemyList && hostile && entity.InCombat == true
+                && !partyCombatTarget && IsAlliancePlayerTarget(frame, entity.CurrentTargetObjectId);
             var treasureEnemy = SmartTargetContext.IsFieldTreasureHuntEnemy(frame, entity);
-            var preDutyExcluded = blocked.Contains(id)
-                || entity.CurrentHp == 1
-                || excludedTargets?.Contains(id) == true
+            var preDutyExcluded = excluded
                 || settings.ExcludeTrainingDummies && entity.IsDummy == true
                 || exclusiveTarget is { } required && id != required
                 || !treasureEnemy && treasureHuntOnly;
@@ -222,8 +222,13 @@ internal sealed class EnemyTargetRanker(IEnumerable<IDutyTargetRule> dutyRules, 
             var attackMarkerPriority = settings.PrioritizeAttackMarkers && entity.AttackMarkerNumber is >= 1 and <= 8 and { } marker
                 ? 9 - marker : 0;
             var activityPriority = context.PriorityOf(frame, entity, onEnemyList);
-            if (!inCombat && inActiveFixedDuty && (partyCombatTarget || onEnemyList))
-                activityPriority += 1;
+            if (!inCombat && inActiveFixedDuty)
+            {
+                if (partyCombatTarget || onEnemyList)
+                    activityPriority += 2;
+                else if (allianceCombatTarget)
+                    activityPriority += 1;
+            }
             // 可计入溅射的额外单位仍要通过敌对动作的准入条件，才能成为 AoE 主目标；
             // 副本内正在与小队交战的未入表敌人允许进入 AoE 候选，便于玩家建立群体仇恨前即选出最优溅射中心。
             var isAoeCandidate = canUseAoe
@@ -245,6 +250,11 @@ internal sealed class EnemyTargetRanker(IEnumerable<IDutyTargetRule> dutyRules, 
                         canUseAoe = false;
                 }
             }
+            // Restrict only the hard target after normal admission and AoE scoring.
+            if (keepCurrent && (!mechanicTarget || isParried || lockedTargetReplacementRule is null
+                || !lockedTargetReplacementRule.IsMechanicTarget(in frame, in entity)))
+                continue;
+
             // 同分时先保留当前目标。处于定向格挡扇区内的目标降权但不硬排除，避免单 Boss 战清掉唯一目标。
             var parryPriority = isParried ? -1 : 0;
             var rank = (parryPriority, dutyPriority, attackMarkerPriority,
@@ -275,7 +285,7 @@ internal sealed class EnemyTargetRanker(IEnumerable<IDutyTargetRule> dutyRules, 
                     }
         }
         // 硬目标继续按用户和副本的优先级排序；AoE建议只供对应技能指定目标。
-        if (keepCurrent)
+        if (keepCurrent && (lockedTargetReplacementRule is null || bestIndex < 0))
             return null;
         if (bestIndex < 0)
         {
@@ -328,6 +338,11 @@ internal sealed class EnemyTargetRanker(IEnumerable<IDutyTargetRule> dutyRules, 
         return false;
     }
 
+    private static bool IsAlliancePlayerTarget(in CombatFrame frame, ulong? targetId) =>
+        targetId is > 0 and var id
+        && TargetSelection.TryFindEntity(frame, id, out var target)
+        && target is { IsPlayerCharacter: true, Category: CombatEntityCategory.Friendly };
+
     public bool IsAllowedByDuty(in CombatFrame frame, ulong objectId) =>
         !_dutyRules.TryGetValue(frame.Header.TerritoryId, out var rules)
         || ((GetExclusiveTarget(rules, frame, out _) is not { } required || required == objectId)
@@ -336,6 +351,15 @@ internal sealed class EnemyTargetRanker(IEnumerable<IDutyTargetRule> dutyRules, 
 
     public ulong? GetExclusiveTarget(in CombatFrame frame) =>
         _dutyRules.TryGetValue(frame.Header.TerritoryId, out var rules) ? GetExclusiveTarget(rules, frame, out _) : null;
+
+    public IDutyTargetRule? GetLockedTargetReplacementRule(in CombatFrame frame)
+    {
+        if (_dutyRules.TryGetValue(frame.Header.TerritoryId, out var rules))
+            foreach (var rule in rules)
+                if (rule.CanReplaceLockedTarget(in frame))
+                    return rule;
+        return null;
+    }
 
     internal bool ShouldBypassStatusDamageGate(in CombatFrame frame, in EntitySnapshot candidate)
     {

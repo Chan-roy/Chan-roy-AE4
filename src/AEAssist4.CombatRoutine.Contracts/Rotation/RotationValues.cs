@@ -96,6 +96,9 @@ public readonly record struct ActionCatalogEntry(
     // 是否需要动作变换解析（如技能替换）。
     bool RequiresReplacementResolution)
 {
+    /// <summary>常规敌方 GCD 需要读取实时动作 ID，且只有与规范 ID 一致时才可执行。与替换解析互斥。</summary>
+    public bool RequiresExactActionId { get; init; }
+
     /// <summary>开启爆发的动作。关闭框架爆发开关时，宿主会跳过该动作；爆发药自动受控。</summary>
     public bool StartsBurst { get; init; }
     /// <summary>纯多目标替换/顺劈技能。关闭框架群攻开关（AoeDisabled / aoe.off）时，宿主会跳过该动作。</summary>
@@ -284,6 +287,8 @@ public readonly record struct ActionIntent(
 {
     /// <summary>迷宫小怪仇恨动作（含自身中心 AoE）。坦克自动拉怪独立于主动攻击开关；显式敌对目标按迷宫小怪规则准入。</summary>
     public bool DungeonTrash { get; init; }
+    /// <summary>Allow a hostile target for an effect independent of damage, such as party healing.</summary>
+    public bool AllowInvincibleTarget { get; init; }
     /// <summary>允许姿态或挑衅等能力技在 GCD 空闲时立即提交。</summary>
     public bool AllowIdleOgcd { get; init; }
 }

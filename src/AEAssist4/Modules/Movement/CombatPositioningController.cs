@@ -16,10 +16,10 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
     /// <summary>停止移动后的最小驻留防抖时长（秒）。</summary>
     public const float StopHoldDurationSec = 0.5f;
 
-    /// <summary>进入 Navex 寻路模式的水平距离迟滞上限（雅尔姆）。</summary>
+    /// <summary>进入 Navex 寻路模式的水平距离迟滞上限（yalms）。</summary>
     public const float NavexEnterDistanceYalms = 10.5f;
 
-    /// <summary>退出 Navex 寻路回切直行的水平距离迟滞下限（雅尔姆）。</summary>
+    /// <summary>退出 Navex 寻路回切直行的水平距离迟滞下限（yalms）。</summary>
     public const float NavexExitDistanceYalms = 7.5f;
 
     /// <summary>视线恢复清晰后退出 Navex 模式前需连续保持的最短时长（秒）。</summary>
@@ -31,24 +31,24 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
     /// <summary>Navex 寻路期间锁定锚点实体移动超过该距离才重算落点，避免随玩家移动旋转漂移。</summary>
     public const float NavexAnchorRecomputeMoveYalms = 2.0f;
 
-    /// <summary>触发 Navex 寻路与 3D 高度差覆写的最小高度差（雅尔姆）。</summary>
+    /// <summary>触发 Navex 寻路与 3D 高度差覆写的最小高度差（yalms）。</summary>
     public const float NavexHeightDeltaThresholdYalms = 2.0f;
 
-    /// <summary>触发亲信坦克兜底跟随的水平距离阈值（雅尔姆）。</summary>
+    /// <summary>触发亲信坦克兜底跟随的水平距离阈值（yalms）。</summary>
     public const float NpcTankFallbackDistanceYalms = 12.0f;
 
-    /// <summary>亲信坦克兜底跟随时的后方错位距离（雅尔姆）。</summary>
+    /// <summary>亲信坦克兜底跟随时的后方错位距离（yalms）。</summary>
     public const float NpcTankTrailOffsetYalms = 4.0f;
 
     /// <summary>技能超距/视线受阻反馈有效时长（毫秒）。</summary>
     public const long RangeFeedbackTtlMs = 1_500L;
 
-    private const float TankEnterRangeYalms = 3.0f;
+    private const float TankEnterRangeYalms = 2.8f;
     private const float TankStopRangeYalms = 2.0f;
     private const float MeleeEnterRangeYalms = 2.8f;
     private const float MeleeStopRangeYalms = 1.8f;
     private const float DefaultRangedEnterRangeYalms = 21.0f;
-    private const float DefaultRangedStopRangeYalms = 17.0f;
+    internal const float DefaultRangedStopRangeYalms = 17.0f;
     private const float RangedCloseAoeEnterRangeYalms = 11.0f;
     private const float RangedCloseAoeStopRangeYalms = 8.0f;
     private const float HealerTankEnterRangeYalms = 20.0f;
@@ -63,6 +63,8 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
     private const int MaxCapturedEnemyList = 32;
 
     private readonly CombatPositioningGoalChannel? _goalChannel;
+    private readonly IMemApiCollision? _collision;
+    private readonly Func<Vector3, Vector3, bool>? _collisionHasLoS;
     private readonly CorridorNavexRouter _router = new();
 
     // 帧快照缓存（零堆分配，由 OnCombatFrame 写入、UpdateFromCapturedFrame 消费）。
@@ -115,9 +117,11 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
     private HealerMoveIntent _healerIntent;
 
     /// <summary>构造战斗走位控制器。</summary>
-    public CombatPositioningController(CombatPositioningGoalChannel? goalChannel = null)
+    public CombatPositioningController(CombatPositioningGoalChannel? goalChannel = null, IMemApiCollision? collision = null)
     {
         _goalChannel = goalChannel;
+        _collision = collision;
+        _collisionHasLoS = collision is null ? null : collision.HasLineOfSight;
     }
 
     /// <inheritdoc />
@@ -384,7 +388,8 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
 
             return TryBuildNpcTankFallback(
                 in diag, player.ObjectId, playerPos, party, liveHostiles.Length > 0, localInCombat,
-                in dutyContext, activeHazards, nav.HasLineOfSight, nowSec, prefMargin);
+                in dutyContext, activeHazards, nav.HasLineOfSight, nowSec, prefMargin,
+                mechanicsContext.RequiresVerifiedPath, in navexFeedback);
         }
 
         var targetPos = target.PositionYalms!.Value;
@@ -405,7 +410,15 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         }
         _lastTrackedTargetId = target.ObjectId;
 
-        var rawGroundLosClear = nav.HasLineOfSight is null || nav.HasLineOfSight(playerPos, targetPos);
+        var hasCollisionLos = _collision is { IsAvailable: true } && _collisionHasLoS is not null;
+        var suppressNavmeshEdgeLosInBossArena = mechanicsContext.HasActiveBoundedArena
+            || (dutyContext.IsBossArena && dutyContext.IsInsideBossArena && targetHitboxDist <= MeleeEnterRangeYalms);
+        // 具备真实 3D 碰撞视线时以其为准；处于机制有界平面首领场地或首领房近战贴脸距离内且无 3D 碰撞时，
+        // 不把导航网格边缘 QueryGroundHasLineOfSight=false 当作视线遮挡（避免 Boss 冲锋至场地边沿时触发假 los_blocked 抢锁；
+        // 真实遮挡仍由服务端 feedbackLosBlocked / 562 或真实 3D 碰撞兜底）。
+        var rawGroundLosClear = hasCollisionLos
+            ? _collisionHasLoS!(playerPos, targetPos)
+            : (suppressNavmeshEdgeLosInBossArena || nav.HasLineOfSight is null || nav.HasLineOfSight(playerPos, targetPos));
         var groundLosClear = _router.UpdateDebouncedGroundLos(rawGroundLosClear, nowSec);
         var losClear = groundLosClear && !feedbackLosBlocked;
         _router.UpdateFailedLosTracking(losClear, targetPos, in navexFeedback);
@@ -441,9 +454,19 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
 
         if (!losClear)
         {
-            desiredDest = _router.ResolveLosBlockedDestination(
-                playerPos, targetPos, combinedHitbox, party, player.ObjectId, activeHazards,
-                in nav, in navexFeedback, nowSec, hardMargin);
+            if (_collision is { IsAvailable: true } && _collisionHasLoS is not null
+                && TryFindLineOfSightUnblockPosition(
+                    playerPos, targetPos, _collisionHasLoS, out var losUnblockPos, isWalkable: nav.IsPointWalkable)
+                && CorridorNavexRouter.HorizontalDistance(playerPos, losUnblockPos) >= MinEffectiveMoveDeltaYalms)
+            {
+                desiredDest = losUnblockPos;
+            }
+            else
+            {
+                desiredDest = _router.ResolveLosBlockedDestination(
+                    playerPos, targetPos, combinedHitbox, party, player.ObjectId, activeHazards,
+                    in nav, in navexFeedback, nowSec, hardMargin);
+            }
         }
         else if (urgent && CorridorNavexRouter.HorizontalDistance(playerPos, desiredDest) < 1.5f)
         {
@@ -483,7 +506,14 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         }
 
         // 5. 拴绳钳位与最小位移死区校验。
-        desiredDest = _router.ApplyLeashClamp(playerPos, desiredDest, losClear, in dutyContext, in nav);
+        desiredDest = _router.ApplyLeashClamp(
+            playerPos,
+            desiredDest,
+            losClear,
+            in dutyContext,
+            in nav,
+            engagedTargetPos: partyOrPlayerInCombat ? targetPos : null,
+            engagedMaxAttackRangeYalms: partyOrPlayerInCombat ? plan.GoalMaxRange : 0f);
         var moveHorizontalDist = CorridorNavexRouter.HorizontalDistance(playerPos, desiredDest);
         var heightDelta = MathF.Abs(desiredDest.Y - playerPos.Y);
         if (moveHorizontalDist <= MinEffectiveMoveDeltaYalms && heightDelta <= NavexHeightDeltaThresholdYalms && losClear)
@@ -493,7 +523,9 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         }
 
         // 6. 混合路由与 Navex 锚点锁定。
-        var preferNavex = _router.UpdatePreferNavexHysteresis(moveHorizontalDist, heightDelta, groundLosClear, feedbackLosBlocked, nowSec);
+        // 执行端只允许沿核验路点走时，近距离也要锁定目的地，避免每帧按侧移后的位置重算站位。
+        var preferNavex = mechanicsContext.RequiresVerifiedPath
+            || _router.UpdatePreferNavexHysteresis(moveHorizontalDist, heightDelta, groundLosClear, feedbackLosBlocked, nowSec);
         if (preferNavex)
         {
             if (losClear
@@ -518,7 +550,7 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         if (!_router.TryEnsureSafeDestination(
             activeHazards, playerPos, targetPos, combinedHitbox, target.ObjectId, plan.NavexAnchorPos,
             groundLosClear, feedbackLosBlocked, in dutyContext, in nav, nowSec, prefMargin, hardMargin,
-            ref desiredDest, ref preferNavex))
+            ref desiredDest, ref preferNavex, mechanicsContext.RequiresVerifiedPath))
         {
             _goalChannel?.Clear();
             return RecordInactive(in diag, suppressMacroHold, "HazardBlocked", reason, target.ObjectId, targetHitboxDist, desiredDest, preferNavex);
@@ -663,7 +695,9 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         ReadOnlySpan<HazardPrimitive> activeHazards,
         Func<Vector3, Vector3, bool>? hasLineOfSight,
         float nowSec,
-        float prefMargin)
+        float prefMargin,
+        bool requiresVerifiedPath,
+        in CombatPositioningNavexFeedback navexFeedback)
     {
         if (!dutyContext.IsNonBossCombatHold || (!hasAnyLiveHostile && !localInCombat))
         {
@@ -671,7 +705,7 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
             return RecordInactive(in diag, false, !dutyContext.IsNonBossCombatHold ? "NotCombatHold" : "NoTargetNoNpcTank");
         }
 
-        if (!TryFindNpcTank(party, playerId, out var npcTankId, out var npcTankPos))
+        if (!TryFindNpcTank(party, playerId, allowHumanTank: diag.PartyOrPlayerInCombat, out var npcTankId, out var npcTankPos))
         {
             Reset();
             return RecordInactive(in diag, false, "NoTargetNoNpcTank");
@@ -702,7 +736,8 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         }
 
         var dest = CorridorNavexRouter.ComputeStandPoint(playerPos, npcTankPos, NpcTankTrailOffsetYalms);
-        if (dutyContext.LeashRadiusYalms > 0f && CorridorNavexRouter.IsFinite(dutyContext.AnchorPosition))
+        // 仅在尚未开战的探路跟随阶段按旧锚点拴绳钳位；已进入一波流交战且怪群拉离旧锚点时直接跟进坦克，避免停在旧路点外打不到怪。
+        if (!diag.PartyOrPlayerInCombat && dutyContext.LeashRadiusYalms > 0f && CorridorNavexRouter.IsFinite(dutyContext.AnchorPosition))
             dest = CorridorNavexRouter.ClampToRadius(dest, dutyContext.AnchorPosition, dutyContext.LeashRadiusYalms);
 
         var moveDist = CorridorNavexRouter.HorizontalDistance(playerPos, dest);
@@ -713,12 +748,13 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         }
 
         var losClear = hasLineOfSight is null || hasLineOfSight(playerPos, dest);
-        var preferNavex = _router.UpdatePreferNavexHysteresis(moveDist, MathF.Abs(dest.Y - playerPos.Y), losClear, false, nowSec);
+        var preferNavex = requiresVerifiedPath
+            || _router.UpdatePreferNavexHysteresis(moveDist, MathF.Abs(dest.Y - playerPos.Y), losClear, false, nowSec);
         if (preferNavex)
         {
             dest = _router.ResolveLockedNavexDestination(
                 playerPos, npcTankId, npcTankPos, dest, isLosBlocked: false,
-                CombatPositioningNavexFeedback.None, in dutyContext, activeHazards, nowSec, prefMargin);
+                in navexFeedback, in dutyContext, activeHazards, nowSec, prefMargin);
         }
         else
         {
@@ -814,19 +850,45 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
         return count;
     }
 
-    private static bool TryFindNpcTank(ReadOnlySpan<PartyMemberSnapshot> party, ulong playerId, out ulong npcTankId, out Vector3 npcTankPos)
+    private static bool TryFindNpcTank(
+        ReadOnlySpan<PartyMemberSnapshot> party,
+        ulong playerId,
+        bool allowHumanTank,
+        out ulong npcTankId,
+        out Vector3 npcTankPos)
     {
+        ulong humanTankId = 0UL;
+        var humanTankPos = default(Vector3);
+
         for (var i = 0; i < party.Length; i++)
         {
             ref readonly var m = ref party[i];
-            if (m.ObjectId != 0UL && m.ObjectId != playerId && m.IsNpcBuddy
-                && ResolveEffectiveRole(m.JobId, m.Role) == JobRole.Tank
-                && m.IsDead != true && m.PositionYalms is { } pos && CorridorNavexRouter.IsFinite(pos))
+            if (m.ObjectId == 0UL || m.ObjectId == playerId
+                || ResolveEffectiveRole(m.JobId, m.Role) != JobRole.Tank
+                || m.IsDead == true || m.PositionYalms is not { } pos || !CorridorNavexRouter.IsFinite(pos))
+            {
+                continue;
+            }
+
+            if (m.IsNpcBuddy)
             {
                 npcTankId = m.ObjectId;
                 npcTankPos = pos;
                 return true;
             }
+
+            if (allowHumanTank && humanTankId == 0UL)
+            {
+                humanTankId = m.ObjectId;
+                humanTankPos = pos;
+            }
+        }
+
+        if (humanTankId != 0UL)
+        {
+            npcTankId = humanTankId;
+            npcTankPos = humanTankPos;
+            return true;
         }
 
         npcTankId = 0UL;
@@ -1036,5 +1098,89 @@ public sealed class CombatPositioningController : ICombatFrameConsumer, ICombatP
 
         if (bestRanged > 0f && role is JobRole.MagicDps or JobRole.RangedDps or JobRole.Healer)
             primaryRange = bestRanged;
+    }
+
+    /// <summary>
+    /// 无 Navex 依赖的短半径 BFS 视线解锁（LoS unblock）回退求解器（零堆分配）：
+    /// 从玩家当前位置出发按 <paramref name="stepYalms"/> 网格扩张搜索至 <paramref name="maxRadiusYalms"/>，
+    /// 返回首个同时满足可选可行走检查与 <paramref name="hasLineOfSight"/> 的最近站位。
+    /// 合并后可直接接入 <c>IMemApiCollision.HasLineOfSight</c>（<c>0x4000</c> 掩码）。
+    /// </summary>
+    internal static bool TryFindLineOfSightUnblockPosition(
+        Vector3 playerPos,
+        Vector3 targetPos,
+        Func<Vector3, Vector3, bool> hasLineOfSight,
+        out Vector3 unblockPos,
+        float stepYalms = 1.5f,
+        float maxRadiusYalms = 6.0f,
+        Func<Vector3, bool>? isWalkable = null)
+    {
+        unblockPos = playerPos;
+        if (hasLineOfSight(playerPos, targetPos))
+            return true;
+
+        var step = stepYalms > 0.25f && float.IsFinite(stepYalms) ? stepYalms : 1.5f;
+        var maxR = maxRadiusYalms >= step && float.IsFinite(maxRadiusYalms) ? maxRadiusYalms : step * 4f;
+        var gridRadius = Math.Clamp((int)MathF.Ceiling(maxR / step), 1, 8);
+        var side = (gridRadius * 2) + 1;
+        var maxNodes = side * side;
+        var maxRSq = maxR * maxR;
+
+        Span<int> queueX = maxNodes <= 289 ? stackalloc int[maxNodes] : new int[maxNodes];
+        Span<int> queueZ = maxNodes <= 289 ? stackalloc int[maxNodes] : new int[maxNodes];
+        Span<bool> visited = maxNodes <= 289 ? stackalloc bool[maxNodes] : new bool[maxNodes];
+        ReadOnlySpan<int> dx = [1, -1, 0, 0, 1, 1, -1, -1];
+        ReadOnlySpan<int> dz = [0, 0, 1, -1, 1, -1, 1, -1];
+
+        var head = 0;
+        var tail = 0;
+        queueX[tail] = 0;
+        queueZ[tail] = 0;
+        tail++;
+        visited[(gridRadius * side) + gridRadius] = true;
+
+        while (head < tail)
+        {
+            var cx = queueX[head];
+            var cz = queueZ[head];
+            head++;
+
+            for (var d = 0; d < 8; d++)
+            {
+                var nx = cx + dx[d];
+                var nz = cz + dz[d];
+                if (nx < -gridRadius || nx > gridRadius || nz < -gridRadius || nz > gridRadius)
+                    continue;
+
+                var vIdx = ((nz + gridRadius) * side) + (nx + gridRadius);
+                if (visited[vIdx])
+                    continue;
+                visited[vIdx] = true;
+
+                var offX = nx * step;
+                var offZ = nz * step;
+                if ((offX * offX) + (offZ * offZ) > maxRSq)
+                    continue;
+
+                var candidate = new Vector3(playerPos.X + offX, playerPos.Y, playerPos.Z + offZ);
+                if (isWalkable is not null && !isWalkable(candidate))
+                    continue;
+
+                if (hasLineOfSight(candidate, targetPos))
+                {
+                    unblockPos = candidate;
+                    return true;
+                }
+
+                if (tail < maxNodes)
+                {
+                    queueX[tail] = nx;
+                    queueZ[tail] = nz;
+                    tail++;
+                }
+            }
+        }
+
+        return false;
     }
 }

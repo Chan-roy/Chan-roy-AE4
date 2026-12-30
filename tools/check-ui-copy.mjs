@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const GUIDE_REF = 'docs/conventions/comments-and-i18n.md'
 
 const HINT_KEY_RE = /(?:_hint|_help|_tip|_desc|\.help|\.tip|\.desc|\.subtitle|_subtitle|_tagline|Desc)$/
-const HINT_PREFIX_RE = /^(?:integrations\.(?:bmr_auto_|ipc_)|target_selector\.scenes\.|automation\.occult_crescent\.(?:followups|consumable|starfall)$)/
+const HINT_PREFIX_RE = /^(?:integrations\.ipc_|target_selector\.scenes\.|automation\.occult_crescent\.(?:followups|consumable|starfall)$)/
 
 const MESSAGE_OR_OPTION_RE = /(?:_err_|_error|_failed|_empty|_missing|_fault|_unsaved|_status|_summary|_badge|_active$|_toast$|_confirm$|_recording$|_disabled$|_repeat$|_detail$|_loaded$|_root$|_flags$|_timers$|_notice\.|_pending|_reload|_available|_unavailable|_unknown$|_not_applicable$|_no_|\.(?:no_matches|no_recordings)$|_since$|_maintenance$|_tooltip$|_commits$)/
 const MESSAGE_PREFIX_RE = /^(?:waymark_peers\.|updater\.(?:loader\.|notice\.|core\.diff|optional\.meta|optional\.diff|busy|minLoader|disabled|cancelled|rollback|failed|checking|loading|optionalEmpty)|combat\.(?:no_rotation|no_casting|acr_setting|timeline_diag_|timeline_repo_err_|timeline_repo_dir_|timeline_repo_effect_|timeline_repo_root|timeline_load_|timeline_script_|timeline_studio_|overview_popup_|overview_clickthrough|hub_panel_|drawer_not_applicable|drawer_modified_default|hotkey_tile_|overlay_gate_|overlay_hotkey_|overlay_drag_|queue_counts)|online_data\.(?:downloaded_at|checked_at|entry_count|cached_after|waiting|record_unavailable|no_)|ai\.[^.]+\.(?:opener\.|burst_mode\.|potion_cadence\.|harvest_moon_mode\.|debug\.))/
@@ -16,6 +16,7 @@ const FORBIDDEN_TERMS = [
   ['时间线', '时间轴'],
   ['卫月', 'Dalamud（或省略）'],
   ['轮换', '循环 / 战斗循环'],
+  ['雅尔姆', '米'],
   ['意念药', '爆发药'],
   ['意力药', '爆发药'],
   ['意力之宝药', '爆发药'],
@@ -132,6 +133,9 @@ export function validateLocPair(label, zhObj, enObj, options = {}) {
     const withoutTrialName = zhVal.replaceAll('木人讨伐歼灭战', '')
     if (withoutTrialName.includes('木人')) {
       errors.push(`${label}:${key}: 禁用词「木人」，请改用「训练假人」`)
+    }
+    if (/\d\s*码/.test(zhVal)) {
+      errors.push(`${label}:${key}: 距离单位禁用「码」，请改用「米」`)
     }
     for (const [bad, good] of FORBIDDEN_TERMS) {
       if (zhVal.includes(bad)) {

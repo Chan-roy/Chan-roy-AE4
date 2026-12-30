@@ -88,7 +88,6 @@ public sealed class TimelineV4Wave2RuntimeTests
     public async Task DeclareOptionAndSelectTimeline_PersistAndFallbackSafely()
     {
         using var dir = new TemporaryDirectory();
-        var timelinesRoot = Path.Combine(dir.Path, "Timelines");
         var encounterJson = """
             {
               "schemaVersion": 4,
@@ -105,19 +104,24 @@ public sealed class TimelineV4Wave2RuntimeTests
               }
             }
             """;
-        var encounterDir = Path.Combine(timelinesRoot, "encounters", "default");
-        Directory.CreateDirectory(encounterDir);
-        var encounterPath = Path.Combine(encounterDir, "fru.encounter.json");
-        File.WriteAllText(encounterPath, encounterJson);
+        var encDirA = TimelinePackTestFixture.DutyTimelineDir(dir.Path, "fru-a");
+        var encDirB = TimelinePackTestFixture.DutyTimelineDir(dir.Path, "fru-b");
+        Directory.CreateDirectory(encDirA);
+        Directory.CreateDirectory(encDirB);
+        var encounterPath = Path.Combine(encDirA, "encounter.json");
+        File.WriteAllText(encounterPath, encounterJson.Replace("\"id\": \"fru\"", "\"id\": \"fru-a\""));
+        var encounterPathB = Path.Combine(encDirB, "encounter.json");
+        File.WriteAllText(encounterPathB, encounterJson.Replace("\"id\": \"fru\"", "\"id\": \"fru-b\""));
         using var encDoc = JsonDocument.Parse(encounterJson);
         var encounterHash = TimelineScheduleHash.Of(
             TimelineScheduleReader.Read(encDoc.RootElement.GetProperty("schedule"), encounterPath));
 
-        var jobDir = Path.Combine(timelinesRoot, "jobs", TestTerritoryId.ToString(), "bard");
-        var scriptsDir = Path.Combine(jobDir, "scripts");
-        Directory.CreateDirectory(scriptsDir);
+        var jobDirA = TimelinePackTestFixture.JobDir(dir.Path, "fru-a", "bard");
+        var jobDirB = TimelinePackTestFixture.JobDir(dir.Path, "fru-b", "bard");
+        Directory.CreateDirectory(jobDirA);
+        Directory.CreateDirectory(jobDirB);
 
-        File.WriteAllText(Path.Combine(scriptsDir, "OptScript.cs"), """
+        const string optScriptSource = """
             using AEAssist4.CombatRoutine.Contracts;
             namespace Wave2OptScripts;
             public sealed class OptScript : ITimelineJobScript
@@ -141,30 +145,33 @@ public sealed class TimelineV4Wave2RuntimeTests
                         context.InvokeCommand("cmd.trim");
                 }
             }
-            """);
+            """;
+        File.WriteAllText(Path.Combine(jobDirA, "OptScriptBeta.cs"), optScriptSource);
+        File.WriteAllText(Path.Combine(jobDirB, "OptScript.cs"), optScriptSource);
 
-        File.WriteAllText(Path.Combine(jobDir, "alpha.job.json"), $$"""
+        File.WriteAllText(Path.Combine(jobDirA, "alpha.job.json"), $$"""
             {
               "schemaVersion": 4,
               "kind": "job",
               "acrId": "bard",
-              "encounterId": "fru",
+              "encounterId": "fru-a",
               "encounterHash": "{{encounterHash}}",
-              "scripts": [ "scripts/OptScript.cs" ]
+              "scripts": [ "OptScriptBeta.cs" ]
             }
             """);
 
-        File.WriteAllText(Path.Combine(jobDir, "beta.job.json"), $$"""
+        File.WriteAllText(Path.Combine(jobDirB, "beta.job.json"), $$"""
             {
               "schemaVersion": 4,
               "kind": "job",
               "acrId": "bard",
-              "encounterId": "fru",
+              "encounterId": "fru-b",
               "encounterHash": "{{encounterHash}}",
-              "scripts": [ "scripts/OptScript.cs" ]
+              "scripts": [ "OptScript.cs" ]
             }
             """);
 
+        TimelinePackTestFixture.EnsureIndex(dir.Path, TestTerritoryId);
         var config = new Configuration();
         var pluginInterface = CombatRoutineServiceStubs.PluginInterface();
         var (rotation, uiSession) = CreateLoadedRotation(dir.Path, "bard", ["cmd.9rf", "cmd.10rf", "cmd.trim"]);
@@ -172,24 +179,23 @@ public sealed class TimelineV4Wave2RuntimeTests
         var dispatcher = new CapturingDispatcher();
 
         // 预先放入非法选项覆盖值：加载时应回退默认值 "9rf"。
-        config.CombatRoutine.SetTimelineOption(TestTerritoryId, "bard", "beta.job", "route", "invalid-val");
+        config.CombatRoutine.SetTimelineOption(TestTerritoryId, "bard", "beta", "route", "invalid-val");
 
         using (var coordinator1 = new TimelineSessionCoordinator(
-            new EncounterTimelineLoader(), pluginInterface, configuration: config))
+            new EncounterTimelineLoader(), pluginInterface, configuration: config, pathLayout: TimelinePackTestFixture.CreateLayout(dir.Path)))
         {
-            coordinator1.SetTimelinesDirectory(timelinesRoot);
             var interpreter1 = new TimelineInterpreter();
 
             coordinator1.Tick(MakeFrame(1000, inCombat: true), rotation, interpreter1, dispatcher);
-            Assert.Equal("alpha.job", coordinator1.ActiveTimelineName);
+            Assert.Equal("alpha", coordinator1.ActiveTimelineName);
             Assert.Equal("9rf", coordinator1.GetOptionValue("route"));
             Assert.Contains("cmd.9rf", dispatcher.Commands);
 
-            // 切换到 beta.job 并持久化，随后改选项 route=10rf、trim=true。
-            coordinator1.SelectTimeline("beta.job");
+            // 切换到 beta 并持久化，随后改选项 route=10rf、trim=true。
+            coordinator1.SelectTimeline("beta");
             dispatcher.Commands.Clear();
             coordinator1.Tick(MakeFrame(1100, inCombat: true), rotation, interpreter1, dispatcher);
-            Assert.Equal("beta.job", coordinator1.ActiveTimelineName);
+            Assert.Equal("beta", coordinator1.ActiveTimelineName);
             Assert.Equal("9rf", coordinator1.GetOptionValue("route")); // 非法覆盖已安全回退默认值
 
             Assert.True(coordinator1.SetOptionValue("route", "10rf"));
@@ -205,12 +211,11 @@ public sealed class TimelineV4Wave2RuntimeTests
         // 新建协调器实例（模拟重启/重进）：应自动恢复持久化选择 beta.job 及选项 10rf / true。
         dispatcher.Commands.Clear();
         using var coordinator2 = new TimelineSessionCoordinator(
-            new EncounterTimelineLoader(), pluginInterface, configuration: config);
-        coordinator2.SetTimelinesDirectory(timelinesRoot);
+            new EncounterTimelineLoader(), pluginInterface, configuration: config, pathLayout: TimelinePackTestFixture.CreateLayout(dir.Path));
         var interpreter2 = new TimelineInterpreter();
         coordinator2.Tick(MakeFrame(2000, inCombat: true), rotation, interpreter2, dispatcher);
 
-        Assert.Equal("beta.job", coordinator2.ActiveTimelineName);
+        Assert.Equal("beta", coordinator2.ActiveTimelineName);
         Assert.Equal("10rf", coordinator2.GetOptionValue("route"));
         Assert.Equal("true", coordinator2.GetOptionValue("trim"));
         Assert.Contains("cmd.10rf", dispatcher.Commands);
@@ -369,8 +374,7 @@ public sealed class TimelineV4Wave2RuntimeTests
         var enemyA = MakeEnemy(10, dataId: 17827, x: 5f, hp: 1000, maxHp: 5000);
         var enemyB = MakeEnemy(20, dataId: 17829, x: 10f, hp: 5000, maxHp: 5000);
         var enemyC = MakeEnemy(30, dataId: 17833, x: 15f, hp: 9000, maxHp: 9000);
-        var invuln = new HashSet<uint> { 775 };
-        var selector = new TargetSelectorService(config, memTarget, [], () => invuln);
+        var selector = new TargetSelectorService(config, memTarget, []);
 
         var schedule = new TimelineSchedule(
             60_000, [], [],
@@ -383,7 +387,7 @@ public sealed class TimelineV4Wave2RuntimeTests
 
         CombatFrame BuildTargetFrame(long atMs, ulong? currentTarget, bool cInvulnerable = false, bool cUntargetable = false)
         {
-            var c = cUntargetable ? enemyC with { IsTargetable = false } : enemyC;
+            var c = enemyC with { IsTargetable = !cUntargetable, IsInvincible = cInvulnerable };
             EntitySnapshot[] entities = [enemyA, enemyB, c];
             StatusSnapshot[] statuses = cInvulnerable
                 ? [new StatusSnapshot(30, 775, 1, 10_000, 1)]
@@ -494,19 +498,17 @@ public sealed class TimelineV4Wave2RuntimeTests
               }
             }
             """;
-        var aoeTimelinesRoot = Path.Combine(dir.Path, "Timelines");
-        var encounterDir = Path.Combine(aoeTimelinesRoot, "encounters", "default");
+        var encounterDir = TimelinePackTestFixture.DutyTimelineDir(dir.Path, "aoe");
         Directory.CreateDirectory(encounterDir);
-        var encPath = Path.Combine(encounterDir, "aoe.encounter.json");
+        var encPath = Path.Combine(encounterDir, "encounter.json");
         File.WriteAllText(encPath, encounterJson);
         using var aoeEncDoc = JsonDocument.Parse(encounterJson);
         var hash = TimelineScheduleHash.Of(
             TimelineScheduleReader.Read(aoeEncDoc.RootElement.GetProperty("schedule"), encPath));
 
-        var jobDir = Path.Combine(aoeTimelinesRoot, "jobs", TestTerritoryId.ToString(), "bard");
-        var scriptsDir = Path.Combine(jobDir, "scripts");
-        Directory.CreateDirectory(scriptsDir);
-        File.WriteAllText(Path.Combine(scriptsDir, "AoeToggle.cs"), """
+        var jobDir = TimelinePackTestFixture.JobDir(dir.Path, "aoe", "bard");
+        Directory.CreateDirectory(jobDir);
+        File.WriteAllText(Path.Combine(jobDir, "AoeToggle.cs"), """
             using AEAssist4.CombatRoutine.Contracts;
             namespace Wave2AoeScripts;
             public sealed class AoeToggleScript : ITimelineJobScript
@@ -526,13 +528,13 @@ public sealed class TimelineV4Wave2RuntimeTests
               "acrId": "bard",
               "encounterId": "aoe",
               "encounterHash": "{{hash}}",
-              "scripts": [ "scripts/AoeToggle.cs" ]
+              "scripts": [ "AoeToggle.cs" ]
             }
             """);
+        TimelinePackTestFixture.EnsureIndex(dir.Path, TestTerritoryId);
 
         using var coordinator = new TimelineSessionCoordinator(
-            new EncounterTimelineLoader(), CombatRoutineServiceStubs.PluginInterface(), configuration: config);
-        coordinator.SetTimelinesDirectory(aoeTimelinesRoot);
+            new EncounterTimelineLoader(), CombatRoutineServiceStubs.PluginInterface(), configuration: config, pathLayout: TimelinePackTestFixture.CreateLayout(dir.Path));
         var interpreter = new TimelineInterpreter();
         var dispatcher = new CapturingDispatcher();
 
@@ -688,14 +690,14 @@ public sealed class TimelineV4Wave2RuntimeTests
 
         interpreter.Tick(MakeFrame(1000, inCombat: true));
 
-        // elapsed=1000：两条同名窗口监听同帧派发，派发时各自挂上确认槽位。
+        // elapsed=1000：两条同名窗口监听同帧派发，受理前延迟挂确认槽位（避免被拒时每帧刷 created/cancelled 垃圾日志）。
         interpreter.Tick(MakeFrame(2000, inCombat: true));
         Assert.Equal(2, interpreter.DrainDispatched().Length);
         var acceptedWatch = interpreter.GetDispatchedWatchIndex(0);
         var rejectedWatch = interpreter.GetDispatchedWatchIndex(1);
-        Assert.Equal(2, interpreter.PendingConfirmations);
+        Assert.Equal(0, interpreter.PendingConfirmations);
 
-        // 第一条受理、第二条被拒：被拒只撤自己那个槽位，不会误删同帧同名已受理的确认。
+        // 第一条受理才挂确认槽位、第二条被拒不创建也不撤槽位，不会误删同帧同名已受理的确认。
         interpreter.ReportDispatchedCommandResult(acceptedWatch, accepted: true);
         interpreter.ReportDispatchedCommandResult(rejectedWatch, accepted: false);
         Assert.Equal(1, interpreter.PendingConfirmations);

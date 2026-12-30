@@ -477,6 +477,20 @@ public sealed class SageCombatRunTests
     }
 
     [Fact]
+    public void InvincibleBossAllowsPneumaForPartyHealingOnly()
+    {
+        var world = World(100, Ally(FirstAlly, 2, 60, 4), Ally(FirstAlly + 1, 3, 60, 5), Ally(FirstAlly + 2, 4, 62, 6));
+        world.SetGauge(new(JobGaugeKind.Sage, 1, null) { Sage = new(0, 0, false, 15_000) });
+        var entities = world.Entities.ToArray();
+        entities[1] = entities[1] with { Snapshot = entities[1].Snapshot with { IsInvincible = true } };
+        world.SetEntities(entities);
+        var attempts = Run(world, 6_000, mitigate: false, heal: true, autoKardia: false);
+        var heal = Assert.Single(attempts, action => action.TargetObjectId == Enemy);
+        Assert.Equal(SageActions.Pneuma.CanonicalId, heal.ActualId);
+        Assert.Equal(Enemy, world.CurrentTargetObjectId);
+    }
+
+    [Fact]
     public void TimelinePreMitigatesTankBusterAndHeavyGroupHurtUsesZoeAndPneuma()
     {
         var tank = Ally(FirstAlly, 2, 100, 4);
@@ -1168,6 +1182,50 @@ public sealed class SageCombatRunTests
             var rescueDecision = rotation.Resolve(lowMpFrame, ogcdKey, epoch);
             Assert.Equal(ResolverOutcome.Execute, rescueDecision.Outcome);
             Assert.Equal(SageActions.Rhizomata.Key, rescueDecision.Intent.ActionKey);
+
+            // 坦克 75% 血带关心时，非紧急拯救（Soteria）不得抢占爆发药与心神风息，但在输出 oGCD 冷却后正常织入。
+            var chippedTank = Ally(FirstAlly, 2, 75, 5);
+            var soteriaBurstFrame = BuildResolveFrame(
+                rotation.ActionCatalog,
+                playerMp: 10_000,
+                isMoving: false,
+                allies: [chippedTank],
+                enemies: [Hostile(Enemy, 3, dummy: true).Snapshot],
+                statuses: [new StatusSnapshot(chippedTank.ObjectId, SageJobFacts.KardionStatus, 1, 0, 1)],
+                gauge: new SageGauge(1, 0, false, 15_000),
+                canSubmitGcd: false,
+                canSubmitOgcd: true,
+                onCooldownActionKeys: ["rhizomata"]) with
+            {
+                AutoPotionEnabled = true,
+                ExecutionWindow = new ExecutionWindow(0, 2_500, 1_200, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, false, true, false, false, false)
+            };
+            var potionBeatsSoteria = rotation.Resolve(soteriaBurstFrame, ogcdKey, epoch);
+            Assert.Equal(ResolverOutcome.Execute, potionBeatsSoteria.Outcome);
+            Assert.Equal(SageActions.Potion.Key, potionBeatsSoteria.Intent.ActionKey);
+
+            var psycheBeatsSoteria = rotation.Resolve(soteriaBurstFrame with { AutoPotionEnabled = false }, ogcdKey, epoch);
+            Assert.Equal(ResolverOutcome.Execute, psycheBeatsSoteria.Outcome);
+            Assert.Equal(SageActions.Psyche.Key, psycheBeatsSoteria.Intent.ActionKey);
+
+            var soteriaWhenFreeFrame = BuildResolveFrame(
+                rotation.ActionCatalog,
+                playerMp: 10_000,
+                isMoving: false,
+                allies: [chippedTank],
+                enemies: [Hostile(Enemy, 3, dummy: true).Snapshot],
+                statuses: [new StatusSnapshot(chippedTank.ObjectId, SageJobFacts.KardionStatus, 1, 0, 1)],
+                gauge: new SageGauge(1, 0, false, 15_000),
+                canSubmitGcd: false,
+                canSubmitOgcd: true,
+                onCooldownActionKeys: ["psyche", "rhizomata"]) with
+            {
+                AutoPotionEnabled = false,
+                ExecutionWindow = new ExecutionWindow(0, 2_500, 1_200, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, false, true, false, false, false)
+            };
+            var soteriaDecision = rotation.Resolve(soteriaWhenFreeFrame, ogcdKey, epoch);
+            Assert.Equal(ResolverOutcome.Execute, soteriaDecision.Outcome);
+            Assert.Equal(SageActions.Soteria.Key, soteriaDecision.Intent.ActionKey);
             return true;
         });
     }

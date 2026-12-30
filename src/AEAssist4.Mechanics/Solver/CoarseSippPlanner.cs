@@ -24,6 +24,12 @@ internal static class CoarseSippPlanner
     {
         var res = MathF.Max(1.0f, cfg.CoarseResolutionYalms);
         domain.GetSearchAabb(selfPos, 18f, out var rawMin, out var rawMax);
+        if (!domain.Arena.IsUnbounded && !domain.Arena.ContainsPlayer(selfPos)
+            && domain.Arena.SignedDistanceInside(selfPos, applyPlayerInset: false) >= -30f)
+        {
+            rawMin = Vector2.Min(rawMin, selfPos);
+            rawMax = Vector2.Max(rawMax, selfPos);
+        }
         var pad = res * 1.5f;
         var paddedMin = rawMin - new Vector2(pad, pad);
         var max = rawMax + new Vector2(pad, pad);
@@ -31,15 +37,15 @@ internal static class CoarseSippPlanner
             ? new Vector2(MathF.Floor(paddedMin.X / res) * res, MathF.Floor(paddedMin.Y / res) * res)
             : paddedMin;
 
-        var cols = Math.Clamp((int)MathF.Ceiling((max.X - min.X) / res), 4, 48);
-        var rows = Math.Clamp((int)MathF.Ceiling((max.Y - min.Y) / res), 4, 48);
+        var cols = Math.Max(4, (int)MathF.Ceiling((max.X - min.X) / res));
+        var rows = Math.Max(4, (int)MathF.Ceiling((max.Y - min.Y) / res));
         while (cols * rows > SolverWorkspace.MaxCells)
         {
             res += 0.25f;
             if (domain.Arena.IsUnbounded)
                 min = new Vector2(MathF.Floor(paddedMin.X / res) * res, MathF.Floor(paddedMin.Y / res) * res);
-            cols = Math.Clamp((int)MathF.Ceiling((max.X - min.X) / res), 4, 48);
-            rows = Math.Clamp((int)MathF.Ceiling((max.Y - min.Y) / res), 4, 48);
+            cols = Math.Max(4, (int)MathF.Ceiling((max.X - min.X) / res));
+            rows = Math.Max(4, (int)MathF.Ceiling((max.Y - min.Y) / res));
         }
 
         ws.GridOrigin = min;
@@ -72,16 +78,29 @@ internal static class CoarseSippPlanner
         for (var hIdx = 0; hIdx < hazardCount; hIdx++)
         {
             ref readonly var h = ref ws.Hazards[hIdx];
-            h.ComputeAabb(out var hMin, out var hMax, cfg.SafetyMarginYalms + cellRadius);
+            var startBit = Math.Clamp((int)MathF.Floor(MathF.Max(0f, h.StartSec - cfg.SnapshotCushionSec - nowSec) / dt), 0, TimeBitCount - 1);
+            var endBit = Math.Clamp((int)MathF.Ceiling(MathF.Max(0f, h.EndSec - nowSec) / dt), 0, TimeBitCount - 1);
+            var blockedMask = endBit >= startBit ? BuildRangeMask(startBit, endBit) : 0UL;
+            var inverted = h.IsInvertedSafeZone;
+            var expand = cfg.SafetyMarginYalms + cellRadius;
+            if (inverted && h.IsMovingOrRotating)
+            {
+                // 覆盖生效前和失效后的相邻采样时段。
+                var overhang = MathF.Max(h.StartSec - (nowSec + startBit * dt), (nowSec + endBit * dt) - h.EndSec);
+                expand += h.LinearVelocity.Length() * MathF.Max(0f, overhang);
+            }
+            h.ComputeAabb(out var hMin, out var hMax, expand);
             var c0 = Math.Clamp((int)MathF.Floor((hMin.X - min.X) / res), 0, cols - 1);
             var c1 = Math.Clamp((int)MathF.Floor((hMax.X - min.X) / res), 0, cols - 1);
             var r0 = Math.Clamp((int)MathF.Floor((hMin.Y - min.Y) / res), 0, rows - 1);
             var r1 = Math.Clamp((int)MathF.Floor((hMax.Y - min.Y) / res), 0, rows - 1);
             var hBit = 1UL << hIdx;
 
-            for (var r = r0; r <= r1; r++)
+            var lastRow = inverted ? rows - 1 : r1;
+            var lastCol = inverted ? cols - 1 : c1;
+            for (var r = inverted ? 0 : r0; r <= lastRow; r++)
             {
-                for (var c = c0; c <= c1; c++)
+                for (var c = inverted ? 0 : c0; c <= lastCol; c++)
                 {
                     var idx = (r * cols) + c;
                     ref var cell = ref ws.Cells[idx];
@@ -89,11 +108,17 @@ internal static class CoarseSippPlanner
                         continue;
 
                     cell.HazardMask |= hBit;
-                    var center = GetCellCenter(ws, idx);
-                    var startBit = Math.Clamp((int)MathF.Floor(MathF.Max(0f, h.StartSec - cfg.SnapshotCushionSec - nowSec) / dt), 0, TimeBitCount - 1);
-                    var endBit = Math.Clamp((int)MathF.Ceiling(MathF.Max(0f, h.EndSec - nowSec) / dt), 0, TimeBitCount - 1);
                     if (endBit < startBit)
                         continue;
+
+                    // 移动期间，安全区外侧始终不可通行。
+                    if (inverted && (c < c0 || c > c1 || r < r0 || r > r1))
+                    {
+                        cell.SafeTimeMask &= ~blockedMask;
+                        continue;
+                    }
+
+                    var center = GetCellCenter(ws, idx);
 
                     if (h.IsMovingOrRotating && endBit > startBit)
                     {
@@ -136,8 +161,7 @@ internal static class CoarseSippPlanner
                         }
                         if (sdf < 0f)
                         {
-                            var mask = BuildRangeMask(startBit, endBit);
-                            cell.SafeTimeMask &= ~mask;
+                            cell.SafeTimeMask &= ~blockedMask;
                         }
                         else if (sdf <= cellRadius)
                         {
@@ -161,7 +185,8 @@ internal static class CoarseSippPlanner
         out int expandedNodes,
         float earliestThreatSec = float.PositiveInfinity,
         bool hasPrevTarget = false,
-        Vector2 prevTarget = default)
+        Vector2 prevTarget = default,
+        bool enforceJointHorizon = false)
     {
         var emptyHard = HardConstraintBuffer.Empty;
         var inactiveValue = CombatValueField.None;
@@ -169,7 +194,7 @@ internal static class CoarseSippPlanner
             ws, in domain, startPos, in goal, in emptyHard, in inactiveValue,
             useLayeredObjective: false, inActiveStationAnchor: goal.IsInActiveStationAnchor,
             speed, nowSec, in cfg, out goalNodeIndex, out expandedNodes,
-            earliestThreatSec, hasPrevTarget, prevTarget);
+            earliestThreatSec, hasPrevTarget, prevTarget, enforceJointHorizon);
     }
 
     public static bool Search(
@@ -188,7 +213,8 @@ internal static class CoarseSippPlanner
         out int expandedNodes,
         float earliestThreatSec = float.PositiveInfinity,
         bool hasPrevTarget = false,
-        Vector2 prevTarget = default)
+        Vector2 prevTarget = default,
+        bool enforceJointHorizon = false)
     {
         ws.BeginSippSearch();
         goalNodeIndex = -1;
@@ -235,49 +261,66 @@ internal static class CoarseSippPlanner
 
             // 终止判定：当前格已满足目标且在整个威胁与驻留视界内安全（避免把即将命中的起点格或邻格误判安全）。
             var arrivalAbsSec = nowSec + cur.ArrivalTimeSec;
-            var evalHorizonSec = float.IsFinite(earliestThreatSec) && earliestThreatSec > arrivalAbsSec
-                ? MathF.Max(cfg.TerminalDwellSec, (earliestThreatSec - arrivalAbsSec) + 0.1f)
+            var horizonFloorSec = enforceJointHorizon
+                ? MathF.Max(MathF.Max(0.1f, cfg.TerminalDwellSec), (nowSec + cfg.L0HorizonSafeSec) - arrivalAbsSec)
                 : MathF.Max(0.1f, cfg.TerminalDwellSec);
+            var evalHorizonSec = float.IsFinite(earliestThreatSec) && earliestThreatSec > arrivalAbsSec
+                ? MathF.Max(horizonFloorSec, (earliestThreatSec - arrivalAbsSec) + 0.1f)
+                : horizonFloorSec;
             var minSdf = EvaluateCellHorizonSafety(ws, curCenter, arrivalAbsSec, evalHorizonSec, cfg);
             var requiredDwellSec = MathF.Min(cfg.TerminalDwellSec, 0.5f);
+            if (enforceJointHorizon && nowSec + cfg.L0HorizonSafeSec > arrivalAbsSec)
+                requiredDwellSec = MathF.Max(requiredDwellSec, (nowSec + cfg.L0HorizonSafeSec) - arrivalAbsSec);
             if (float.IsFinite(earliestThreatSec) && earliestThreatSec > arrivalAbsSec)
                 requiredDwellSec = MathF.Max(requiredDwellSec, (earliestThreatSec - arrivalAbsSec) + 0.1f);
             var dwellOk = cur.IntervalId != 255 && (curEnd - cur.ArrivalTimeSec) >= requiredDwellSec && minSdf >= 0f;
 
             // Stage 0 避险不变量：若存在迫使离场的未来最早威胁（earliestThreatSec > nowSec），
-            // 合法的 Stage 0 安全落点必须在 earliestThreatSec 之前抵达，禁止“先出圈躲完再回踩旧 AoE”以低成本误赢竞价。
+            // 合法的 Stage 0 安全落点必须在 earliestThreatSec 之前抵达，硬拒绝晚到目标。
             var arrivedAfterEarliestThreat = float.IsFinite(earliestThreatSec)
                 && earliestThreatSec > nowSec + 0.05f
                 && arrivalAbsSec > earliestThreatSec + 0.05f;
-            var lateArrivalPenalty = arrivedAfterEarliestThreat ? 200f : 0f;
 
             var hysteresisRadius = MathF.Max(0.75f, ws.GridResolution * 0.8f);
             var hysteresisBonus = hasPrevTarget && Vector2.Distance(curCenter, prevTarget) <= hysteresisRadius ? 0.35f : 0f;
-            if (dwellOk)
+            if (!arrivedAfterEarliestThreat && dwellOk && ws.Cells[cur.CellIndex].IsWalkable)
             {
-                var ctg = ws.ActiveFutureHazardCount > 0
-                    ? MultiWaveLookahead.ComputeTwoStepCostToGo(ws, in domain, curCenter, arrivalAbsSec, stage0RefEndSec, in combatValue, in cfg)
-                    : 0f;
                 var goalSatisfied = useLayeredObjective
                     ? hardConstraints.IsAllSatisfiedAt(curCenter, inActiveStationAnchor, arrivalAbsSec)
                     : (goal.Kind == GoalKind.None || goal.IsSatisfiedAt(curCenter, inActiveStationAnchor));
-                var fullySatisfied = !arrivedAfterEarliestThreat
-                    && goalSatisfied
+                var fullySatisfied = goalSatisfied
                     && (!combatValue.IsActive || combatValue.IsWithinAttackRange(curCenter));
 
-                float score;
-                if (useLayeredObjective || combatValue.IsActive)
+                var hardPen = useLayeredObjective || combatValue.IsActive
+                    ? hardConstraints.EvaluatePenalty(curCenter, inActiveStationAnchor, arrivalAbsSec)
+                    : 0f;
+                var baseScore = useLayeredObjective || combatValue.IsActive
+                    ? hardPen + (combatValue.IsActive
+                        ? combatValue.EvaluateCost(curCenter, startPos, minSdf, stage1CostToGo: 0f, pathLengthOverrideYalms: cur.GCost)
+                        : cur.GCost) - hysteresisBonus
+                    : cur.GCost + goal.EvaluateCost(curCenter, startPos, minSdf, extraPenalty: 0f) + (goalSatisfied ? 0f : 2f) - hysteresisBonus;
+
+                var score = baseScore;
+                // 已验证 CombatValueField.EvaluateCost 与 GoalSpec.EvaluateCost 对 ctg >= 0 单调非减；
+                // 若乐观下界（ctg = 0）已无法超越当前最优解，直接跳过昂贵的双步前瞻计算。
+                if (ws.ActiveFutureHazardCount > 0 && !(bestGoalNode >= 0 && baseScore >= bestGoalScore))
                 {
-                    var hardPen = hardConstraints.EvaluatePenalty(curCenter, inActiveStationAnchor, arrivalAbsSec);
-                    var cvCost = combatValue.IsActive
-                        ? combatValue.EvaluateCost(curCenter, startPos, minSdf, ctg, pathLengthOverrideYalms: cur.GCost)
-                        : cur.GCost + (MultiWaveLookahead.DefaultStage1CostToGoWeight * ctg);
-                    score = hardPen + cvCost + lateArrivalPenalty - hysteresisBonus;
-                }
-                else
-                {
-                    var ctgPenalty = ctg > 0f ? MultiWaveLookahead.DefaultStage1CostToGoWeight * ctg : 0f;
-                    score = cur.GCost + goal.EvaluateCost(curCenter, startPos, minSdf, ctgPenalty) + (goalSatisfied ? 0f : 2f) + lateArrivalPenalty - hysteresisBonus;
+                    var ctg = MultiWaveLookahead.ComputeTwoStepCostToGo(ws, in domain, curCenter, arrivalAbsSec, stage0RefEndSec, in combatValue, in cfg);
+                    if (ctg > 0f && float.IsFinite(ctg))
+                    {
+                        if (useLayeredObjective || combatValue.IsActive)
+                        {
+                            var cvCost = combatValue.IsActive
+                                ? combatValue.EvaluateCost(curCenter, startPos, minSdf, ctg, pathLengthOverrideYalms: cur.GCost)
+                                : cur.GCost + (MultiWaveLookahead.DefaultStage1CostToGoWeight * ctg);
+                            score = hardPen + cvCost - hysteresisBonus;
+                        }
+                        else
+                        {
+                            var ctgPenalty = MultiWaveLookahead.DefaultStage1CostToGoWeight * ctg;
+                            score = cur.GCost + goal.EvaluateCost(curCenter, startPos, minSdf, ctgPenalty) + (goalSatisfied ? 0f : 2f) - hysteresisBonus;
+                        }
+                    }
                 }
 
                 if (score < bestGoalScore)
@@ -292,9 +335,13 @@ internal static class CoarseSippPlanner
 
             var cx = cur.CellIndex % ws.GridCols;
             var cz = cur.CellIndex / ws.GridCols;
+            var curWalkable = ws.Cells[cur.CellIndex].IsWalkable;
+            var curOutsideSigned = !curWalkable && !domain.Arena.IsUnbounded
+                ? domain.Arena.SignedDistanceInside(curCenter, applyPlayerInset: false)
+                : float.NegativeInfinity;
             var curEscapeSdf = 0f;
             var curEscapeMask = 0UL;
-            if (cur.IntervalId == 255)
+            if (cur.IntervalId == 255 || !curWalkable)
                 EvaluateInstantHazardState(ws, curCenter, arrivalAbsSec, cfg, out curEscapeSdf, out curEscapeMask);
 
             for (var k = 0; k < NeighborOffsets.Length; k++)
@@ -306,10 +353,70 @@ internal static class CoarseSippPlanner
                     continue;
 
                 var nextCell = (nz * ws.GridCols) + nx;
-                if (!ws.Cells[nextCell].IsWalkable || ws.IsEdgeBlocked(cur.CellIndex, nextCell))
+                if (ws.IsEdgeBlocked(cur.CellIndex, nextCell))
                     continue;
 
                 var nextCenter = GetCellCenter(ws, nextCell);
+                if (!ws.Cells[nextCell].IsWalkable)
+                {
+                    if (!curWalkable && !domain.Arena.IsUnbounded)
+                    {
+                        var nextOutsideSigned = domain.Arena.SignedDistanceInside(nextCenter, applyPlayerInset: false);
+                        if (nextOutsideSigned > curOutsideSigned + 0.10f)
+                        {
+                            var floorOk = domain.FloorGrid is not { HasData: true } fg
+                                || (fg.GetCellState(nextCenter) != DynamicFloorCellState.Blocked
+                                    && fg.IsSegmentClearOfTerrain(
+                                        curCenter,
+                                        nextCenter,
+                                        domain.Arena.IsUnbounded && domain.LearnedDeathwall.IsUnbounded,
+                                        allowExitStartBlocked: true));
+                            if (floorOk)
+                            {
+                                var retMoveSec = (stepDistBase * scale) / speed;
+                                var retArrive = cur.ArrivalTimeSec + retMoveSec;
+                                EvaluateInstantHazardState(ws, nextCenter, nowSec + retArrive, cfg, out _, out var nextMask);
+                                if ((nextMask & ~curEscapeMask) == 0UL)
+                                {
+                                    var retGCost = cur.GCost + (stepDistBase * scale) + 0.5f;
+                                    var retKeySlot = nextCell * SolverWorkspace.MaxIntervalsPerCell;
+                                    if (ws.CellIntervalNodeGen[retKeySlot] != ws.SearchGeneration
+                                        || ws.SippNodes[ws.CellIntervalNodeIndex[retKeySlot]].GCost > retGCost)
+                                    {
+                                        var hRet = ComputeHeuristic(ws, nextCell, in heuristicGoal, in combatValue);
+                                        var retNodeIdx = AllocateNode(ws, nextCell, 255, retArrive, cur.ArrivalTimeSec, retGCost, retGCost + hRet, curIdx);
+                                        if (retNodeIdx >= 0)
+                                        {
+                                            ws.CellIntervalNodeGen[retKeySlot] = ws.SearchGeneration;
+                                            ws.CellIntervalNodeIndex[retKeySlot] = retNodeIdx;
+                                            ws.HeapPush(retNodeIdx, retGCost + hRet);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (curWalkable && dx != 0 && dz != 0)
+                {
+                    var orthCell1 = (cz * ws.GridCols) + nx;
+                    var orthCell2 = (nz * ws.GridCols) + cx;
+                    if (!ws.Cells[orthCell1].IsWalkable && !ws.Cells[orthCell2].IsWalkable)
+                        continue;
+                }
+
+                if (domain.FloorGrid is { HasData: true } activeFg
+                    && !activeFg.IsSegmentClearOfTerrain(
+                        curCenter,
+                        nextCenter,
+                        domain.Arena.IsUnbounded && domain.LearnedDeathwall.IsUnbounded,
+                        allowExitStartBlocked: !curWalkable))
+                {
+                    continue;
+                }
+
                 if (domain.IsBlockedBySoftObstacle(curCenter, nextCenter, nowSec + cur.ArrivalTimeSec))
                     continue;
 
@@ -342,13 +449,24 @@ internal static class CoarseSippPlanner
                     continue;
                 }
 
+                // 当前处于危险格（IntervalId == 255）时禁止原地等待危险结算后再出发，必须立即向安全邻格移动。
                 var maxDepart = cur.IntervalId == 255
-                    ? MathF.Max(curEnd, cur.ArrivalTimeSec + moveSec + 0.25f)
+                    ? cur.ArrivalTimeSec + 0.05f
                     : curEnd;
                 for (byte iv = 0; iv < intervalCount; iv++)
                 {
                     var safeIv = GetInterval(ws, nextCell, iv);
-                    var earliestDepart = MathF.Max(cur.ArrivalTimeSec, safeIv.StartSec - moveSec);
+                    // 当前处于安全格（IntervalId != 255）时：
+                    // - 若当前格安全区间足够等待至 safeIv.StartSec（safeIv.StartSec <= maxDepart），须等到 safeIv.StartSec 再出发，
+                    //   避免提前跨入仍在结算的危险边界（Armadillo 15592 / Demon Tome 3989）；
+                    // - 若当前格在 safeIv.StartSec 前就会失效（紧凑交替机制，如 m8s/m5s/m4s 38378），
+                    //   保留 safeIv.StartSec - moveSec 以衔接逃生，不被整条剪枝；
+                    // - 自身已身处危险格（IntervalId == 255）脱困时同样保留 safeIv.StartSec - moveSec。
+                    var earliestDepart = cur.IntervalId == 255
+                        ? MathF.Max(cur.ArrivalTimeSec, safeIv.StartSec - moveSec)
+                        : (safeIv.StartSec <= maxDepart
+                            ? MathF.Max(cur.ArrivalTimeSec, safeIv.StartSec)
+                            : MathF.Max(cur.ArrivalTimeSec, safeIv.StartSec - moveSec));
                     if (earliestDepart > maxDepart)
                         continue;
 
@@ -489,6 +607,8 @@ internal static class CoarseSippPlanner
     {
         if (goal.Kind is GoalKind.PointAnchor or GoalKind.SoakDisk)
             return Vector2.Distance(GetCellCenter(ws, cellIndex), goal.TargetPosition);
+        if (goal.Kind == GoalKind.StayOutside)
+            return MathF.Max(0f, goal.MinRangeYalms - Vector2.Distance(GetCellCenter(ws, cellIndex), goal.TargetPosition));
         if (combatValue.IsActive && combatValue.HasCombatTarget)
             return MathF.Max(0f, Vector2.Distance(GetCellCenter(ws, cellIndex), combatValue.TargetPositionXZ) - combatValue.EffectiveMaxAttackRangeYalms);
         return 0f;

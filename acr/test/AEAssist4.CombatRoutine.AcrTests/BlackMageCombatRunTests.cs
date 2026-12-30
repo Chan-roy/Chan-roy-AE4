@@ -282,6 +282,48 @@ public sealed class BlackMageCombatRunTests
         Assert.Equal("surecast", antiKb.Intent.ActionKey.Value);
     }
 
+    [Theory]
+    [InlineData(0, 6_900, 0, true, false, null)]
+    [InlineData(370, 6_900, 0, true, false, null)]
+    [InlineData(493, 6_900, 0, true, false, null)]
+    [InlineData(494, 6_900, 0, true, false, "blizzard-iii")]
+    [InlineData(900, 6_900, 0, true, false, "blizzard-iii")]
+    [InlineData(370, 6_900, 0, false, false, "blizzard-iii")]
+    [InlineData(370, 6_900, 0, true, true, "blizzard-iii")]
+    [InlineData(370, 6_000, 1, true, false, "high-thunder")]
+    [InlineData(370, 6_900, 1, true, false, "xenoglossy")]
+    public void FireExitWaitsOnlyForUsableManafontWithinTheGcdQueue(
+        int cooldownMs, int dotMs, byte polyglot, bool autoManafont, bool dungeonTrash, string? expectedGcd)
+    {
+        var frozen = LoadFrozenRotation();
+        var settings = new Dictionary<string, SettingValue> { ["auto-manafont"] = SettingValue.FromBool(autoManafont) };
+        var lifecycle = new LifecycleContext(1, default, settings);
+        var resolver = new ResolverContext(1, default, settings);
+        var gauge = new BlackMageGauge(polyglot, 0, 3, 0, 0, 15_000, false, false, true, true);
+        var frame = BuildResolverFrame(frozen.ActionCatalog, gauge, mp: 400, inCombat: true,
+            nowMs: 117_893, ogcdQueueOpen: true, isDungeon: dungeonTrash,
+            statuses: [new(1, 3870, 1, 18_000, 1), new(7, 3871, 1, dotMs, 1)],
+            actionOverride: state => state.ActionKey.Value == "manafont"
+                ? state with { IsUsable = false, IsOffCooldown = false, CooldownDurationMs = 100_000, CooldownRemainingMs = cooldownMs }
+                : state);
+        frame = frame with { ExecutionWindow = frame.ExecutionWindow with { GcdRemainingMs = 493 } };
+        frozen.Update?.Invoke(frame, lifecycle);
+        var gcd = frozen.ResolverHandlers["Gcd:blackmage-gcd"](frame, resolver);
+        if (expectedGcd is not null)
+        {
+            Assert.Equal(expectedGcd, gcd.Intent.ActionKey.Value);
+            return;
+        }
+
+        Assert.Equal(ResolverOutcome.NoDecision, gcd.Outcome);
+        var ready = BuildResolverFrame(frozen.ActionCatalog, gauge, mp: 400, inCombat: true,
+            nowMs: 118_386, ogcdQueueOpen: true,
+            statuses: [new(1, 3870, 1, 17_507, 1), new(7, 3871, 1, dotMs - 493, 1)]);
+        frozen.Update?.Invoke(ready, lifecycle);
+        var idle = frozen.ResolverHandlers["Always:blackmage-idle-ogcd"](ready, resolver);
+        Assert.Equal("manafont", idle.Intent.ActionKey.Value);
+    }
+
     [Fact]
     public void ManafontPendingGracePreventsBlizzardIIITransition()
     {
@@ -553,6 +595,65 @@ public sealed class BlackMageCombatRunTests
         AssertNotAction(gcd, "blizzard-iv");
     }
 
+    /// <summary>
+    /// B11 D3（Transpose 切态宽限改为仅由受理证据建立）：resolver 返回 <c>Execute</c> 不再提前写切态宽限。
+    /// 未受理/被拒绝时下一帧照常决策；只有观测到 Transpose 冷却启动（受理证据）才进入待确认宽限；
+    /// 宽限到期仍未见量谱翻转则释放（超时回滚）。完整 v3 候选/受理 ABI 迁移仍未启用，见 B11 handoff。
+    /// </summary>
+    [Fact]
+    public void B03_UnacceptedTransposeExecuteDoesNotLeavePendingStateOrSuppressNextGcd()
+    {
+        var frozen = LoadFrozenRotation();
+        var lifecycleCtx = new LifecycleContext(1, default);
+        var resolverCtx = new ResolverContext(1, default);
+        var gauge = new BlackMageGauge(0, 0, 3, 0, 0, 15_000, false, false, true, true);
+
+        var tailFrame = BuildResolverFrame(frozen.ActionCatalog, gauge, mp: 0, inCombat: true,
+            statuses: [new(1, 167, 1, 10_000, 1)],
+            canSubmitGcd: false, canSubmitOgcd: true,
+            actionOverride: BlockManafont);
+        frozen.Update?.Invoke(tailFrame, lifecycleCtx);
+        var transpose = frozen.ResolverHandlers["Ogcd:blackmage-ogcd"](tailFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, transpose.Outcome);
+        Assert.Equal("transpose", transpose.Intent.ActionKey.Value);
+
+        // 模拟宿主未受理该 Execute：动作从未提交、冷却未启动、没有发生量谱/状态变化，下一帧仍是 AF3/0 MP。
+        var unacceptedNextFrame = BuildResolverFrame(frozen.ActionCatalog, gauge, mp: 0, inCombat: true,
+            nowMs: 5_100, statuses: [new(1, 167, 1, 9_900, 1)],
+            canSubmitGcd: true, canSubmitOgcd: false,
+            actionOverride: BlockManafont);
+        frozen.Update?.Invoke(unacceptedNextFrame, lifecycleCtx);
+        var afterUnaccepted = frozen.ResolverHandlers["Gcd:blackmage-gcd"](unacceptedNextFrame, resolverCtx);
+
+        // 目标行为：未受理不留下 TransposePending，AF3 的合法 GCD 照常选择 Blizzard III。
+        Assert.Equal(ResolverOutcome.Execute, afterUnaccepted.Outcome);
+        Assert.Equal("blizzard-iii", afterUnaccepted.Intent.ActionKey.Value);
+
+        // 受理证据：冷却已启动（5000ms 冷却、已过 100ms）→ 待确认宽限压制 AF3 的合法 GCD。
+        static ActionStateSnapshot AcceptedTranspose(ActionStateSnapshot state) => state.ActionKey.Value == "transpose"
+            ? state with { IsUsable = false, IsOffCooldown = false, CooldownDurationMs = 5_000, CooldownRemainingMs = 4_900 }
+            : BlockManafont(state);
+        var acceptedNextFrame = BuildResolverFrame(frozen.ActionCatalog, gauge, mp: 0, inCombat: true,
+            nowMs: 5_100, statuses: [new(1, 167, 1, 9_900, 1)],
+            canSubmitGcd: true, canSubmitOgcd: false,
+            actionOverride: AcceptedTranspose);
+        frozen.Update?.Invoke(acceptedNextFrame, lifecycleCtx);
+        var duringGrace = frozen.ResolverHandlers["Gcd:blackmage-gcd"](acceptedNextFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.NoDecision, duringGrace.Outcome);
+
+        // 超时回滚：冷却已过 1400ms（超过 1200ms 宽限）仍未观测到量谱翻转 → 释放宽限，恢复决策。
+        var timeoutNextFrame = BuildResolverFrame(frozen.ActionCatalog, gauge, mp: 0, inCombat: true,
+            nowMs: 6_500, statuses: [new(1, 167, 1, 8_500, 1)],
+            canSubmitGcd: true, canSubmitOgcd: false,
+            actionOverride: state => state.ActionKey.Value == "transpose"
+                ? state with { IsUsable = false, IsOffCooldown = false, CooldownDurationMs = 5_000, CooldownRemainingMs = 3_600 }
+                : BlockManafont(state));
+        frozen.Update?.Invoke(timeoutNextFrame, lifecycleCtx);
+        var afterTimeout = frozen.ResolverHandlers["Gcd:blackmage-gcd"](timeoutNextFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, afterTimeout.Outcome);
+        Assert.Equal("blizzard-iii", afterTimeout.Intent.ActionKey.Value);
+    }
+
     [Fact]
     public void StarSpiritEntryUsesTriplecastWhenSwiftcastIsUnavailable()
     {
@@ -736,7 +837,11 @@ public sealed class BlackMageCombatRunTests
         Assert.Equal("transpose", transpose.Intent.ActionKey.Value);
 
         var pendingFrame = BuildResolverFrame(frozen.ActionCatalog, gauge, mp: 0, inCombat: true,
-            nowMs: 5_050, canSubmitGcd: false, canSubmitOgcd: true, level: 70, actionOverride: BlockManafont);
+            nowMs: 5_050, canSubmitGcd: false, canSubmitOgcd: true, level: 70,
+            actionOverride: state => state.ActionKey.Value == "transpose"
+                // 受理证据：上一帧 Transpose Execute 获受理后冷却启动；仅此证据建立切态宽限。
+                ? state with { IsUsable = false, IsOffCooldown = false, CooldownDurationMs = 5_000, CooldownRemainingMs = 4_950 }
+                : BlockManafont(state));
         frozen.Update?.Invoke(pendingFrame, lifecycleCtx);
         var instant = frozen.ResolverHandlers["Ogcd:blackmage-ogcd"](pendingFrame, resolverCtx);
         Assert.Equal(ResolverOutcome.Execute, instant.Outcome);
@@ -878,6 +983,40 @@ public sealed class BlackMageCombatRunTests
         var decision = frozen.ResolverHandlers["Gcd:blackmage-gcd"](frame, resolverCtx);
         Assert.Equal(ResolverOutcome.Execute, decision.Outcome);
         Assert.Equal("high-thunder", decision.Intent.ActionKey.Value);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PullPreservesFreshAstralFireUntilCombatOrTimeout(bool entersCombat)
+    {
+        var frozen = LoadFrozenRotation();
+        var lifecycle = new LifecycleContext(1, default);
+        var resolver = new ResolverContext(1, default);
+        var fire = new BlackMageGauge(0, 0, 3, 0, 0, 29_000, false, false, true, true);
+        var idle = BuildResolverFrame(frozen.ActionCatalog, default, mp: 10_000, inCombat: false,
+            nowMs: 4_950, targetInCombat: false);
+        frozen.Update?.Invoke(idle, lifecycle);
+
+        ResolverResult PullAt(long nowMs)
+        {
+            var frame = BuildResolverFrame(frozen.ActionCatalog, fire, mp: 8_000, inCombat: false,
+                nowMs: nowMs, ogcdQueueOpen: true, targetInCombat: false);
+            frozen.Update?.Invoke(frame, lifecycle);
+            return frozen.ResolverHandlers["Pull:blackmage-pull"](frame, resolver);
+        }
+
+        Assert.Equal(ResolverOutcome.NoDecision, PullAt(5_000).Outcome);
+        Assert.Equal(ResolverOutcome.NoDecision, PullAt(6_370).Outcome);
+        if (entersCombat)
+        {
+            var combat = BuildResolverFrame(frozen.ActionCatalog, fire, mp: 8_000, inCombat: true,
+                nowMs: 6_400, statuses: [new(1, 3870, 1, 28_000, 1)]);
+            frozen.Update?.Invoke(combat, lifecycle);
+            Assert.Equal("high-thunder", frozen.ResolverHandlers["Gcd:blackmage-gcd"](combat, resolver).Intent.ActionKey.Value);
+        }
+
+        Assert.Equal("transpose", PullAt(entersCombat ? 6_500 : 7_100).Intent.ActionKey.Value);
     }
 
     [Fact]
@@ -1474,6 +1613,33 @@ public sealed class BlackMageCombatRunTests
     }
 
     [Fact]
+    public void Level50InvincibleBossAllowsTransposeAndUmbralSoulWithoutDroppingTarget()
+    {
+        var attempts = Run(50, enemyCount: 1, duration: 22_300, dutyTargeting: true, prepare: world =>
+        {
+            world.SetPlayer(world.Player with { CurrentMp = 5_200 });
+            world.SetGauge(new(JobGaugeKind.BlackMage, 1, null)
+            {
+                BlackMage = new(0, 0, 3, 0, 0, 15_000, false, false, true, true)
+            });
+            var boss = world.Entities[1];
+            world.SetEntities([world.Entities[0], boss with
+            {
+                Snapshot = boss.Snapshot with { IsBoss = true, IsInvincible = true }
+            }]);
+        }, inspect: world =>
+        {
+            Assert.Equal(Dummy, world.CurrentTargetObjectId);
+            Assert.Equal(10_000u, world.Player.CurrentMp);
+            Assert.Empty(world.DamageLog);
+        });
+
+        Assert.DoesNotContain(attempts, action => action.TargetObjectId == Dummy);
+        Assert.Contains(attempts, action => action.ActualId == BlackMageActions.Transpose.CanonicalId);
+        Assert.Contains(attempts, action => action.ActualId == BlackMageActions.UmbralSoul.CanonicalId);
+    }
+
+    [Fact]
     public void TargetLostTransposeDebouncesTransientTargetLossInCombatAndTriggersAfterThreshold()
     {
         var frozen = LoadFrozenRotation();
@@ -1592,6 +1758,77 @@ public sealed class BlackMageCombatRunTests
         var decision = frozen.ResolverHandlers["Ogcd:blackmage-ogcd"](frame, resolverCtx);
         AssertNotAction(decision, "triplecast");
         AssertNotAction(decision, "swiftcast");
+    }
+
+    [Theory]
+    [InlineData(1, "xenoglossy", 36986u, "fire-iv")]
+    [InlineData(3, "foul", 36987u, "flare")]
+    public void PolyglotReplacementChangesCurrentAndForecastDecisionsUntilRestored(
+        int enemyCount, string spender, uint replacementId, string fallback)
+    {
+        var rotation = LoadFrozenRotation();
+        var entry = Assert.Single(rotation.ActionCatalog.Entries, action => action.Key.Value == spender);
+        Assert.True(entry.RequiresExactActionId);
+        Assert.False(entry.RequiresReplacementResolution);
+
+        var lifecycle = new LifecycleContext(1, default);
+        var resolver = new ResolverContext(1, default);
+        var enemies = BuildHostilePack(enemyCount, inCombat: true);
+        var gauge = new BlackMageGauge(3, 0, 3, 3, 0, 5_000, false, false, true, true);
+        var gcd = rotation.ResolverHandlers["Gcd:blackmage-gcd"];
+        var ogcd = rotation.ResolverHandlers["Ogcd:blackmage-ogcd"];
+        var time = 5_000L;
+
+        CheckDecisions(entry.CanonicalId, spender, needsSwiftcast: false);
+        CheckDecisions(replacementId, fallback, needsSwiftcast: true);
+        CheckDecisions(replacementId, fallback, needsSwiftcast: true);
+        CheckDecisions(entry.CanonicalId, spender, needsSwiftcast: false);
+
+        void CheckDecisions(uint resolvedId, string expectedGcd, bool needsSwiftcast)
+        {
+            var executeFrame = BuildFrame(resolvedId, forecast: false);
+            rotation.Update?.Invoke(executeFrame, lifecycle);
+            var execute = gcd(executeFrame, resolver);
+            Assert.Equal(ResolverOutcome.Execute, execute.Outcome);
+            Assert.Equal(expectedGcd, execute.Intent.ActionKey.Value);
+
+            // GCD 冷却未结束时，即刻咏唱依赖前瞻判断移动中能否直接使用无损瞬发。
+            var forecastFrame = BuildFrame(resolvedId, forecast: true);
+            rotation.Update?.Invoke(forecastFrame, lifecycle);
+            var weave = ogcd(forecastFrame, resolver);
+            if (needsSwiftcast)
+            {
+                Assert.Equal(ResolverOutcome.Execute, weave.Outcome);
+                Assert.Equal("swiftcast", weave.Intent.ActionKey.Value);
+            }
+            else
+            {
+                AssertNotAction(weave, "swiftcast");
+            }
+        }
+
+        CombatFrame BuildFrame(uint resolvedId, bool forecast) =>
+            BuildResolverFrame(rotation.ActionCatalog, gauge, mp: 8_000, inCombat: true,
+                nowMs: time += FrameMs, entities: enemies, moving: forecast,
+                canSubmitGcd: !forecast, canSubmitOgcd: forecast,
+                actionOverride: state => state.ActionKey.Value switch
+                {
+                    var key when key == spender => state with
+                    {
+                        ResolvedId = resolvedId,
+                        IsUsable = !forecast,
+                        CooldownRemainingMs = forecast ? 1_200 : 0,
+                        CastTimeMs = 0,
+                    },
+                    var key when key == fallback => state with
+                    {
+                        IsUsable = !forecast,
+                        CooldownRemainingMs = forecast ? 1_200 : 0,
+                        CastTimeMs = 2_000,
+                    },
+                    "swiftcast" => state,
+                    _ => state with { IsUnlocked = false, IsUsable = false, IsResourceSufficient = false },
+                });
     }
 
     [Fact]
@@ -1952,7 +2189,10 @@ public sealed class BlackMageCombatRunTests
         Assert.Equal(3, ui.Hotkeys.Count);
         Assert.Equal("4.3.0", ui.Changelog[0].Version);
         Assert.Equal(7, ui.Controls.Count);
-        Assert.Empty(ui.Settings);
+        // B15b 独立实验开关默认关闭：仅新增一个显式实验设置，不改变原预设与默认循环。
+        var experimentSetting = Assert.Single(ui.Settings);
+        Assert.Equal("experiment-double-ley-lines", experimentSetting.Key);
+        Assert.Equal(SettingValue.FromBool(false), experimentSetting.DefaultValue);
         Assert.Empty(ui.Presets);
 
         // 验证宿主关闭道中留爆发（DungeonSaveBurstDisabled = true）时，残血小怪不再扣留魔泉与高震雷。
@@ -2689,6 +2929,65 @@ public sealed class BlackMageCombatRunTests
         Assert.Equal("fire-iii", f3pDecision.Intent.ActionKey.Value);
     }
 
+    [Theory]
+    [InlineData(1211u, 1)] // 三连咏唱
+    [InlineData(167u, 1)]  // 即刻咏唱
+    public void Af1WithoutFirestarterAndWithInstantPrefersParadoxThenFirestarterFireIII(uint instantStatusId, byte stacks)
+    {
+        var frozen = LoadFrozenRotation();
+        var lifecycleCtx = new LifecycleContext(1, default);
+        var resolverCtx = new ResolverContext(1, default);
+
+        // 1. AF1 + 3 UH + 10k MP + 火悖论（无火苗）且身上挂有三连/即刻：优先打固有瞬发悖论拿火苗，不浪费瞬发直打火三。
+        var af1ParadoxFrame = BuildResolverFrame(frozen.ActionCatalog,
+            new BlackMageGauge(0, 0, 1, 3, 0, 15_000, true, false, true, true),
+            mp: 10_000, inCombat: true, nowMs: 50_600, combatElapsedMs: 50_600,
+            statuses: [new(1, instantStatusId, 1, 8_000, stacks)], canSubmitGcd: true, canSubmitOgcd: false);
+        frozen.Update?.Invoke(af1ParadoxFrame, lifecycleCtx);
+        var paradoxDecision = frozen.ResolverHandlers["Gcd:blackmage-gcd"](af1ParadoxFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, paradoxDecision.Outcome);
+        Assert.Equal("paradox", paradoxDecision.Intent.ActionKey.Value);
+
+        // 2. 悖论产出火苗后仍留有三连/即刻：以火苗爆炎进 AF3。
+        var af1F3pFrame = BuildResolverFrame(frozen.ActionCatalog,
+            new BlackMageGauge(0, 0, 1, 3, 0, 12_500, false, false, true, true),
+            mp: 8_400, inCombat: true, nowMs: 53_100, combatElapsedMs: 53_100,
+            statuses: [new(1, 165, 1, 30_000, 1), new(1, instantStatusId, 1, 5_500, stacks)],
+            canSubmitGcd: true, canSubmitOgcd: false);
+        frozen.Update?.Invoke(af1F3pFrame, lifecycleCtx);
+        var f3pDecision = frozen.ResolverHandlers["Gcd:blackmage-gcd"](af1F3pFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, f3pDecision.Outcome);
+        Assert.Equal("fire-iii", f3pDecision.Intent.ActionKey.Value);
+    }
+
+    [Fact]
+    public void ExpiringTriplecastInsideGcdQueueWindowDoesNotHardcastFireIIIInAf1WithoutParadox()
+    {
+        var frozen = LoadFrozenRotation();
+        var lifecycleCtx = new LifecycleContext(1, default);
+        var resolverCtx = new ResolverContext(1, default);
+        var af1NoParadox = new BlackMageGauge(0, 0, 1, 3, 0, 15_000, false, false, true, true);
+
+        // 1. GCD 排队窗内剩余 350ms，三连仅剩 200ms（<= 350 + 150）：落地时三连已到期，禁止按瞬发误打火三。
+        var expiringBase = BuildResolverFrame(frozen.ActionCatalog, af1NoParadox,
+            mp: 10_000, inCombat: true, nowMs: 60_000, combatElapsedMs: 60_000,
+            statuses: [new(1, 1211, 1, 200, 1)], canSubmitGcd: true, canSubmitOgcd: false);
+        var expiringFrame = expiringBase with { ExecutionWindow = expiringBase.ExecutionWindow with { GcdRemainingMs = 350 } };
+        frozen.Update?.Invoke(expiringFrame, lifecycleCtx);
+        var expiringDecision = frozen.ResolverHandlers["Gcd:blackmage-gcd"](expiringFrame, resolverCtx);
+        AssertNotAction(expiringDecision, "fire-iii");
+
+        // 2. 对照正例：同状态下三连剩余 2000ms（> 350 + 150），可安全作为瞬发打火三。
+        var validBase = BuildResolverFrame(frozen.ActionCatalog, af1NoParadox,
+            mp: 10_000, inCombat: true, nowMs: 60_000, combatElapsedMs: 60_000,
+            statuses: [new(1, 1211, 1, 2_000, 1)], canSubmitGcd: true, canSubmitOgcd: false);
+        var validFrame = validBase with { ExecutionWindow = validBase.ExecutionWindow with { GcdRemainingMs = 350 } };
+        frozen.Update?.Invoke(validFrame, lifecycleCtx);
+        var validDecision = frozen.ResolverHandlers["Gcd:blackmage-gcd"](validFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, validDecision.Outcome);
+        Assert.Equal("fire-iii", validDecision.Intent.ActionKey.Value);
+    }
+
     [Fact]
     public void BeforeManafontMiniIceSkipsBlizzardIIIAndIVWhenManafontIsImminent()
     {
@@ -2998,8 +3297,7 @@ public sealed class BlackMageCombatRunTests
         harness.Statuses.Clear();
         if (statuses is not null)
             harness.Statuses.AddRange(statuses);
-        harness.ConfigureActions(catalog.Entries.Select(static e =>
-            new ActionSamplerEntry(e.Key, e.CanonicalId, (byte)e.Kind, (byte)e.TargetCompatibility, e.RequiresReplacementResolution)).ToArray());
+        harness.ConfigureActions(catalog.Entries.Select(ActionSamplerEntry.FromCatalogEntry).ToArray());
 
         CombatFrame captured = default;
         Assert.True(harness.Publish(frame => captured = frame));
@@ -3069,8 +3367,7 @@ public sealed class BlackMageCombatRunTests
         harness.Entities.Add(new EntitySnapshot(
             7, 1, CombatEntityCategory.Hostile, new Vector3(0, 0, 5), 0.5f, 0f,
             false, false, null, null, true, true, false, true, 10_000_000, 10_000_000, 0, 0, null));
-        harness.ConfigureActions(catalog.Entries.Select(static e =>
-            new ActionSamplerEntry(e.Key, e.CanonicalId, (byte)e.Kind, (byte)e.TargetCompatibility, e.RequiresReplacementResolution)).ToArray());
+        harness.ConfigureActions(catalog.Entries.Select(ActionSamplerEntry.FromCatalogEntry).ToArray());
 
         CombatFrame captured = default;
         Assert.True(harness.Publish(frame => captured = frame));
@@ -3340,6 +3637,171 @@ public sealed class BlackMageCombatRunTests
         Assert.Contains(movingAttempts, a => a.ActualId == BlackMageActions.Xenoglossy.CanonicalId);
     }
 
+    [Fact]
+    public void PermanentStatusesWithZeroRemainingMsAreRecognizedWhileTimedZeroRemainingExpires()
+    {
+        // 复现 #383（及 #386 关联根因）：实战中常驻状态（云砧 3870 / 火苗 165 / 魔纹加持 738）的 RemainingMs 为 0，
+        // 必须被正常识别；而定时状态（即刻 167 / 三连 1211 / 黑魔纹 737）在 RemainingMs == 0 时仍须按过期拦截（#362）。
+        var frozen = LoadFrozenRotation();
+        var lifecycleCtx = new LifecycleContext(1, default);
+        var resolverCtx = new ResolverContext(1, default);
+        var gcd = frozen.ResolverHandlers["Gcd:blackmage-gcd"];
+
+        static ActionStateSnapshot WithLv90CastTimes(ActionStateSnapshot state) => state.ActionKey.Value switch
+        {
+            "fire-iv" or "blizzard-iv" => state with { CastTimeMs = 2_000 },
+            "despair" => state with { CastTimeMs = 3_000 },
+            "fire-iii" or "blizzard-iii" => state with { CastTimeMs = 3_500 },
+            "fire" or "blizzard" => state with { CastTimeMs = 2_500 },
+            _ => state,
+        };
+
+        // 1. Lv90 U宫小怪：云砧 RemainingMs == 0 时应正常挂暴雷 (thunder-iii)。
+        var af3Gauge = new BlackMageGauge(0, 0, 3, 3, 0, 20_000, false, false, true, true);
+        var thunderFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 8_000, inCombat: true,
+            level: 90,
+            statuses: [new(1, BlackMageJobFacts.ThunderheadStatus, 1, 0, 1)],
+            canSubmitGcd: true, canSubmitOgcd: false,
+            actionOverride: WithLv90CastTimes);
+        frozen.Update?.Invoke(thunderFrame, lifecycleCtx);
+        var thunderRes = gcd(thunderFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, thunderRes.Outcome);
+        Assert.Equal("thunder-iii", thunderRes.Intent.ActionKey.Value);
+
+        // 2. Lv90 移动中：火苗 RemainingMs == 0 时应使用火苗爆炎 (fire-iii)，绝不回退崩溃 (scathe)。
+        var firestarterFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 8_000, inCombat: true,
+            level: 90, moving: true,
+            statuses: [new(1, BlackMageJobFacts.FirestarterStatus, 1, 0, 1)],
+            canSubmitGcd: true, canSubmitOgcd: false,
+            actionOverride: WithLv90CastTimes);
+        frozen.Update?.Invoke(firestarterFrame, lifecycleCtx);
+        var firestarterRes = gcd(firestarterFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, firestarterRes.Outcome);
+        Assert.Equal("fire-iii", firestarterRes.Intent.ActionKey.Value);
+
+        // 3. 魔纹加持 (CircleOfPowerStatus) RemainingMs == 0 搭配有效黑魔纹应上报 ll_in_circle = true。
+        var factSink = new FactCaptureSink();
+        var factLifecycleCtx = new LifecycleContext(1, default, named: factSink);
+        var circleFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 8_000, inCombat: true,
+            level: 90,
+            statuses:
+            [
+                new(1, BlackMageJobFacts.LeyLinesStatus, 1, 15_000, 1),
+                new(1, BlackMageJobFacts.CircleOfPowerStatus, 1, 0, 1),
+            ],
+            actionOverride: WithLv90CastTimes);
+        frozen.Update?.Invoke(circleFrame, factLifecycleCtx);
+        Assert.True(factSink.TryGet("blm.ll_in_circle", out var inCircleFact) && inCircleFact.Bool);
+
+        // 4. 定时瞬发增益 (Swiftcast/Triplecast) RemainingMs == 0 仍按过期处理，移动中不得误判为瞬发炽炎。
+        var expiredSwiftFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 8_000, inCombat: true,
+            level: 90, moving: true,
+            statuses: [new(1, BlackMageJobFacts.SwiftcastStatus, 1, 0, 1)],
+            canSubmitGcd: true, canSubmitOgcd: false,
+            actionOverride: state => WithLv90CastTimes(state) is var withCast && withCast.ActionKey.Value is "swiftcast" or "triplecast"
+                ? withCast with { IsUsable = false, IsOffCooldown = false, CooldownRemainingMs = 30_000, CurrentCharges = 0 }
+                : withCast);
+        frozen.Update?.Invoke(expiredSwiftFrame, lifecycleCtx);
+        var expiredRes = gcd(expiredSwiftFrame, resolverCtx);
+        AssertNotAction(expiredRes, "fire-iv");
+    }
+
+    [Fact]
+    public void Lv90MovingInAstralFireOrUmbralIceYieldsScatheToSwiftcastOrTriplecast()
+    {
+        // 复现 #386：龙诗 90 级黑魔在移动且持有即刻/三连咏唱时，不应在 GCD 排队窗抢打崩溃 (scathe)，
+        // 而应让位给空插即刻/三连以打出瞬发炽炎/绝望/爆炎；仅当全部瞬发手段耗尽时才回退崩溃。
+        var frozen = LoadFrozenRotation();
+        var lifecycleCtx = new LifecycleContext(1, default);
+        var resolverCtx = new ResolverContext(1, default);
+        var gcd = frozen.ResolverHandlers["Gcd:blackmage-gcd"];
+        var idleOgcd = frozen.ResolverHandlers["Always:blackmage-idle-ogcd"];
+
+        static ActionStateSnapshot WithLv90CastTimes(ActionStateSnapshot state) => state.ActionKey.Value switch
+        {
+            "fire-iv" or "blizzard-iv" => state with { CastTimeMs = 2_000 },
+            "despair" => state with { CastTimeMs = 3_000 },
+            "fire-iii" or "blizzard-iii" => state with { CastTimeMs = 3_500 },
+            "fire" or "blizzard" => state with { CastTimeMs = 2_500 },
+            _ => state,
+        };
+
+        var af3Gauge = new BlackMageGauge(0, 0, 3, 2, 0, 20_000, false, false, true, true);
+
+        // 1. AF3 有蓝、无瞬发 GCD，但即刻与三连就绪：GCD 排队窗内不打崩溃，空插窗开即刻咏唱。
+        var afMovingQueueFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 6_000, inCombat: true,
+            level: 90, moving: true, canSubmitGcd: true, canSubmitOgcd: false, ogcdQueueOpen: true,
+            actionOverride: WithLv90CastTimes);
+        afMovingQueueFrame = afMovingQueueFrame with
+        {
+            ExecutionWindow = afMovingQueueFrame.ExecutionWindow with { GcdRemainingMs = 350 }
+        };
+        frozen.Update?.Invoke(afMovingQueueFrame, lifecycleCtx);
+        AssertNotAction(gcd(afMovingQueueFrame, resolverCtx), "scathe");
+
+        var afMovingIdleFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 6_000, inCombat: true,
+            level: 90, moving: true, canSubmitGcd: true, canSubmitOgcd: false, ogcdQueueOpen: true,
+            actionOverride: WithLv90CastTimes);
+        frozen.Update?.Invoke(afMovingIdleFrame, lifecycleCtx);
+        AssertNotAction(gcd(afMovingIdleFrame, resolverCtx), "scathe");
+        var swiftRes = idleOgcd(afMovingIdleFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, swiftRes.Outcome);
+        Assert.Equal("swiftcast", swiftRes.Intent.ActionKey.Value);
+
+        // 2. AF3 绝望蓝量 (1200 MP，90 级绝望需 3.0s 读条)、即刻冷却但三连就绪：不打崩溃，开三连咏唱。
+        var afLowMpFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 1_200, inCombat: true,
+            level: 90, moving: true, canSubmitGcd: true, canSubmitOgcd: false, ogcdQueueOpen: true,
+            actionOverride: state => WithLv90CastTimes(state) is var withCast && withCast.ActionKey.Value == "swiftcast"
+                ? withCast with { IsUsable = false, IsOffCooldown = false, CooldownRemainingMs = 20_000 }
+                : withCast);
+        frozen.Update?.Invoke(afLowMpFrame, lifecycleCtx);
+        AssertNotAction(gcd(afLowMpFrame, resolverCtx), "scathe");
+        var tripleRes = idleOgcd(afLowMpFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, tripleRes.Outcome);
+        Assert.Equal("triplecast", tripleRes.Intent.ActionKey.Value);
+
+        // 3. UI3 满心满蓝待出冰（星灵移位冷却中）移动且三连就绪：不打崩溃，开三连咏唱。
+        var ui3Gauge = new BlackMageGauge(0, 3, 0, 3, 0, 20_000, false, true, false, true);
+        var uiReadyMovingFrame = BuildResolverFrame(frozen.ActionCatalog, ui3Gauge, mp: 10_000, inCombat: true,
+            level: 90, moving: true, canSubmitGcd: true, canSubmitOgcd: false, ogcdQueueOpen: true,
+            actionOverride: state => WithLv90CastTimes(state) is var withCast && withCast.ActionKey.Value is "transpose" or "swiftcast"
+                ? withCast with { IsUsable = false, IsOffCooldown = false, CooldownRemainingMs = 4_000 }
+                : withCast);
+        frozen.Update?.Invoke(uiReadyMovingFrame, lifecycleCtx);
+        AssertNotAction(gcd(uiReadyMovingFrame, resolverCtx), "scathe");
+        var uiTripleRes = idleOgcd(uiReadyMovingFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, uiTripleRes.Outcome);
+        Assert.Equal("triplecast", uiTripleRes.Intent.ActionKey.Value);
+
+        // 4. 所有瞬发手段均耗尽时（无悖论/通晓/火苗/云砧，即刻与三连均冷却），仍应回退崩溃止损。
+        var noInstantsFrame = BuildResolverFrame(frozen.ActionCatalog, af3Gauge, mp: 6_000, inCombat: true,
+            level: 90, moving: true, canSubmitGcd: true, canSubmitOgcd: false, ogcdQueueOpen: true,
+            actionOverride: state => WithLv90CastTimes(state) is var withCast && withCast.ActionKey.Value is "swiftcast" or "triplecast"
+                ? withCast with { IsUsable = false, IsOffCooldown = false, CooldownRemainingMs = 20_000, CurrentCharges = 0 }
+                : withCast);
+        frozen.Update?.Invoke(noInstantsFrame, lifecycleCtx);
+        var scatheFallback = gcd(noInstantsFrame, resolverCtx);
+        Assert.Equal(ResolverOutcome.Execute, scatheFallback.Outcome);
+        Assert.Equal("scathe", scatheFallback.Intent.ActionKey.Value);
+
+        // 5. 端到端 90 级模拟移动：持有即刻/三连咏唱时，移动窗口内应打出即刻/三连 + 炽炎，绝不打出崩溃。
+        var movingAttempts = Run(90, enemyCount: 1, duration: 8_000,
+            prepare: world =>
+            {
+                world.SetPlayer(world.Player with { CurrentMp = 8_000, IsMoving = true });
+                world.SetGauge(new(JobGaugeKind.BlackMage, 1, null)
+                {
+                    BlackMage = new(0, 0, 3, 2, 0, 20_000, false, false, true, true)
+                });
+            },
+            configure: ui => ui.SetControl("auto-ley-lines", SettingValue.FromBool(false)));
+        Assert.DoesNotContain(movingAttempts, a => a.ActualId == BlackMageActions.Scathe.CanonicalId);
+        Assert.Contains(movingAttempts, a =>
+            a.ActualId == BlackMageActions.Swiftcast.CanonicalId
+            || a.ActualId == BlackMageActions.Triplecast.CanonicalId);
+        Assert.Contains(movingAttempts, a => a.ActualId == BlackMageActions.FireIV.CanonicalId);
+    }
+
     private static Vector3 PackPosition(int index) => index switch
     {
         0 => new(-7, 0, 0),
@@ -3353,6 +3815,13 @@ public sealed class BlackMageCombatRunTests
         private static readonly HashSet<int> NoKeys = [];
         public HostInputState Capture(bool isPaused, bool inCombat) =>
             new(true, false, isPaused, inCombat, NoKeys, false, false, false);
+    }
+
+    private sealed class FactCaptureSink : INamedValueSink
+    {
+        private readonly Dictionary<string, SettingValue> _values = new(StringComparer.Ordinal);
+        public void SetFact(string name, SettingValue value) => _values[name] = value;
+        public bool TryGet(string name, out SettingValue value) => _values.TryGetValue(name, out value);
     }
 
     private sealed class StaticCombatTimeline(TimelineSchedule? current) : ICombatTimeline

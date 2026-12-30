@@ -15,10 +15,10 @@ public readonly record struct MeleeEngagementSnapshot(
     /// <summary>默认近圈贴近预计进圈耗时阈值（差距 &lt; 2.5y 时为 0.85s）。</summary>
     public const float NearApproachEtaSec = 0.85f;
 
-    /// <summary>最小有效相对接近速度（雅尔姆/秒）。</summary>
+    /// <summary>最小有效相对接近速度（yalms/s）。</summary>
     public const float MinClosingSpeedYps = 1.5f;
 
-    /// <summary>微退防抖适用的最大近战圈外差距（雅尔姆，即 3.0y + 2.5y = 5.5y）。</summary>
+    /// <summary>微退防抖适用的最大近战圈外差距（yalms，即 3.0y + 2.5y = 5.5y）。</summary>
     public const float MicroDisengageMaxGapYalms = 2.5f;
 
     /// <summary>判断为 Boss 即将停手/上天的倒计时阈值（毫秒）。</summary>
@@ -35,6 +35,25 @@ public readonly record struct MeleeEngagementSnapshot(
         frame.Encounter.InCombat == true && OutOfMeleeSinceMs != long.MaxValue
             ? Math.Max(0, frame.Header.SampledAtMs - OutOfMeleeSinceMs)
             : 0;
+
+    /// <summary>
+    /// 判断当前是否正主动快速贴近指定目标且预计在近战入圈阈值内抵达（用于避免临门一脚交出超距 AoE 回退锁死 GCD）。
+    /// </summary>
+    public bool IsApproachingMeleeSoon(
+        in EntitySnapshot target,
+        float? distanceYalms,
+        float meleeRangeYalms = 3.0f)
+    {
+        if (distanceYalms is not { } dist || !float.IsFinite(dist))
+            return false;
+
+        var gapYalms = dist - meleeRangeYalms;
+        if (gapYalms <= 0f || TrackedTargetId != target.ObjectId || ClosingSpeedYps < MinClosingSpeedYps)
+            return false;
+
+        var etaLimit = gapYalms >= MicroDisengageMaxGapYalms ? FarApproachEtaSec : NearApproachEtaSec;
+        return gapYalms / ClosingSpeedYps <= etaLimit;
+    }
 
     /// <summary>
     /// 判断当前帧是否允许释放低威力远程填充战技（贯穿尖、飞刀、无强化燕飞、无强化读条勾刃、飞蛇之牙）。
@@ -182,7 +201,7 @@ public struct MeleeEngagementTracker
         {
             var instantClosing = Math.Clamp((_prevDistanceYalms - dist) / (dtMs / 1000f), -MaxClosingSpeedYps, MaxClosingSpeedYps);
             _closingSpeedYps = 0.6f * instantClosing + 0.4f * _closingSpeedYps;
-            if (frame.Player.IsMoving == false && MathF.Abs(_closingSpeedYps) < 0.15f)
+            if (frame.Player.IsMoving == false && (instantClosing <= 0f || MathF.Abs(_closingSpeedYps) < 0.15f))
                 _closingSpeedYps = 0f;
             _prevDistanceYalms = dist;
             _prevDistanceAtMs = nowMs;

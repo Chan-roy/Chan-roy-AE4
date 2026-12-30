@@ -19,7 +19,7 @@ namespace AEAssist4.DutyFlow;
 /// 可选副本内精简浮岛状态卡片（受 <see cref="DutyFlowSettings.ShowInDutyOverlay"/> 控制，默认关闭零开销）。
 /// </summary>
 [Service(typeof(IUiOverlayRenderer))]
-public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
+public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer, IDisposable
 {
     private const uint OverlayFadeId = 0x4446_4F56u; // "DFOV"
     private const float PanelRadius = 12f;
@@ -33,18 +33,78 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
     private readonly DutyFlowService _service;
     private readonly MovementArbiter _movementArbiter;
     private readonly IMemApiDuty _duty;
+    private readonly HudEditModeService? _hudEditMode;
+    private bool _resetPositionPending;
+    private int _cachedNodeIndex = -1;
+    private int _cachedTotalNodes = -1;
+    private string? _cachedNodeId;
+    private string _cachedNodeOverlayText = string.Empty;
+    private int _cachedDistTenths = int.MinValue;
+    private string? _cachedDistTemplate;
+    private string _cachedDistText = string.Empty;
+    private int _cachedWaitTenths = int.MinValue;
+    private string? _cachedWaitTemplate;
+    private string _cachedWaitText = string.Empty;
+    private int _cachedCompletedRuns = -1;
+    private int _cachedTargetRuns = -1;
+    private string _cachedRunsText = string.Empty;
 
     /// <summary>构造副本流程精简浮层渲染器。</summary>
     public DutyFlowOverlayRenderer(
         Configuration configuration,
         DutyFlowService service,
         MovementArbiter movementArbiter,
-        IMemApiDuty duty)
+        IMemApiDuty duty,
+        HudEditModeService? hudEditMode = null)
     {
         _configuration = configuration;
         _service = service;
         _movementArbiter = movementArbiter;
         _duty = duty;
+        _hudEditMode = hudEditMode;
+        if (_hudEditMode is not null)
+            _hudEditMode.ResetAllRequested += OnHudEditResetAll;
+    }
+
+    /// <summary>注销 HUD 布局编辑器的重置事件订阅。</summary>
+    public void Dispose()
+    {
+        if (_hudEditMode is not null)
+            _hudEditMode.ResetAllRequested -= OnHudEditResetAll;
+    }
+
+    internal bool IsResetPositionPending => _resetPositionPending;
+
+    private void OnHudEditResetAll() => _resetPositionPending = true;
+
+    internal static Vector2 ComputeDefaultWindowPos(Vector2 viewportWorkPos, float scale)
+    {
+        var safeScale = float.IsFinite(scale) && scale > 0f ? scale : 1f;
+        return new Vector2(viewportWorkPos.X + 24f * safeScale, viewportWorkPos.Y + 180f * safeScale);
+    }
+
+    /// <summary>浮层快捷重载继续模式：若角色已远偏当前节点或不在同楼层，自动就近匹配有效节点避免回退旧锚点。</summary>
+    internal static DutyFlowResumeMode ResolveQuickReloadMode(in DutyFlowDebugSnapshot flow) =>
+        flow.TotalNodes > 0 && (flow.HorizontalDistanceYalms > 35f || MathF.Abs(flow.HeightDeltaYalms) > 5f)
+            ? DutyFlowResumeMode.NearestValidNode
+            : DutyFlowResumeMode.ByOriginalNodeId;
+
+    /// <summary>判定副本流程精简浮层是否应绘制：未运行且未录制时，仅在存在对应副本流程的副本内展示，避免高难/无流程副本误弹出空闲卡片。</summary>
+    internal static bool ShouldDrawOverlay(
+        bool showInDutyOverlay,
+        bool disabledInPvp,
+        bool isBoundByDuty,
+        DutyCycleState currentState,
+        bool isRecording,
+        bool hasFlowForCurrentTerritory)
+    {
+        if (!showInDutyOverlay || disabledInPvp)
+            return false;
+
+        if (currentState != DutyCycleState.Stopped || isRecording)
+            return true;
+
+        return isBoundByDuty && hasFlowForCurrentTerritory;
     }
 
     /// <inheritdoc />
@@ -56,10 +116,23 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
         if (_configuration.ShouldDisableInPvp(_duty.IsPvP()))
             return;
 
-        var snap = _service.GetDebugSnapshot();
-        var inDuty = _duty.IsBoundByDuty();
-        if (!inDuty && snap.State == DutyCycleState.Stopped && !_service.IsRecording)
+        var isBoundByDuty = _duty.IsBoundByDuty();
+        var currentState = _service.CurrentState;
+        var isRecording = _service.IsRecording;
+        var hasFlowForCurrentTerritory = currentState == DutyCycleState.Stopped && !isRecording && isBoundByDuty
+            && _service.HasFlowForTerritory(_duty.GetCurrentTerritoryId());
+        if (!ShouldDrawOverlay(
+            showInDutyOverlay: true,
+            disabledInPvp: false,
+            isBoundByDuty,
+            currentState,
+            isRecording,
+            hasFlowForCurrentTerritory))
+        {
             return;
+        }
+
+        var snap = _service.GetDebugSnapshot();
 
         var scale = ImGuiHelpers.GlobalScale;
         var style = new IslandPanelStyle(
@@ -71,7 +144,11 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
             Shadow: true);
         using var theme = IslandTheme.Push(fadeId: OverlayFadeId);
         using var windowStyle = IslandPanel.PushWindowStyle(style);
-        ImGui.SetNextWindowPos(new Vector2(24f * scale, 180f * scale), ImGuiCond.FirstUseEver);
+        var viewport = ImGui.GetMainViewport();
+        ImGui.SetNextWindowPos(
+            ComputeDefaultWindowPos(viewport.WorkPos, scale),
+            _resetPositionPending ? ImGuiCond.Always : ImGuiCond.FirstUseEver);
+        _resetPositionPending = false;
 
         using var window = UiWindow.Begin(
             "###ae4_dutyflow_overlay",
@@ -96,9 +173,17 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
             if (flow.TotalNodes > 0)
             {
                 var nodeName = string.IsNullOrEmpty(flow.NodeId) ? "-" : flow.NodeId;
-                var overlayText = string.Create(CultureInfo.InvariantCulture, $"[{flow.NodeIndex}/{flow.TotalNodes}] {nodeName}");
+                if (_cachedNodeIndex != flow.NodeIndex
+                    || _cachedTotalNodes != flow.TotalNodes
+                    || !string.Equals(_cachedNodeId, nodeName, StringComparison.Ordinal))
+                {
+                    _cachedNodeIndex = flow.NodeIndex;
+                    _cachedTotalNodes = flow.TotalNodes;
+                    _cachedNodeId = nodeName;
+                    _cachedNodeOverlayText = string.Create(CultureInfo.InvariantCulture, $"[{flow.NodeIndex}/{flow.TotalNodes}] {nodeName}");
+                }
                 var fraction = Math.Clamp((float)flow.NodeIndex / flow.TotalNodes, 0f, 1f);
-                DrawNodeProgressBar(overlayText, fraction, snap.IsPaused ? UiColors.StatePaused : accent, scale);
+                DrawNodeProgressBar(_cachedNodeOverlayText, fraction, snap.IsPaused ? UiColors.StatePaused : accent, scale);
             }
             else
             {
@@ -108,7 +193,15 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
 
             // 指标行：弱化小字展示距离、剩余等待与本地化移动持锁；仅异常阶段显示防卡死徽章
             var owner = _movementArbiter.Owner;
-            var distText = App.Loc("dutyflow.overlay.dist_status", flow.Distance3DYalms); // 距离 {0:F1}y
+            var distTemplate = App.Loc("dutyflow.overlay.dist_status");
+            var distTenths = (int)MathF.Round(flow.Distance3DYalms * 10f);
+            if (_cachedDistTenths != distTenths || !string.Equals(_cachedDistTemplate, distTemplate, StringComparison.Ordinal))
+            {
+                _cachedDistTenths = distTenths;
+                _cachedDistTemplate = distTemplate;
+                _cachedDistText = string.Format(CultureInfo.CurrentCulture, distTemplate, distTenths * 0.1f); // 距离 {0:F1}y
+            }
+            var distText = _cachedDistText;
             var moveText = MovementOwnerLabels.Label(owner);
             var smallSize = UiFont.SmallSize;
             var mutedCol = ImGui.GetColorU32(UiColors.TextMuted());
@@ -124,7 +217,15 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
 
             if (flow.WaitRemainingSec > 0.05f)
             {
-                var waitText = App.Loc("dutyflow.overlay.wait_status", flow.WaitRemainingSec); // 余 {0:F1}s
+                var waitTemplate = App.Loc("dutyflow.overlay.wait_status");
+                var waitTenths = (int)MathF.Round(flow.WaitRemainingSec * 10f);
+                if (_cachedWaitTenths != waitTenths || !string.Equals(_cachedWaitTemplate, waitTemplate, StringComparison.Ordinal))
+                {
+                    _cachedWaitTenths = waitTenths;
+                    _cachedWaitTemplate = waitTemplate;
+                    _cachedWaitText = string.Format(CultureInfo.CurrentCulture, waitTemplate, waitTenths * 0.1f); // 余 {0:F1}s
+                }
+                var waitText = _cachedWaitText;
                 var sepSize = UiFont.Measure(sep, smallSize);
                 UiFont.Draw(drawList, new Vector2(x, rowMin.Y), mutedCol, sep, smallSize);
                 x += sepSize.X;
@@ -171,7 +272,7 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
 
             UiLayout.SameLine();
             if (IslandButton.Draw("##df-ov-reload", App.Loc("dutyflow.action.reload"), IslandButtonKind.Bordered, accent)) // 重载继续
-                _service.ReloadAndResume(DutyFlowResumeMode.ByOriginalNodeId);
+                _service.ReloadAndResume(ResolveQuickReloadMode(in flow));
         }
 
         IslandPanel.DragSurfaceAt(
@@ -181,7 +282,7 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
             out _);
     }
 
-    private static void DrawHeaderRow(
+    private void DrawHeaderRow(
         string stateText,
         Vector4 stateColor,
         bool pulse,
@@ -220,15 +321,25 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
 
         if (targetRuns > 0)
         {
+            if (_cachedCompletedRuns != completedRuns || _cachedTargetRuns != targetRuns)
+            {
+                _cachedCompletedRuns = completedRuns;
+                _cachedTargetRuns = targetRuns;
+                _cachedRunsText = string.Create(CultureInfo.InvariantCulture, $"{completedRuns}/{targetRuns}");
+            }
             UiLayout.SameLine(0f, 8f * scale);
             using (UiColors.Push(ImGuiCol.Text, UiColors.TextMuted()))
-                UiText.Label(string.Create(CultureInfo.InvariantCulture, $"{completedRuns}/{targetRuns}"));
+                UiText.Label(_cachedRunsText);
         }
     }
 
     private static void DrawNodeProgressBar(string overlayText, float fraction, Vector4 fillColor, float scale)
     {
-        var width = MathF.Max(ProgressMinWidth * scale, ImGui.GetContentRegionAvail().X);
+        var smallSize = UiFont.SmallSize;
+        var textSize = UiFont.Measure(overlayText, smallSize);
+        // Using the auto-sized window's available width would add drag padding every frame.
+        var desiredWidth = MathF.Max(ProgressMinWidth * scale, textSize.X + 12f * scale);
+        var width = MathF.Min(desiredWidth, MathF.Max(1f, ImGui.GetMainViewport().WorkSize.X - 2f * PanelPadX * scale));
         var height = MathF.Max(ProgressHeight * scale, ImGui.GetTextLineHeight() + 4f * scale);
         var min = ImGui.GetCursorScreenPos();
         var max = min + new Vector2(width, height);
@@ -244,8 +355,6 @@ public sealed class DutyFlowOverlayRenderer : IUiOverlayRenderer
         }
         drawList.AddRect(min, max, ImGui.GetColorU32(UiColors.ProgressBorder), rounding);
 
-        var smallSize = UiFont.SmallSize;
-        var textSize = UiFont.Measure(overlayText, smallSize);
         var textPos = new Vector2(
             MathF.Max(min.X + 6f * scale, min.X + (width - textSize.X) * 0.5f),
             min.Y + (height - textSize.Y) * 0.5f);

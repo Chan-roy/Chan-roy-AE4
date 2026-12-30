@@ -224,12 +224,10 @@ public sealed class TimelineTurretBridgeP0Tests
     public void CircuitBreakerTripClearsTurretGuidanceChannelAndTargetSelectorOverrides()
     {
         using var dir = new TempDir();
-        var timelinesRoot = Path.Combine(dir.Path, "Timelines");
-        var encDir = Path.Combine(timelinesRoot, "encounters", "default");
-        var jobDir = Path.Combine(timelinesRoot, "jobs", TestTerritoryId.ToString(), "bard");
-        var scriptsDir = Path.Combine(jobDir, "scripts");
+        var encDir = TimelinePackTestFixture.DutyTimelineDir(dir.Path, "trip-test");
+        var jobDir = TimelinePackTestFixture.JobDir(dir.Path, "trip-test", "bard");
         Directory.CreateDirectory(encDir);
-        Directory.CreateDirectory(scriptsDir);
+        Directory.CreateDirectory(jobDir);
 
         const string encounterJson = """
             {
@@ -245,13 +243,13 @@ public sealed class TimelineTurretBridgeP0Tests
               }
             }
             """;
-        var encounterPath = Path.Combine(encDir, "trip-test.encounter.json");
+        var encounterPath = Path.Combine(encDir, "encounter.json");
         File.WriteAllText(encounterPath, encounterJson);
         using var encDoc = JsonDocument.Parse(encounterJson);
         var hash = TimelineScheduleHash.Of(
             TimelineScheduleReader.Read(encDoc.RootElement.GetProperty("schedule"), encounterPath));
 
-        File.WriteAllText(Path.Combine(scriptsDir, "TripScript.cs"), """
+        File.WriteAllText(Path.Combine(jobDir, "TripScript.cs"), """
             using System;
             using AEAssist4.CombatRoutine.Contracts;
 
@@ -288,9 +286,10 @@ public sealed class TimelineTurretBridgeP0Tests
               "acrId": "bard",
               "encounterId": "trip-test",
               "encounterHash": "{{hash}}",
-              "scripts": [ "scripts/TripScript.cs" ]
+              "scripts": [ "TripScript.cs" ]
             }
             """);
+        TimelinePackTestFixture.EnsureIndex(dir.Path, TestTerritoryId);
 
         var config = new Configuration();
         config.TargetSelector.Enabled = true;
@@ -311,8 +310,8 @@ public sealed class TimelineTurretBridgeP0Tests
             CombatRoutineServiceStubs.PluginInterface(),
             configuration: config,
             targetSelector: selector,
-            turretGuidance: guidance);
-        coordinator.SetTimelinesDirectory(timelinesRoot);
+            turretGuidance: guidance,
+            pathLayout: TimelinePackTestFixture.CreateLayout(dir.Path));
 
         var interpreter = new TimelineInterpreter();
         var dispatcher = new CapturingDispatcher();
@@ -572,7 +571,7 @@ public sealed class TimelineTurretBridgeP0Tests
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AEAssist4.sln")))
             dir = dir.Parent;
-        return Path.Combine(Assert.IsType<DirectoryInfo>(dir).FullName, "data", "duties");
+        return Path.Combine(Assert.IsType<DirectoryInfo>(dir).FullName, "data", "packs", "_official");
     }
 
     private sealed class ZeroComputeClock : AEAssist4.Mechanics.IComputeClock

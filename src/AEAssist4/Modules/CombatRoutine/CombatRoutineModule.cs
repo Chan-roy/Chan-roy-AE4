@@ -1,4 +1,4 @@
-using AEAssist4.CombatRoutine.Repository;
+using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.CombatRoutine.Ui;
 using AEAssist4.Config;
 using AEAssist4.Framework;
@@ -11,20 +11,22 @@ using AEAssist4.ImGuiEx.Layout;
 using AEAssist4.ImGuiEx.Primitives;
 using Dalamud.Game.Text;
 using Dalamud.Plugin;
+using Dalamud.Plugin.Services;
 
 namespace AEAssist4.CombatRoutine;
 
-// CombatRoutine 模块：顶部状态与浮层开关条 + 4 页签（概览与时间轴 / 当前 ACR / 仓库管理 / 开发者）。
+// CombatRoutine 模块：顶部状态与浮层开关条 + 3 页签（概览与时间轴 / 当前 ACR / 开发者）。
 [Module]
 public sealed class CombatRoutineModule : IModule
 {
     public const int TabOverview = 0;
     public const int TabCurrentAcr = 1;
-    public const int TabRepositories = 2;
-    public const int TabDeveloper = 3;
+    public const int TabDeveloper = 2;
 
     private readonly ICombatRoutineService _combatRoutine;
     private readonly RotationPanel _rotationPanel;
+    private readonly ILocalization? _localization;
+    private readonly IChatGui? _chatGui;
     private readonly TimelineInterpreter? _timeline;
     private readonly string[] _tabLabels = new string[RotationPanel.MainTabKeys.Length];
     private int _activeTab;
@@ -32,16 +34,19 @@ public sealed class CombatRoutineModule : IModule
     public CombatRoutineModule(ICombatRoutineService combatRoutine, RotationManager rotationManager,
         IRotationUiService uiService, IBindingDispatcher bindingDispatcher,
         Configuration configuration, IDalamudPluginInterface pluginInterface, HotkeyCapture hotkeyCapture,
-        IMemApiIcon icons, AcrRepositoryService repositoryService, IClock? clock = null,
-        RuntimePathLayout? pathLayout = null, TimelineRepositoryService? timelineRepositoryService = null,
+        IMemApiIcon icons, IClock? clock = null,
+        RuntimePathLayout? pathLayout = null,
         ILocalization? localization = null, TimelineInterpreter? timeline = null,
-        HudEditModeService? hudEditMode = null)
+        HudEditModeService? hudEditMode = null,
+        IChatGui? chatGui = null)
     {
         _combatRoutine = combatRoutine;
+        _localization = localization;
+        _chatGui = chatGui;
         _timeline = timeline;
         _rotationPanel = new RotationPanel(combatRoutine, rotationManager, bindingDispatcher,
-            configuration, pluginInterface, hotkeyCapture, icons, repositoryService, uiService, clock, pathLayout,
-            timelineRepositoryService, localization, hudEditMode: hudEditMode);
+            configuration, pluginInterface, hotkeyCapture, icons, uiService, clock, pathLayout,
+            localization, hudEditMode: hudEditMode);
     }
 
     public ModuleInfo Info { get; } = new("combat", "module.combat", ModuleOrder.CombatRoutine, "");
@@ -62,7 +67,7 @@ public sealed class CombatRoutineModule : IModule
 
         var tabKeys = RotationPanel.MainTabKeys;
         for (var i = 0; i < _tabLabels.Length; i++)
-            _tabLabels[i] = App.Loc(tabKeys[i]); // 主页签：概览与时间轴 / 当前 ACR / 仓库管理 / 开发者
+            _tabLabels[i] = App.Loc(tabKeys[i]); // 主页签：概览与时间轴 / 当前 ACR / 开发者
 
         SegmentedTabs.Draw("##combat-module-tabs", _tabLabels, ref _activeTab);
         // 切页签时下面的内容淡入并滑到位。
@@ -77,9 +82,6 @@ public sealed class CombatRoutineModule : IModule
             case TabCurrentAcr:
                 _rotationPanel.DrawCurrentAcrTab();
                 break;
-            case TabRepositories:
-                _rotationPanel.DrawCombinedRepositories();
-                break;
             default:
                 _rotationPanel.DrawDeveloper(_combatRoutine.Snapshot);
                 break;
@@ -90,17 +92,43 @@ public sealed class CombatRoutineModule : IModule
 
     public void OnDeselected() { }
 
-    public bool WantsChatMessage(int chatType) => IsNpcDialogueChatType(chatType);
+    public bool WantsChatMessage(int chatType)
+        => IsNpcDialogueChatType(chatType) || IsEchoChatType(chatType);
 
-    /// <summary>接收 NPC 对话与播报频道台词并转发给时间轴阶段追踪器（驱动 <c>VoiceLine.Text</c> 触发）。</summary>
+    /// <summary>接收 NPC 对话/播报台词（驱动时间轴 <c>VoiceLine.Text</c>）以及 <c>/e</c> 频道的临时队内站位指令。</summary>
     public void OnChatMessage(int chatType, string message)
     {
-        if (_timeline is null || string.IsNullOrWhiteSpace(message))
+        if (string.IsNullOrWhiteSpace(message))
             return;
+
         if (IsNpcDialogueChatType(chatType))
-            _timeline.NotifyVoiceLine(message);
+        {
+            _timeline?.NotifyVoiceLine(message);
+            return;
+        }
+
+        if (IsEchoChatType(chatType))
+            TryApplyEchoPartyPosition(message);
     }
+
+    /// <summary>解析 <c>/e</c>（Echo）消息并临时切换本场队内站位（不修改职业偏好）。</summary>
+    internal bool TryApplyEchoPartyPosition(string message)
+    {
+        if (!PartyPositionExtensions.TryParse(message.AsSpan(), out var parsed))
+            return false;
+
+        _combatRoutine.PartyPositionOverride = parsed;
+        if (_chatGui is not null)
+            HostChatFormatter.Print(_chatGui, Translate("command.pos_set", parsed.ToShortCode())); // 已临时切换队内位置为：{0}
+        return true;
+    }
+
+    private string Translate(string key, params object?[] args)
+        => _localization is not null ? _localization.Translate(key, args) : App.Loc(key, args);
 
     internal static bool IsNpcDialogueChatType(int chatType)
         => (XivChatType)chatType is XivChatType.NPCDialogue or XivChatType.NPCDialogueAnnouncements;
+
+    internal static bool IsEchoChatType(int chatType)
+        => (XivChatType)chatType == XivChatType.Echo;
 }

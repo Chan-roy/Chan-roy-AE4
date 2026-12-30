@@ -32,7 +32,10 @@ internal sealed class MainWindow : Window
     private readonly GlobalSearchOverlay? _globalSearch;
     private readonly ICombatRoutineService? _combatRoutine;
     private readonly Configuration? _configuration;
-    private readonly Action<string, int?, string?> _navigateAction;
+    private readonly Mechanics.MechanicsPluginConflictGuard? _mechanicsConflictGuard;
+    private readonly Action<SettingSearchEntry> _navigateAction;
+    private readonly Action _drawLeftPanelAction;
+    private readonly Action _drawRightPanelAction;
     private enum ActiveView { Module, ReleaseNotesRecent, ReleaseNotesHistory, Settings, About }
     private ActiveView _activeView;
     private readonly string _versionText;
@@ -78,6 +81,7 @@ internal sealed class MainWindow : Window
     /// <summary>导航到指定模块与可选子页签（供首页卡片、全局搜索、设置抽屉复用）。</summary>
     public void NavigateTo(string moduleId, int? subTab = null, string? acrSearchTerm = null)
     {
+        SettingSearch.Clear();
         IsOpen = true;
         _activeView = ActiveView.Module;
         _openedForSettings = false;
@@ -98,12 +102,25 @@ internal sealed class MainWindow : Window
             target.SelectTab(targetTab);
         else if (_moduleManager.SelectedModule is Interface.InterfaceModule iface && subTab is { } ifaceTab)
             iface.SelectTab(ifaceTab);
+        else if (_moduleManager.SelectedModule is Mechanics.MechanicsModule mechanics && subTab is { } mechanicsTab)
+            mechanics.SelectTab(mechanicsTab);
+        else if (_moduleManager.SelectedModule is DutyFlow.DutyFlowModule duty && subTab is { } dutyTab)
+            duty.SelectTab(dutyTab);
+    }
+
+    internal void NavigateToResult(SettingSearchEntry entry)
+    {
+        NavigateTo(entry.ModuleId, entry.Tab);
+        SettingSearch.Start(entry);
+        if (entry.Target == "hud_edit.snap_grid")
+            App.GetService<HudEditModeService>()?.Enter();
     }
 
     public override void OnClose()
     {
         _activeView = ActiveView.Module;
         _openedForSettings = false;
+        SettingSearch.Clear();
         _globalSearch?.Close();
     }
 
@@ -119,7 +136,8 @@ internal sealed class MainWindow : Window
         CoreVersionInfo version,
         GlobalSearchOverlay? globalSearch = null,
         ICombatRoutineService? combatRoutine = null,
-        Configuration? configuration = null)
+        Configuration? configuration = null,
+        Mechanics.MechanicsPluginConflictGuard? mechanicsConflictGuard = null)
         : base("AEAssist4##MainWindow")
     {
         _moduleManager = moduleManager;
@@ -130,7 +148,10 @@ internal sealed class MainWindow : Window
         _globalSearch = globalSearch;
         _combatRoutine = combatRoutine;
         _configuration = configuration;
-        _navigateAction = NavigateTo;
+        _mechanicsConflictGuard = mechanicsConflictGuard;
+        _navigateAction = NavigateToResult;
+        _drawLeftPanelAction = DrawLeftPanel;
+        _drawRightPanelAction = DrawRightPanel;
 
         // 标题栏只留关闭按钮：三条杠菜单对主界面没有用，还容易和关闭按钮点混。
         AllowPinning = false;
@@ -176,7 +197,8 @@ internal sealed class MainWindow : Window
 
         if (_activeView == ActiveView.Module && _releaseNotes.Pending)
             _activeView = ActiveView.ReleaseNotesRecent;
-        NavRailLayout.Draw("##main-nav", RailLogicalWidth, DrawLeftPanel, DrawRightPanel);
+        SettingSearch.BeginFrame();
+        NavRailLayout.Draw("##main-nav", RailLogicalWidth, _drawLeftPanelAction, _drawRightPanelAction);
         UiWindow.ClampCurrentWindowToViewport();
         LastPosition = ImGui.GetWindowPos();
 
@@ -227,6 +249,7 @@ internal sealed class MainWindow : Window
                     StatusDotForModule(module.Info.Id),
                     role: UiWidgetRole.Selectable))
             {
+                SettingSearch.Clear();
                 _moduleManager.SelectModule(i);
                 _activeView = ActiveView.Module;
                 _openedForSettings = false;
@@ -239,7 +262,7 @@ internal sealed class MainWindow : Window
     private void DrawSearchTrigger(float scale)
     {
         var availW = MathF.Max(1f, ImGui.GetContentRegionAvail().X);
-        var height = 30f * scale;
+        var height = MathF.Max(30f * scale, ImGui.GetTextLineHeight() + 6f * scale);
         var pressed = ImGui.InvisibleButton("##main-global-search", new Vector2(availW, height));
         var min = ImGui.GetItemRectMin();
         var max = ImGui.GetItemRectMax();
@@ -255,16 +278,20 @@ internal sealed class MainWindow : Window
 
         IslandButton.DrawGlyphIcon(drawList, new Vector2(min.X + 14f * scale, (min.Y + max.Y) * 0.5f), 12f * scale, IslandGlyph.Search, ImGui.GetColorU32(UiColors.IslandGrip));
         var textY = min.Y + (height - ImGui.GetTextLineHeight()) * 0.5f;
-        UiFont.Text(drawList, new Vector2(min.X + 26f * scale, textY), ImGui.GetColorU32(UiColors.IslandGrip), App.Loc("global_search.trigger")); // 搜索…
+        var prompt = App.Loc("global_search.trigger"); // 搜索…
+        if (UiAutomationProbe.Enabled)
+            UiAutomationProbe.RecordLastItem(UiWidgetRole.Button, prompt + "##main-global-search");
+        UiFont.Text(drawList, new Vector2(min.X + 26f * scale, textY), ImGui.GetColorU32(UiColors.IslandGrip), prompt);
 
         const string Shortcut = "Ctrl+K";
-        var hintSize = UiFont.Measure(Shortcut, UiFont.TinySize);
-        if (availW > 130f * scale)
+        var fontSize = UiFont.ShortcutSize;
+        var hintSize = UiFont.MeasureScaled(Shortcut, fontSize);
+        if (availW >= ImGui.CalcTextSize(prompt).X + hintSize.X + 48f * scale)
         {
-            var badgeMin = new Vector2(max.X - hintSize.X - 14f * scale, min.Y + 6f * scale);
-            var badgeMax = new Vector2(max.X - 6f * scale, max.Y - 6f * scale);
+            var badgeMin = new Vector2(max.X - hintSize.X - 14f * scale, min.Y + 4f * scale);
+            var badgeMax = new Vector2(max.X - 6f * scale, max.Y - 4f * scale);
             drawList.AddRectFilled(badgeMin, badgeMax, ImGui.GetColorU32(UiColors.IslandSurface with { W = 0.65f }), 4f * scale);
-            UiFont.Draw(drawList, new Vector2(badgeMin.X + 4f * scale, min.Y + (height - UiFont.TinySize) * 0.5f), ImGui.GetColorU32(UiColors.IslandGrip), Shortcut, UiFont.TinySize);
+            UiFont.DrawScaled(drawList, new Vector2(badgeMin.X + 4f * scale, min.Y + (height - hintSize.Y) * 0.5f), ImGui.GetColorU32(UiColors.IslandGrip), Shortcut, fontSize);
         }
 
         if (pressed)
@@ -319,6 +346,7 @@ internal sealed class MainWindow : Window
         }
 
         if (string.Equals(id, "mechanics", StringComparison.OrdinalIgnoreCase)
+            && _mechanicsConflictGuard?.IsBlocked != true
             && _configuration?.Mechanics.ComputeIsEffectivelyActive() == true)
         {
             return UiColors.Info;
@@ -396,6 +424,7 @@ internal sealed class MainWindow : Window
                 break;
             default:
                 _moduleManager.SelectedModule?.DrawContent();
+                SettingSearch.FinishContent();
                 break;
         }
     }

@@ -48,6 +48,9 @@ public interface IMemApiAction
     int ReadDutyActions(Span<DutyActionSlotSnapshot> destination) => 0;
     /// <summary>目标型 GCD 能否在复唱结束前进入游戏队列；读不到时为 false。</summary>
     bool CanQueueGcd(uint spellId, float cooldownRemainingMs, ulong targetObjectId = 0xE000_0000) => false;
+    /// <summary>目标型 GCD 能否在复唱结束前进入游戏队列；<paramref name="ignoreActionQueued"/> 为 true 时允许覆盖已有原生队列。</summary>
+    bool CanQueueGcd(uint spellId, float cooldownRemainingMs, ulong targetObjectId, bool ignoreActionQueued)
+        => CanQueueGcd(spellId, cooldownRemainingMs, targetObjectId);
     /// <summary>等级是否满足技能要求</summary>
     bool IsLevelEnough(uint spellId);
     /// <summary>技能冷却是否已转好 (含滑步窗口, 由游戏判定)</summary>
@@ -99,6 +102,10 @@ public interface IMemApiAction
     /// </summary>
     ushort? RecastGroup(uint spellId);
 
+    /// <summary>判断动作是否属于公共 GCD 通道（主复唱组或附加复唱组为公共 GCD 组）；不可判定时返回 null。</summary>
+    bool? IsGcdAction(uint spellId)
+        => RecastGroup(spellId) is { } group ? group == 57 : null;
+
     // ── 咏唱 ────────────────────────────────────────────────────────
 
     /// <summary>当前正在咏唱的技能 ID, 0 表示无</summary>
@@ -107,6 +114,8 @@ public interface IMemApiAction
     BattleCastRead? ReadCurrentCast() => CurrentCastingActionId() is var id and > 0 ? new BattleCastRead(id, 1, 0, false) : null;
     /// <summary>为仍匹配的本地玩家撤掉动作队列、取消当前读条并关闭自动攻击。来源不可用时跳过对应步骤。</summary>
     void SuppressCombatActions(ulong expectedPlayerId) { }
+    /// <summary>Clear the action queue and stop auto-attacks without interrupting the current cast.</summary>
+    void SuppressPendingCombatActions(ulong expectedPlayerId) => SuppressAutoAttack(expectedPlayerId);
     /// <summary>为仍匹配的本地玩家关闭自动攻击（不取消读条、不清空队列）。来源不可用时跳过。</summary>
     void SuppressAutoAttack(ulong expectedPlayerId) { }
     /// <summary>为仍匹配的本地玩家取消当前读条并清掉原生待发队列（不关闭自动攻击，忽略坐骑与任务道具读条）。实际触发取消时返回 true。</summary>
@@ -123,6 +132,10 @@ public interface IMemApiAction
     /// <summary>按背包实际持有解析可提交的物品 ID：HQ 优先，只有 NQ 时回退基础 ID。</summary>
     uint ResolveUsableItemId(uint itemId) => itemId;
 
+    /// <summary>收集背包四页（不含装备栏与军械库）当前持有的全部物品基础 ID（去重写入 <paramref name="destination"/>）。
+    /// 返回 <c>true</c> 表示底层已完成单次容器扫描；返回 <c>false</c> 表示不支持或内存不可读，调用方应回退按物品查询。</summary>
+    bool TryCollectOwnedInventoryItemIds(ISet<uint> destination) => false;
+
     /// <summary>读取玩家动作序号, 并在序号推进时给出这一次动作的实际 id。
     /// 这是"动作真的发出去了"的唯一真实来源: 序号由游戏自己维护, 不是宿主推断出来的。</summary>
     ActionSequenceRead ReadActionSequence();
@@ -130,10 +143,36 @@ public interface IMemApiAction
     /// <summary>读取游戏技能队列和当前动作序号；空队列的技能 ID 为 0，读不到为 null。</summary>
     ActionQueueRead? ReadActionQueue() => null;
 
+    /// <summary>清空游戏原生单槽动作队列（用于手动 GCD 覆盖 ACR 预排队的原生队列，不打断当前读条）。</summary>
+    void ClearActionQueue() { }
+
     /// <summary>对显示此技能的可见热栏槽（普通热栏、十字热键栏与 W 十字热键栏）触发原生按压动画；热栏不可用时跳过。</summary>
     void PulseHotbarAction(uint actionId) { }
 
     // ── 执行 ───────────────────────────────────────────────────────────
+
+    /// <summary>单次批采样热键/支援技能 UI 状态，避免同一技能每帧多次调用原生动作管理器。</summary>
+    HotkeyActionUiSnapshot SampleHotkeyUiState(
+        uint spellId,
+        bool checkActionChange = false,
+        bool includeConditionChecks = true,
+        bool targetSelfForConditions = false)
+    {
+        var actualId = checkActionChange ? CheckActionChange(spellId) : spellId;
+        if (actualId == 0)
+            actualId = spellId;
+        var cooldownMs = GetCooldownMs(actualId);
+        var nextChargeMs = GetNextChargeMs(actualId);
+        var currentCharges = CurrentCharges(actualId);
+        var maxCharges = MaxCharges(actualId);
+        var unlocked = includeConditionChecks && IsUnlocked(actualId);
+        var levelEnough = includeConditionChecks && IsLevelEnough(actualId);
+        var resourceOk = includeConditionChecks && unlocked && IsResourceSufficient(actualId);
+        var conditionsMet = includeConditionChecks && AreUseConditionsMet(actualId, targetSelfForConditions);
+        return new HotkeyActionUiSnapshot(
+            actualId, cooldownMs, nextChargeMs, currentCharges, maxCharges,
+            unlocked, levelEnough, resourceOk, conditionsMet);
+    }
 
     /// <summary>执行动作</summary>
     ActionUseResult TryUseAction(uint actionId, NativeActionKind actionKind, ResolvedActionTarget target);
@@ -168,7 +207,7 @@ public enum ActionRangeCheck : byte
     TargetUnresolved
 }
 
-/// <summary>原生动作类别：Action / Item / Potion。</summary>
+/// <summary>原生动作类别及技能 ID 约束。</summary>
 public enum NativeActionKind
 {
     /// <summary>技能动作。</summary>
@@ -176,7 +215,9 @@ public enum NativeActionKind
     /// <summary>物品。</summary>
     Item,
     /// <summary>药水。</summary>
-    Potion
+    Potion,
+    /// <summary>仅提交与请求 ID 一致的实时技能。</summary>
+    ExactAction
 }
 /// <summary>动作使用失败的类别。</summary>
 public enum ActionUseFailureKind
@@ -188,7 +229,9 @@ public enum ActionUseFailureKind
     /// <summary>目标解析失败。</summary>
     TargetResolutionFailed,
     /// <summary>底层使用动作调用失败。</summary>
-    UseActionFailed
+    UseActionFailed,
+    /// <summary>精确提交的实时技能 ID 与请求 ID 不一致。</summary>
+    ActionIdChanged
 }
 
 /// <summary>道具自身状态：背包里有没有, 以及道具自己的复唱(CD)转没转。</summary>
@@ -235,11 +278,24 @@ public sealed record ActionUseResult(
     // 失败原因说明（成功时为 null）。
     string? FailureReason)
 {
-    /// <summary>成功结果（唯一实例）。</summary>
+    /// <summary>实际传入原生 UseAction/UseActionLocation 的 ID。未调用或复用未调整的成功结果时为空。</summary>
+    public uint? NativeSubmittedActionId { get; init; }
+
+    /// <summary>精确提交被拦截时读取到的调整后 ID，未观测时为空。</summary>
+    public uint? ObservedAdjustedActionId { get; init; }
+
+    /// <summary>未调整 ID 的共享成功结果。</summary>
     public static ActionUseResult Success { get; } = new(true, ActionUseFailureKind.None, null);
 
     /// <summary>按失败类别与原因构造失败结果。</summary>
     public static ActionUseResult Fail(ActionUseFailureKind failureKind, string failureReason) => new(false, failureKind, failureReason);
+
+    /// <summary>精确提交遇到 ID 变化时返回失败；无需拦截时返回 null。</summary>
+    public static ActionUseResult? CheckExactActionId(NativeActionKind kind, uint requestedId, uint adjustedId) =>
+        kind == NativeActionKind.ExactAction && requestedId != adjustedId
+            ? new ActionUseResult(false, ActionUseFailureKind.ActionIdChanged, $"Action ID changed from {requestedId} to {adjustedId}")
+                { ObservedAdjustedActionId = adjustedId }
+            : null;
 }
 
 /// <summary>HQ/NQ 物品 ID 的纯解析规则，供原生背包读取与单测共用。</summary>
@@ -259,3 +315,15 @@ public static class ItemIdResolver
         return baseItemId;
     }
 }
+
+/// <summary>热键与支援技能 UI 单次批采样快照（零堆分配）。</summary>
+public readonly record struct HotkeyActionUiSnapshot(
+    uint ActualActionId,
+    float CooldownMs,
+    float NextChargeMs,
+    uint CurrentCharges,
+    int MaxCharges,
+    bool IsUnlocked,
+    bool IsLevelEnough,
+    bool IsResourceSufficient,
+    bool AreConditionsMet);

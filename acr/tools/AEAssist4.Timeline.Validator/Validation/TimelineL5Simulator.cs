@@ -1,9 +1,14 @@
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AEAssist4.CombatRoutine;
 using AEAssist4.CombatRoutine.Contracts;
 using AEAssist4.CombatRoutine.Ui;
 using AEAssist4.Config;
+using AEAssist4.ContentPacks;
 using AEAssist4.Framework;
 using AEAssist4.Jobs;
 using AEAssist4.Simulation;
@@ -101,13 +106,12 @@ public static class TimelineL5Simulator
         }
 
         CompiledTimelineScript? standaloneCompiled = null;
-        string? standaloneCacheDir = null;
         var effectiveContext = context;
         try
         {
             if (publication?.JobPlan is null && !context.ScriptCompileAttempted && context.ResolvedScriptSources.Count > 0)
             {
-                standaloneCacheDir = Path.Combine(Path.GetTempPath(), "ae-l5-cache-" + Guid.NewGuid().ToString("N"));
+                var standaloneCacheDir = TimelineValidatorRunner.ResolvePersistentScriptCacheDirectory("job");
                 effectiveContext = TimelineValidatorRunner.CompileAndExtractContext(context, standaloneCacheDir, compiledOverride: null);
                 standaloneCompiled = effectiveContext.CompiledScript;
             }
@@ -127,8 +131,22 @@ public static class TimelineL5Simulator
             var expectedBurstWindows = BuildExpectedBurstWindows(jobPlan);
             var expectedMitigations = BuildExpectedMitigations(jobPlan);
             var prePullCountdownMs = ComputePrePullCountdownMs(jobPlan);
+            var encounterPositionalLocks = TimelinePositionalScriptAnalyzer.CountEncounterPositionalLocks(schedule);
+            var positionalPlan = effectiveContext.PositionalScriptPlan
+                ?? (effectiveContext.ResolvedScriptSources.Count > 0
+                    ? TimelinePositionalScriptAnalyzer.Analyze(effectiveContext.ResolvedScriptSources, jobPlan)
+                    : TimelinePositionalScriptPlan.Empty);
+            var hasPositionalMetadata = encounterPositionalLocks > 0 || positionalPlan.HasAny;
+            var isMeleeJob = InferJobRole(pkg.PrimaryJob) == JobRole.MeleeDps;
             metrics["expectedMitigations"] = expectedMitigations.Count;
             metrics["expectedBurstWindows"] = expectedBurstWindows.Count;
+            if (hasPositionalMetadata)
+            {
+                metrics["encounterPositionalLocks"] = encounterPositionalLocks;
+                metrics["plannedTrueNorthWindows"] = positionalPlan.RawPlannedWindows.Count;
+                metrics["trueNorthReservations"] = positionalPlan.RawReservations.Count;
+                metrics["trueNorthPolicies"] = positionalPlan.RawPolicies.Count;
+            }
 
             var trajectories = GenerateTrajectories(schedule);
             if (fastMode && trajectories.Count > 1)
@@ -193,6 +211,16 @@ public static class TimelineL5Simulator
                 metrics[$"{traj.Name}.phaseBoundScopeExits"] = result.PhaseBoundScopeExits;
                 metrics[$"{traj.Name}.scopeTimeouts"] = result.ScopeTimeouts;
                 metrics[$"{traj.Name}.scopeHoldFrames"] = result.ScopeHoldFrames;
+                if (hasPositionalMetadata || result.PositionalGuidanceFrames > 0)
+                {
+                    metrics[$"{traj.Name}.positionalGuidanceFrames"] = result.PositionalGuidanceFrames;
+                    metrics[$"{traj.Name}.maxPositionalLockWindows"] = result.MaxPositionalLockWindows;
+                    metrics[$"{traj.Name}.maxTrueNorthReservations"] = result.MaxTrueNorthReservations;
+                }
+                if (hasPositionalMetadata || isMeleeJob || result.TrueNorthCasts > 0)
+                {
+                    metrics[$"{traj.Name}.trueNorthCasts"] = result.TrueNorthCasts;
+                }
 
                 if (result.UnconfirmedCommands > 0)
                 {
@@ -291,11 +319,6 @@ public static class TimelineL5Simulator
         finally
         {
             standaloneCompiled?.Dispose();
-            if (standaloneCacheDir is not null && Directory.Exists(standaloneCacheDir))
-            {
-                try { Directory.Delete(standaloneCacheDir, recursive: true); }
-                catch { }
-            }
         }
     }
 
@@ -306,6 +329,9 @@ public static class TimelineL5Simulator
     {
         var trajectories = GenerateTrajectories(schedule);
         metrics["trajectoryCount"] = trajectories.Count;
+        var encounterPositionalLocks = TimelinePositionalScriptAnalyzer.CountEncounterPositionalLocks(schedule);
+        if (encounterPositionalLocks > 0)
+            metrics["encounterPositionalLocks"] = encounterPositionalLocks;
 
         foreach (var traj in trajectories)
         {
@@ -399,12 +425,14 @@ public static class TimelineL5Simulator
         long prePullCountdownMs = 0)
     {
         var tempConfigDir = Path.Combine(Path.GetTempPath(), "ae-l5-sim-" + Guid.NewGuid().ToString("N"));
+        var tempRuntimeRoot = Path.Combine(Path.GetTempPath(), "ae-l5-rt-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempConfigDir);
+        Directory.CreateDirectory(tempRuntimeRoot);
 
         try
         {
             if (captureTimeline && jobJson is not null)
-                StageTimelineFiles(tempConfigDir, pkg.Info.RotationId.Value, encounterJson, jobJson, encounterId, resolvedScriptSources, resolvedEncounterScriptSources, jobOrigin);
+                StageTimelineFiles(tempRuntimeRoot, pkg.Info.RotationId.Value, encounterJson, jobJson, encounterId, resolvedScriptSources, resolvedEncounterScriptSources, jobOrigin);
 
             var world = new SimulatedCombatWorld();
             var role = InferJobRole(pkg.PrimaryJob);
@@ -423,9 +451,21 @@ public static class TimelineL5Simulator
                 world.SetGauge(jobDefinition.World.CreateGaugeModel().GetPayload());
             }
 
+            var effectivePlayerPosition = partyPositionOverride is { } posOv && posOv != PartyPosition.None
+                ? posOv
+                : PartyPositionDefaults.For(pkg.PrimaryJob, role);
             var driver = new PhaseTrajectoryDriver(schedule, traj);
-            var initialBoss = CreateBossSimEntity(driver, 0, BossMaxHp, 0, null, 0);
-            var initialParty = BuildParty(pkg.PrimaryJob, role);
+            var initialParty = BuildParty(pkg.PrimaryJob, role, effectivePlayerPosition);
+            var bossTargetObjectId = PlayerObjectId;
+            for (var pi = 0; pi < initialParty.Length; pi++)
+            {
+                if (initialParty[pi].ResolvedPartyPosition == PartyPosition.MT)
+                {
+                    bossTargetObjectId = initialParty[pi].ObjectId;
+                    break;
+                }
+            }
+            var initialBoss = CreateBossSimEntity(driver, 0, BossMaxHp, 0, null, 0, bossTargetObjectId);
             world.SetParty(initialParty);
             world.SetEntities(BuildWorldEntities(world.Player, initialBoss, initialParty, driver, 0, null, 0));
             world.SetCurrentTarget(BossObjectId);
@@ -440,6 +480,8 @@ public static class TimelineL5Simulator
 
             using var core = CoreEntry.Initialize(services, overrides =>
             {
+                RemoveService(overrides, typeof(RuntimePathLayout));
+                overrides.AddSingleton(RuntimePathLayout.Resolve(tempRuntimeRoot, tempConfigDir));
                 overrides.AddSingleton(world);
                 SimulatorEnvironment.Apply(overrides, world);
                 overrides.AddSingleton<ICombatHotkeyInput>(new HeadlessHotkeyInput());
@@ -458,7 +500,11 @@ public static class TimelineL5Simulator
 
             var manager = App.Resolve<RotationManager>();
             manager.SetAcrRootDirectory(acrDir);
-            manager.ReloadAll();
+            // 仅装载目标 ACR 包目录，避免每条轨迹把全部 24 个 ACR 包都重载一遍；若目录无法唯一解析则回退全量重载。
+            if (!string.IsNullOrWhiteSpace(pkg.FolderPath) && Directory.Exists(pkg.FolderPath))
+                manager.ReloadAll([pkg.FolderPath]);
+            else
+                manager.ReloadAll();
 
             var rotationKey = $"{pkg.Identity.PackageId.Value}::{pkg.Identity.RotationId.Value}";
             if (!manager.SelectRotationByKey(rotationKey))
@@ -474,6 +520,7 @@ public static class TimelineL5Simulator
 
             var combat = App.Resolve<ICombatRoutineService>();
             var interpreter = App.Resolve<TimelineInterpreter>();
+            var positionalGuidance = App.GetService<ITimelinePositionalGuidanceChannel>();
             combat.IsEnabled = true;
             combat.IsBurstEnabled = true;
             combat.IsAoeEnabled = true;
@@ -483,6 +530,9 @@ public static class TimelineL5Simulator
             var phaseVisits = new List<PhaseVisitRecord>();
             var burstSamples = new List<(long ElapsedMs, bool BurstDisabled)>();
             var scopeHoldFrames = 0;
+            var positionalGuidanceFrames = 0;
+            var maxPositionalLockWindows = 0;
+            var maxTrueNorthReservations = 0;
             string? lastPhaseId = null;
             long lastPhaseTransitionCount = -1;
             PhaseVisitRecord? currentVisit = null;
@@ -525,7 +575,7 @@ public static class TimelineL5Simulator
                     lastWeatherId = weatherId;
                 }
                 var bossHp = driver.ComputeBossHp(elapsed);
-                var bossEntity = CreateBossSimEntity(driver, elapsed, bossHp, driver.GetActiveCast(elapsed, currentPhaseId, currentPhaseElapsed), currentPhaseId, currentPhaseElapsed);
+                var bossEntity = CreateBossSimEntity(driver, elapsed, bossHp, driver.GetActiveCast(elapsed, currentPhaseId, currentPhaseElapsed), currentPhaseId, currentPhaseElapsed, bossTargetObjectId);
                 var baseEntities = BuildWorldEntities(world.Player, bossEntity, initialParty, driver, elapsed, currentPhaseId, currentPhaseElapsed);
                 // SetEntities 是整表覆盖：把 SetSchedule 创建、当前仍在实体表里的时间轴目标实体合并保留，
                 // 否则 EnsureCurrentTarget 仍会从时间轴目标表选出已被清掉的 ObjectId（0x40000000+）。
@@ -617,7 +667,25 @@ public static class TimelineL5Simulator
                 var lastFrame = combat.Snapshot.LastFrame;
                 if (interpreter.ScopeHoldsBurst)
                     scopeHoldFrames++;
+                if (positionalGuidance is not null)
+                {
+                    var posSnap = positionalGuidance.GetSnapshot(world.MonotonicTimeMs);
+                    if (posSnap.HasGuidance)
+                        positionalGuidanceFrames++;
+                    if (posSnap.LockWindowCount > maxPositionalLockWindows)
+                        maxPositionalLockWindows = posSnap.LockWindowCount;
+                    if (posSnap.ReservationCount > maxTrueNorthReservations)
+                        maxTrueNorthReservations = posSnap.ReservationCount;
+                }
                 burstSamples.Add((elapsed, lastFrame.BurstDisabled));
+            }
+
+            var trueNorthCasts = 0;
+            var useLog = world.UseLog;
+            for (var u = 0; u < useLog.Count; u++)
+            {
+                if (useLog[u].ActionId == JobActionPositional.TrueNorthActionId)
+                    trueNorthCasts++;
             }
 
             if (captureTimeline && combat.ActiveTimelineName is null)
@@ -628,7 +696,11 @@ public static class TimelineL5Simulator
                     world.TotalPotency,
                     phaseVisits,
                     dispatches,
-                    burstSamples);
+                    burstSamples,
+                    PositionalGuidanceFrames: positionalGuidanceFrames,
+                    MaxPositionalLockWindows: maxPositionalLockWindows,
+                    MaxTrueNorthReservations: maxTrueNorthReservations,
+                    TrueNorthCasts: trueNorthCasts);
             }
 
             return new TrajectoryRunResult(
@@ -643,13 +715,22 @@ public static class TimelineL5Simulator
                 scopeHoldFrames,
                 interpreter.UnconfirmedCommands,
                 interpreter.UndecidableConfirmations,
-                interpreter.PhaseBoundScopeExits);
+                interpreter.PhaseBoundScopeExits,
+                positionalGuidanceFrames,
+                maxPositionalLockWindows,
+                maxTrueNorthReservations,
+                trueNorthCasts);
         }
         finally
         {
             if (Directory.Exists(tempConfigDir))
             {
                 try { Directory.Delete(tempConfigDir, recursive: true); }
+                catch { /* ignore cleanup lock */ }
+            }
+            if (Directory.Exists(tempRuntimeRoot))
+            {
+                try { Directory.Delete(tempRuntimeRoot, recursive: true); }
                 catch { /* ignore cleanup lock */ }
             }
         }
@@ -992,6 +1073,13 @@ public static class TimelineL5Simulator
         return list;
     }
 
+    private static readonly UTF8Encoding PackUtf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly JsonSerializerOptions PackJsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
     private static void StageTimelineFiles(
         string tempConfigDir,
         string acrId,
@@ -1002,67 +1090,449 @@ public static class TimelineL5Simulator
         IReadOnlyList<TimelineScriptSource> resolvedEncounterScriptSources,
         string? jobOrigin)
     {
-        var timelinesRoot = Path.Combine(tempConfigDir, EncounterTimelineLoader.TimelinesFolderName);
-        string targetJobDir;
+        // Pack v2 临时包 staging：构建 L0 pack.json + L1 index/duties/<dutyKey>.index.json +
+        // L2 index/timeline/<dutyKey>/<acrId>.shard.json（含折叠 jobAxis.files[]，无 jobScript），
+        // 再交由真实宿主链经 ContentPackResolver 校验并按需加载。
+        var packDir = Path.Combine(tempConfigDir, "Packs", "_official");
+        Directory.CreateDirectory(Path.Combine(packDir, "global"));
+        Directory.CreateDirectory(Path.Combine(packDir, "duties"));
+        Directory.CreateDirectory(Path.Combine(packDir, "index"));
+
+        var jobEncounterId = ReadJsonString(jobJson, "encounterId");
+        var fallbackId = ReadJsonString(encounterJson, "id") ?? "encounter";
+        var encName = string.IsNullOrWhiteSpace(encounterId) ? fallbackId : encounterId!;
+        var resolveEncounterId = string.IsNullOrWhiteSpace(jobEncounterId) ? encName : jobEncounterId!;
+        var dutyKey = SanitizePackDutyKey(resolveEncounterId);
+
+        var timelineDir = Path.Combine(packDir, "duties", dutyKey, "timeline");
+        var jobDirRel = $"duties/{dutyKey}/timeline/jobs/{acrId}";
+        var jobDir = Path.Combine(packDir, "duties", dutyKey, "timeline", "jobs", acrId);
+
+        var (territoryId, cfcId, phaseIds) = ReadEncounterMetadata(encounterJson, jobJson);
+
+        string? encRelative = null;
         if (encounterJson is not null)
         {
-            var encDir = Path.Combine(timelinesRoot, "encounters", "default");
-            targetJobDir = Path.Combine(timelinesRoot, "jobs", "default", acrId);
-            Directory.CreateDirectory(encDir);
-            Directory.CreateDirectory(targetJobDir);
+            encRelative = $"duties/{dutyKey}/timeline/encounter.json";
+            WritePackTextFile(packDir, encRelative, encounterJson);
+            StageScriptSources(timelineDir, resolvedEncounterScriptSources);
+        }
 
-            var encName = string.IsNullOrWhiteSpace(encounterId) ? "encounter" : encounterId;
-            File.WriteAllText(Path.Combine(encDir, $"{encName}.encounter.json"), encounterJson);
-            File.WriteAllText(Path.Combine(targetJobDir, $"{encName}.job.json"), jobJson);
+        var jobRelative = $"{jobDirRel}/{dutyKey}.job.json";
+        WritePackTextFile(packDir, jobRelative, jobJson);
+        if (resolvedScriptSources.Count > 0)
+            StageScriptSources(jobDir, resolvedScriptSources);
+        else
+            CopyReferencedScripts(jobJson, jobOrigin, jobDir);
 
-            if (resolvedEncounterScriptSources.Count > 0)
+        var jobAxisEntry = BuildJobAxisEntry(packDir, jobDirRel, jobRelative, jobJson, acrId, dutyKey, resolveEncounterId);
+        var l2Relative = $"index/timeline/{dutyKey}/{acrId}.shard.json";
+        var l2FullPath = WriteL2JobShard(packDir, l2Relative, dutyKey, acrId, jobAxisEntry);
+        var l2Sha256 = Sha256File(l2FullPath);
+
+        var l1Entries = new List<JsonObject>();
+        var roles = new SortedSet<string>(StringComparer.Ordinal) { ContentPackRoles.JobAxis };
+        if (encRelative is not null)
+        {
+            l1Entries.Add(BuildEncounterAxisEntry(packDir, encRelative, dutyKey, resolveEncounterId, territoryId, cfcId, phaseIds));
+            roles.Add(ContentPackRoles.EncounterAxis);
+        }
+
+        // L0/L1 副本描述符与 L2 jobAxis 省略 territoryId（通配匹配），避免 SimulatedCombatWorld 默认 territoryId=1
+        // 过滤掉真实副本 territoryId（如 777/1323）的临时包；encounterAxis 仍保留合法 territoryId/cfcId。
+        var l1Relative = $"index/duties/{dutyKey}.index.json";
+        var l1FullPath = WriteL1DutyIndex(
+            packDir,
+            l1Relative,
+            dutyKey,
+            cfcId,
+            resolveEncounterId,
+            l1Entries,
+            acrId,
+            l2Relative,
+            l2Sha256);
+        var l1Sha256 = Sha256File(l1FullPath);
+
+        WriteL0PackIndex(
+            packDir,
+            dutyKey,
+            cfcId,
+            resolveEncounterId,
+            l1Relative,
+            l1Sha256,
+            l1Entries.Count,
+            roles);
+    }
+
+    private static string SanitizePackDutyKey(string raw)
+    {
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw.Trim())
+        {
+            if (char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-')
+                sb.Append(char.ToLowerInvariant(ch));
+            else if (ch is '.' or ' ')
+                sb.Append('_');
+        }
+
+        return sb.Length > 0 ? sb.ToString() : "encounter";
+    }
+
+    private static (uint TerritoryId, uint CfcId, List<string> PhaseIds) ReadEncounterMetadata(string? encounterJson, string jobJson)
+    {
+        uint territoryId = 1u;
+        uint cfcId = 1u;
+        var phaseIds = new List<string>();
+
+        if (!string.IsNullOrWhiteSpace(encounterJson))
+        {
+            try
             {
-                var encDirWithSep = encDir.EndsWith(Path.DirectorySeparatorChar) ? encDir : encDir + Path.DirectorySeparatorChar;
-                foreach (var source in resolvedEncounterScriptSources)
+                using var doc = JsonDocument.Parse(encounterJson);
+                var root = doc.RootElement;
+                if (TryGetUInt(root, "territoryId", out var territory) && territory > 0)
+                    territoryId = territory;
+                if (TryGetUInt(root, "contentId", out var content) && content > 0)
+                    cfcId = content;
+                if (root.TryGetProperty("schedule", out var schedEl)
+                    && schedEl.ValueKind == JsonValueKind.Object
+                    && schedEl.TryGetProperty("phaseGraph", out var pgEl)
+                    && pgEl.ValueKind == JsonValueKind.Object
+                    && pgEl.TryGetProperty("phases", out var phasesEl)
+                    && phasesEl.ValueKind == JsonValueKind.Array)
                 {
-                    if (!TimelineDocumentValidator.TryValidateRelativeScriptPath(source.RelativePath, out var normalized, out _))
-                        continue;
+                    foreach (var p in phasesEl.EnumerateArray())
+                    {
+                        if (p.ValueKind == JsonValueKind.Object
+                            && p.TryGetProperty("id", out var idEl)
+                            && idEl.ValueKind == JsonValueKind.String
+                            && idEl.GetString() is { Length: > 0 } pid)
+                        {
+                            phaseIds.Add(pid);
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // L1 已报告 JSON 错误；这里保持最小合法元数据，交由 L5 走原有失败路径。
+            }
+        }
 
-                    var dstPath = Path.GetFullPath(Path.Combine(encDir, normalized));
-                    if (!dstPath.StartsWith(encDirWithSep, StringComparison.OrdinalIgnoreCase))
-                        continue;
+        if (territoryId == 1u && !string.IsNullOrWhiteSpace(jobJson))
+        {
+            try
+            {
+                using var jdoc = JsonDocument.Parse(jobJson);
+                if (TryGetUInt(jdoc.RootElement, "territoryId", out var jobTid) && jobTid > 0)
+                    territoryId = jobTid;
+            }
+            catch (JsonException)
+            {
+            }
+        }
 
-                    var dstDir = Path.GetDirectoryName(dstPath);
-                    if (!string.IsNullOrEmpty(dstDir))
-                        Directory.CreateDirectory(dstDir);
-                    File.WriteAllText(dstPath, source.SourceText);
+        return (territoryId, cfcId, phaseIds);
+    }
+
+    private static void StageScriptSources(string targetDirectory, IReadOnlyList<TimelineScriptSource> sources)
+    {
+        Directory.CreateDirectory(targetDirectory);
+        var targetWithSep = targetDirectory.EndsWith(Path.DirectorySeparatorChar)
+            ? targetDirectory
+            : targetDirectory + Path.DirectorySeparatorChar;
+        foreach (var source in sources)
+        {
+            if (!TimelineDocumentValidator.TryValidateRelativeScriptPath(source.RelativePath, out var normalized, out _))
+                continue;
+
+            var dstPath = Path.GetFullPath(Path.Combine(targetDirectory, normalized));
+            if (!dstPath.StartsWith(targetWithSep, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var dstDir = Path.GetDirectoryName(dstPath);
+            if (!string.IsNullOrEmpty(dstDir))
+                Directory.CreateDirectory(dstDir);
+            File.WriteAllText(dstPath, source.SourceText, PackUtf8NoBom);
+        }
+    }
+
+    private static JsonObject BuildEncounterAxisEntry(
+        string packDir,
+        string relativePath,
+        string dutyKey,
+        string encounterId,
+        uint territoryId,
+        uint cfcId,
+        List<string> phaseIds)
+    {
+        var absolutePath = Path.Combine(packDir, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        var obj = new JsonObject
+        {
+            ["dutyKey"] = dutyKey,
+            ["role"] = ContentPackRoles.EncounterAxis,
+            ["variant"] = encounterId,
+            ["root"] = "bundle",
+            ["path"] = relativePath,
+            ["sha256"] = Sha256File(absolutePath),
+            ["sourceId"] = "_official",
+            ["territoryId"] = territoryId,
+            ["cfcId"] = cfcId,
+            ["encounterId"] = encounterId,
+        };
+        if (phaseIds.Count > 0)
+        {
+            var phasesArr = new JsonArray();
+            foreach (var pid in phaseIds)
+                phasesArr.Add(pid);
+            obj["phaseIds"] = phasesArr;
+        }
+
+        return obj;
+    }
+
+    /// <summary>
+    /// 生成 Pack v2 <c>jobAxis</c> 条目，并将关联脚本折叠进 <c>files[]</c>（<c>sha256</c> 为 <c>.job.json</c> 文件自身哈希，无独立 <c>jobScript</c> 条目）；
+    /// 每个脚本必须存在可哈希文件（未 stage 的引用文件写占位符，真实缺失由 L1 报告）。
+    /// </summary>
+    private static JsonObject BuildJobAxisEntry(
+        string packDir,
+        string jobDirectoryRelative,
+        string jobRelativePath,
+        string jobJson,
+        string acrId,
+        string dutyKey,
+        string encounterId)
+    {
+        var scriptRels = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(jobJson);
+            var root = doc.RootElement;
+            if (root.TryGetProperty("scripts", out var scriptsEl) && scriptsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var script in scriptsEl.EnumerateArray())
+                {
+                    if (script.ValueKind == JsonValueKind.String
+                        && script.GetString() is { } raw
+                        && TimelineDocumentValidator.TryValidateRelativeScriptPath(raw, out var normalized, out _))
+                    {
+                        scriptRels.Add(normalized);
+                    }
                 }
             }
         }
-        else
+        catch (JsonException)
         {
-            targetJobDir = Path.Combine(timelinesRoot, "default");
-            Directory.CreateDirectory(targetJobDir);
-            File.WriteAllText(Path.Combine(targetJobDir, "timeline.json"), jobJson);
         }
+        if (scriptRels.Count == 0)
+            scriptRels.Add("placeholder.cs");
 
-        if (resolvedScriptSources.Count > 0)
+        var encounterHash = ReadJsonString(jobJson, "encounterHash");
+        if (encounterHash is null || encounterHash.Length != 16 || !encounterHash.All(Uri.IsHexDigit))
+            encounterHash = "0000000000000000";
+
+        var axisId = ReadJsonString(jobJson, "id");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var foldedFiles = new List<(string BundlePath, string Sha256)>();
+        foreach (var rel in scriptRels)
         {
-            var targetDirWithSep = targetJobDir.EndsWith(Path.DirectorySeparatorChar) ? targetJobDir : targetJobDir + Path.DirectorySeparatorChar;
-            foreach (var source in resolvedScriptSources)
+            if (!seen.Add(rel))
+                continue;
+            var bundleRelative = $"{jobDirectoryRelative}/{rel}";
+            var absolutePath = Path.Combine(packDir, bundleRelative.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(absolutePath))
             {
-                if (!TimelineDocumentValidator.TryValidateRelativeScriptPath(source.RelativePath, out var normalized, out _))
-                    continue;
-
-                var dstPath = Path.GetFullPath(Path.Combine(targetJobDir, normalized));
-                if (!dstPath.StartsWith(targetDirWithSep, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var dstDir = Path.GetDirectoryName(dstPath);
-                if (!string.IsNullOrEmpty(dstDir))
-                    Directory.CreateDirectory(dstDir);
-                File.WriteAllText(dstPath, source.SourceText);
+                var dir = Path.GetDirectoryName(absolutePath);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+                File.WriteAllText(absolutePath, "// L5 placeholder for a script missing from the validation inputs.\n", PackUtf8NoBom);
             }
+
+            foldedFiles.Add((bundleRelative, Sha256File(absolutePath)));
         }
-        else
+
+        foldedFiles.Sort(static (a, b) => string.CompareOrdinal(a.BundlePath, b.BundlePath));
+        var filesArray = new JsonArray();
+        foreach (var (bundlePath, sha256) in foldedFiles)
         {
-            CopyReferencedScripts(jobJson, jobOrigin, targetJobDir);
+            filesArray.Add(new JsonObject
+            {
+                ["path"] = bundlePath,
+                ["sha256"] = sha256,
+            });
         }
+
+        var jobAbsolutePath = Path.Combine(packDir, jobRelativePath.Replace('/', Path.DirectorySeparatorChar));
+        var entry = new JsonObject
+        {
+            ["dutyKey"] = dutyKey,
+            ["role"] = ContentPackRoles.JobAxis,
+            ["variant"] = acrId,
+            ["root"] = "bundle",
+            ["path"] = jobRelativePath,
+            ["sha256"] = Sha256File(jobAbsolutePath),
+            ["sourceId"] = "_official",
+            ["encounterId"] = encounterId,
+            ["acrId"] = acrId,
+        };
+        if (!string.IsNullOrWhiteSpace(axisId))
+            entry["axisId"] = axisId;
+        entry["encounterHash"] = encounterHash;
+        entry["files"] = filesArray;
+        return entry;
+    }
+
+    private static string WriteL2JobShard(string packDir, string l2Relative, string dutyKey, string acrId, JsonObject jobAxisEntry)
+    {
+        var document = new JsonObject
+        {
+            ["schema"] = "aeassist4-content-pack-job-shard-v2",
+            ["schemaVersion"] = 2,
+            ["packId"] = "_official",
+            ["sourceId"] = "_official",
+            ["dutyKey"] = dutyKey,
+            ["acrId"] = acrId,
+            ["entries"] = new JsonArray { jobAxisEntry },
+        };
+        return WritePackJsonFile(packDir, l2Relative, document);
+    }
+
+    private static string WriteL1DutyIndex(
+        string packDir,
+        string l1Relative,
+        string dutyKey,
+        uint cfcId,
+        string encounterId,
+        List<JsonObject> l1Entries,
+        string acrId,
+        string l2Relative,
+        string l2Sha256)
+    {
+        var entriesArr = new JsonArray();
+        foreach (var entry in l1Entries)
+            entriesArr.Add(entry);
+
+        var jobShardsArr = new JsonArray
+        {
+            new JsonObject
+            {
+                ["acrId"] = acrId,
+                ["path"] = l2Relative,
+                ["sha256"] = l2Sha256,
+                ["entryCount"] = 1,
+            },
+        };
+
+        var document = new JsonObject
+        {
+            ["schema"] = "aeassist4-content-pack-duty-v2",
+            ["schemaVersion"] = 2,
+            ["packId"] = "_official",
+            ["sourceId"] = "_official",
+            ["dutyKey"] = dutyKey,
+            ["cfcId"] = cfcId,
+            ["encounterId"] = encounterId,
+            ["entries"] = entriesArr,
+            ["jobShards"] = jobShardsArr,
+        };
+        return WritePackJsonFile(packDir, l1Relative, document);
+    }
+
+    private static void WriteL0PackIndex(
+        string packDir,
+        string dutyKey,
+        uint cfcId,
+        string encounterId,
+        string l1Relative,
+        string l1Sha256,
+        int l1EntryCount,
+        SortedSet<string> roles)
+    {
+        var rolesArr = new JsonArray();
+        foreach (var role in roles)
+            rolesArr.Add(role);
+
+        var dutyIndexDescriptor = new JsonObject
+        {
+            ["dutyKey"] = dutyKey,
+            ["cfcId"] = cfcId,
+            ["encounterId"] = encounterId,
+            ["path"] = l1Relative,
+            ["sha256"] = l1Sha256,
+            ["entryCount"] = l1EntryCount,
+            ["jobShardCount"] = 1,
+            ["roles"] = rolesArr,
+        };
+
+        var document = new JsonObject
+        {
+            ["schema"] = "aeassist4-content-pack-v2",
+            ["schemaVersion"] = 2,
+            ["packId"] = "_official",
+            ["origin"] = "official",
+            ["sourceId"] = "_official",
+            ["version"] = "1.0.0",
+            ["priority"] = 0,
+            ["static"] = new JsonArray(),
+            ["dutyIndexes"] = new JsonArray { dutyIndexDescriptor },
+            ["dutyBuckets"] = new JsonArray(),
+        };
+        WritePackJsonFile(packDir, "pack.json", document);
+    }
+
+    private static string WritePackJsonFile(string packDir, string relativePath, JsonObject document)
+    {
+        var json = document.ToJsonString(PackJsonOptions).Replace("\r\n", "\n", StringComparison.Ordinal) + "\n";
+        var fullPath = Path.Combine(packDir, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        var directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+        File.WriteAllText(fullPath, json, PackUtf8NoBom);
+        return fullPath;
+    }
+
+    private static string Sha256File(string fullPath)
+    {
+        using var stream = File.OpenRead(fullPath);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    private static void WritePackTextFile(string packDir, string relativePath, string content)
+    {
+        var fullPath = Path.Combine(packDir, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        var directory = Path.GetDirectoryName(fullPath);
+        if (!string.IsNullOrEmpty(directory))
+            Directory.CreateDirectory(directory);
+        File.WriteAllText(fullPath, content, PackUtf8NoBom);
+    }
+
+    private static string? ReadJsonString(string? json, string propertyName)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty(propertyName, out var value)
+                && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryGetUInt(JsonElement root, string propertyName, out uint value)
+    {
+        value = 0u;
+        return root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty(propertyName, out var element)
+            && element.ValueKind == JsonValueKind.Number
+            && element.TryGetUInt32(out value);
     }
 
     private static void CopyReferencedScripts(string jobJson, string? jobOrigin, string targetJobDir)
@@ -1116,7 +1586,8 @@ public static class TimelineL5Simulator
         uint bossHp,
         uint castId,
         string? phaseId,
-        long phaseElapsed)
+        long phaseElapsed,
+        ulong currentTargetObjectId = PlayerObjectId)
     {
         var targetable = driver.IsBossTargetable(elapsed, phaseId, phaseElapsed);
         return new SimEntity(new EntitySnapshot(
@@ -1138,34 +1609,60 @@ public static class TimelineL5Simulator
             MaxHp: BossMaxHp,
             CurrentMp: null,
             MaxMp: null,
-            CurrentTargetObjectId: PlayerObjectId,
+            CurrentTargetObjectId: currentTargetObjectId,
             IsDummy: true)
         {
             IsBoss = true,
         }, "Encounter Boss");
     }
 
-    private static PartyMemberSnapshot[] BuildParty(JobId playerJob, JobRole playerRole) =>
-    [
-        new(1, PlayerObjectId, playerJob, 100, 100_000, 100_000, 10_000, 10_000, false)
+    private static PartyMemberSnapshot[] BuildParty(JobId playerJob, JobRole playerRole, PartyPosition playerPosition)
+    {
+        var members = new List<PartyMemberSnapshot>(8)
         {
-            Role = playerRole,
-            PositionYalms = Vector3.Zero,
-            IsTargetable = true,
-        },
-        new(2, 2, JobId.Warrior, 100, 85_000, 100_000, 10_000, 10_000, false)
+            new(1, PlayerObjectId, playerJob, 100, 100_000, 100_000, 10_000, 10_000, false)
+            {
+                Role = playerRole,
+                PositionYalms = Vector3.Zero,
+                IsTargetable = true,
+                ResolvedPartyPosition = playerPosition,
+            },
+        };
+
+        (PartyPosition Pos, JobId Job, JobRole Role, uint Hp, Vector3 PosYalms)[] defaults =
+        [
+            (PartyPosition.MT, playerJob == JobId.Warrior ? JobId.Paladin : JobId.Warrior, JobRole.Tank, 85_000, new Vector3(2f, 0, 0)),
+            (PartyPosition.ST, playerJob == JobId.Paladin ? JobId.Warrior : JobId.Paladin, JobRole.Tank, 92_000, new Vector3(2.5f, 0, 1f)),
+            (PartyPosition.H1, JobId.WhiteMage, JobRole.Healer, 95_000, new Vector3(-2f, 0, 0)),
+            (PartyPosition.H2, JobId.Scholar, JobRole.Healer, 96_000, new Vector3(-2f, 0, 1f)),
+            (PartyPosition.D1, JobId.Samurai, JobRole.MeleeDps, 97_000, new Vector3(1f, 0, -1f)),
+            (PartyPosition.D2, JobId.Dragoon, JobRole.MeleeDps, 98_000, new Vector3(-1f, 0, -1f)),
+            (PartyPosition.D3, JobId.Bard, JobRole.RangedDps, 99_000, new Vector3(3f, 0, -2f)),
+            (PartyPosition.D4, JobId.BlackMage, JobRole.MagicDps, 99_000, new Vector3(-3f, 0, -2f)),
+        ];
+
+        byte nextSlot = 2;
+        ulong nextObjectId = 2;
+        foreach (var entry in defaults)
         {
-            Role = JobRole.Tank,
-            PositionYalms = new Vector3(2f, 0, 0),
-            IsTargetable = true,
-        },
-        new(3, 3, JobId.WhiteMage, 100, 95_000, 100_000, 10_000, 10_000, false)
-        {
-            Role = JobRole.Healer,
-            PositionYalms = new Vector3(-2f, 0, 0),
-            IsTargetable = true,
-        },
-    ];
+            if (entry.Pos == playerPosition)
+                continue;
+            if (members.Count >= 8)
+                break;
+
+            members.Add(new PartyMemberSnapshot(nextSlot, nextObjectId, entry.Job, 100, entry.Hp, 100_000, 10_000, 10_000, false)
+            {
+                Role = entry.Role,
+                PositionYalms = entry.PosYalms,
+                IsTargetable = true,
+                ResolvedPartyPosition = entry.Pos,
+            });
+            nextSlot++;
+            nextObjectId++;
+        }
+
+        return [.. members];
+    }
 
     private static SimEntity[] BuildWorldEntities(
         SimulatedPlayer player,
@@ -1284,7 +1781,11 @@ public static class TimelineL5Simulator
         int ScopeHoldFrames = 0,
         int UnconfirmedCommands = 0,
         int UndecidableConfirmations = 0,
-        int PhaseBoundScopeExits = 0);
+        int PhaseBoundScopeExits = 0,
+        int PositionalGuidanceFrames = 0,
+        int MaxPositionalLockWindows = 0,
+        int MaxTrueNorthReservations = 0,
+        int TrueNorthCasts = 0);
 
     private sealed class PhaseTrajectoryDriver
     {

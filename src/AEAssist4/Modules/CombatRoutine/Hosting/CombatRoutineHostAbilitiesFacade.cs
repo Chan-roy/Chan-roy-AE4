@@ -121,8 +121,7 @@ public sealed class CombatRoutineHostAbilitiesFacade : ICombatRoutineHostAbiliti
     private static void ValidateIpcChannel(string channel)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(channel);
-        if (channel.StartsWith("AEAssist4.", StringComparison.OrdinalIgnoreCase)
-            || channel.StartsWith("BossMod.", StringComparison.OrdinalIgnoreCase))
+        if (channel.StartsWith("AEAssist4.", StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException($"IPC channel '{channel}' is reserved by the host.", nameof(channel));
         }
@@ -379,6 +378,7 @@ public sealed class CombatRoutineHostAbilitiesFacade : ICombatRoutineHostAbiliti
         [
             typeof(ICombatTimeline),
             typeof(ICasterMoveCommitmentChannel),
+            typeof(IMeleePositionalPlanChannel),
             typeof(IFaceAwayControl),
             typeof(IOwnStatusControl),
             typeof(ICombatRoutineClock),

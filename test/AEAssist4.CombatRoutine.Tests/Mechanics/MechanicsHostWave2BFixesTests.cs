@@ -614,12 +614,130 @@ public sealed class MechanicsHostWave2BFixesTests
         // 进入场内后（-0.5y >= -1.0y）：激活。
         Assert.True(gate.Allows(in arena, new Vector2(10.5f, 0f)));
 
-        // 出场滞回 -2.5y：被击退至 -2.0y 处仍保持激活，不翻转为 Unbounded。
+        // 出场容差 -20.0y：被击退至 -2.0y / -10.0y 处仍保持激活，不翻转为 Unbounded。
         Assert.True(gate.Allows(in arena, new Vector2(12.0f, 0f)));
+        Assert.True(gate.Allows(in arena, new Vector2(20.0f, 0f)));
 
-        // 越过 -2.5y 退出阈值（-3.0y）：释放；随后回到 -1.5y 仍须满足进场阈值 -1.0y。
-        Assert.False(gate.Allows(in arena, new Vector2(13.0f, 0f)));
+        // 越过 -20.0y 退出阈值（-21.0y）：释放；随后回到 -1.5y 仍须满足进场阈值 -1.0y。
+        Assert.False(gate.Allows(in arena, new Vector2(31.0f, 0f)));
         Assert.False(gate.Allows(in arena, new Vector2(11.5f, 0f)));
+    }
+
+    [Fact]
+    public void BossArenaGatePreservesBoundedArenaOnT1200TransitionKnockbackAndRejectsFarRoom()
+    {
+        var gate = new BossArenaGate();
+        var arena = ArenaBounds.CreateRect(new Vector2(100f, 100f), 20f, 20f, 45f * (MathF.PI / 180f));
+        var boss = new EntitySnapshot(
+            BossId, 0x42A9u, CombatEntityCategory.Hostile, new Vector3(100f, 0f, 95f), 2.5f, 0f,
+            false, false, null, null, IsTargetable: true, IsHostile: true, IsDead: false, InCombat: true,
+            100u, 100u, 0u, 0u, null)
+        {
+            IsBoss = true
+        };
+        var frame = MakeFrame(1_000L, new Vector3(100f, 0f, 107f), inCombat: true, entities: [boss]);
+        gate.Observe(in frame);
+        Assert.True(gate.IsBossEngaged);
+        Assert.True(gate.Allows(in arena, new Vector2(100f, 107f)));
+
+        // 复现 T1200 转场 2408 击倒至外圈出血地板（-7.32y / -9.59y / 角落 -14.14y）仍保持有界场地。
+        Assert.True(gate.Allows(in arena, new Vector2(89.013f, 127.652f)));
+        Assert.True(gate.Allows(in arena, new Vector2(95.048f, 136.889f)));
+        Assert.True(gate.Allows(in arena, new Vector2(100f, 148.284f)));
+
+        // 切换至远处其他房间（中心位移 > 25y）仍须拒绝。
+        var farRoom = ArenaBounds.CreateRect(new Vector2(200f, 200f), 20f, 20f, 0f);
+        Assert.False(gate.Allows(in farRoom, new Vector2(89.013f, 127.652f)));
+    }
+
+    [Theory]
+    [InlineData(89.013f, 127.652f)]
+    [InlineData(95.048f, 136.889f)]
+    public void SolverReturnsInsideT1200ArenaImmediatelyDuringTurretCastWithNoHazards(float px, float pz)
+    {
+        var arena = ArenaBounds.CreateRect(new Vector2(100f, 100f), 20f, 20f, 45f * (MathF.PI / 180f));
+        var floorGrid = new DynamicFloorGrid();
+        floorGrid.SetAnchorCenteredAt(new Vector2(100f, 100f), elevationY: 0f, preserveOverlap: false);
+        for (var gz = 0; gz < DynamicFloorGrid.GridSide; gz++)
+        {
+            for (var gx = 0; gx < DynamicFloorGrid.GridSide; gx++)
+                floorGrid.SetCellState(gx, gz, DynamicFloorCellState.Walkable, floorY: 0f);
+        }
+        floorGrid.RecomputeConnectivity(new Vector2(px, pz), isArenaUnbounded: false);
+
+        var domain = new WalkableDomain(arena, corridorPatch: null, floorGrid);
+        var solver = new HybridAvoidanceSolver();
+        var workspace = new SolverWorkspace();
+        var cfg = SolverConfig.CasterTurret;
+        var player = new SolverPlayerState
+        {
+            Position = new Vector2(px, pz),
+            MoveSpeedYalmsPerSec = 6.0f,
+            IsCasting = true,
+            RemainingCastSec = 2.0f,
+            SlidecastWindowActive = false
+        };
+
+        var result = solver.Solve(
+            workspace,
+            in domain,
+            ReadOnlySpan<HazardPrimitive>.Empty,
+            HardConstraintBuffer.Empty,
+            CombatValueField.None,
+            in player,
+            nowSec: 10.0f,
+            in cfg,
+            ReadOnlySpan<HazardPrimitive>.Empty,
+            MobilityOptionBuffer.Empty);
+
+        Assert.True(result.NeedsMove);
+        Assert.True(result.MovePermittedNow);
+        Assert.Equal(CasterMovementRegime.EmergencyBreak, result.Regime);
+        Assert.True(result.MustInterruptCast);
+        Assert.True(arena.ContainsPlayer(result.TargetPoint));
+    }
+
+    [Fact]
+    public void SolverRoutesAroundBlockingAoeWhenReturningToT1200ArenaFromOutside()
+    {
+        var arena = ArenaBounds.CreateRect(new Vector2(100f, 100f), 20f, 20f, 45f * (MathF.PI / 180f));
+        var outsidePos = new Vector2(89.013f, 127.652f);
+        var directEdgePt = arena.ClampInside(outsidePos, applyPlayerInset: true);
+
+        var floorGrid = new DynamicFloorGrid();
+        floorGrid.SetAnchorCenteredAt(new Vector2(100f, 100f), elevationY: 0f, preserveOverlap: false);
+        for (var gz = 0; gz < DynamicFloorGrid.GridSide; gz++)
+        {
+            for (var gx = 0; gx < DynamicFloorGrid.GridSide; gx++)
+                floorGrid.SetCellState(gx, gz, DynamicFloorCellState.Walkable, floorY: 0f);
+        }
+        floorGrid.RecomputeConnectivity(outsidePos, isArenaUnbounded: false);
+
+        var domain = new WalkableDomain(arena, corridorPatch: null, floorGrid);
+        var solver = new HybridAvoidanceSolver();
+        var workspace = new SolverWorkspace();
+        var cfg = SolverConfig.Default;
+        var blockingHazard = HazardPrimitive.CreateCircle(directEdgePt, radiusYalms: 4.5f, startSec: 10.5f, endSec: 15.0f, id: 9001u);
+        ReadOnlySpan<HazardPrimitive> hazards = [blockingHazard];
+        var player = SolverPlayerState.Standing(outsidePos, moveSpeedYalmsPerSec: 6.0f);
+
+        var result = solver.Solve(
+            workspace,
+            in domain,
+            hazards,
+            HardConstraintBuffer.Empty,
+            CombatValueField.None,
+            in player,
+            nowSec: 10.0f,
+            in cfg,
+            ReadOnlySpan<HazardPrimitive>.Empty,
+            MobilityOptionBuffer.Empty);
+
+        Assert.True(result.NeedsMove);
+        Assert.True(arena.ContainsPlayer(result.TargetPoint));
+        var hazardSdf = blockingHazard.SignedDistanceAt(result.TargetPoint, 11.0f);
+        Assert.True(hazardSdf >= cfg.SafetyMarginYalms - 0.05f,
+            $"Tier={result.Tier} Target={result.TargetPoint} directEdge={directEdgePt} hazardSdf={hazardSdf:F3} minSdf={result.TargetMinHazardSdf:F3} expanded={result.ExpandedSippNodes} wp={result.WaypointCount}");
     }
 
     [Fact]
@@ -704,6 +822,39 @@ public sealed class MechanicsHostWave2BFixesTests
     }
 
     // ─────────────────────────── M-09 ───────────────────────────
+
+    private sealed class TowerModule() : EncounterModule(ArenaBoundsSpec.Circle(Vector2.Zero, 20f)) { }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, -1)]
+    public void OnlyAnObservedPartyPositionCanCoverTheTowerAtTheOrigin(bool positionKnown, int expectedSlot)
+    {
+        var module = new TowerModule();
+        var towers = new TowerComponent(module);
+        var tower = new TowerSpec { RadiusYalms = 3f, MinSoakers = 1, MaxSoakers = 1, ResolveAtSec = 7f };
+        towers.AddTower(tower with { SourceEntityId = 200, PosXZ = Vector2.Zero });
+        towers.AddTower(tower with { SourceEntityId = 201, PosXZ = new(12f, 0f) });
+        var sink = new EncounterMechanicSink();
+        var world = new EncounterWorldView { NowSec = 1f, PlayerSlot = 0, RunState = module.RunState };
+        towers.Emit(in world, sink);
+
+        var self = new Vector3(5f, 0f, 0f);
+        PartyMemberSnapshot[] party =
+        [
+            new() { Slot = 1, ObjectId = LocalPlayerId, PositionYalms = self, IsDead = false },
+            new() { Slot = 2, ObjectId = 302, PositionYalms = positionKnown ? Vector3.Zero : null, IsDead = false },
+            new() { Slot = 3, ObjectId = 303, PositionYalms = new Vector3(12f, 0f, 0f), IsDead = false }
+        ];
+        var frame = MakeFrame(1_000, self, true, party: party);
+        var roster = PartyPositionResolver.ResolveDeterministic(in frame);
+        Span<SlotMemberState> members = stackalloc SlotMemberState[8];
+        var count = CombatObjectiveBuilder.FillSlotMembers(in frame, in roster, new AllyKinematicsTracker(),
+            new Vector2(self.X, self.Z), false, false, Vector2.Zero, 0f, members);
+        var result = new CombinatorialSlotSolver().Solve(sink.SlotAssignments[0], DutyStrategyRuntime.Default, members[..count], 1f);
+
+        Assert.Equal(expectedSlot, result.SelfSlotIndex);
+    }
 
     [Fact]
     public void FillSlotMembersUsesRealPartySlotIndexAndEvaluateSlotsAppliesActiveStrategyAndEarliestStage()
@@ -895,7 +1046,7 @@ public sealed class MechanicsHostWave2BFixesTests
     private static string CreateTempTwoStageDutyDirectory(uint territoryId, uint gazeActionId)
     {
         var dir = Path.Combine(Path.GetTempPath(), "ae4-w2b-mech-" + Guid.NewGuid().ToString("N"));
-        var scriptDir = Path.Combine(dir, "scripts", "test_two_stage");
+        var scriptDir = Path.Combine(dir, "duties", "test_two_stage", "scripts");
         Directory.CreateDirectory(scriptDir);
 
         var manifest = new DutyManifest
@@ -910,7 +1061,9 @@ public sealed class MechanicsHostWave2BFixesTests
                 }
             ]
         };
-        File.WriteAllText(Path.Combine(dir, "manifest.json"), JsonSerializer.Serialize(manifest));
+        var manifestDir = Path.Combine(dir, "global", "duties");
+        Directory.CreateDirectory(manifestDir);
+        File.WriteAllText(Path.Combine(manifestDir, "manifest.json"), JsonSerializer.Serialize(manifest));
 
         var gazeInit = gazeActionId != 0u
             ? $"ActivatePersistentComponent(new Gaze(this, {gazeActionId}u));"
@@ -981,7 +1134,9 @@ public sealed class MechanicsHostWave2BFixesTests
                 }
             ]
         };
-        File.WriteAllText(Path.Combine(dir, "manifest.json"), JsonSerializer.Serialize(manifest));
+        var manifestDir = Path.Combine(dir, "global", "duties");
+        Directory.CreateDirectory(manifestDir);
+        File.WriteAllText(Path.Combine(manifestDir, "manifest.json"), JsonSerializer.Serialize(manifest));
 
         var strategies = new DutyStrategiesDocument
         {

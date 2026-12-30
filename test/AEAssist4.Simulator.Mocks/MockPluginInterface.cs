@@ -99,12 +99,32 @@ public class MockPluginInterface : IDalamudPluginInterface, IDisposable
             return;
         try
         {
-            if (Directory.Exists(_configDir))
-                Directory.Delete(_configDir, recursive: true);
+            DeleteDirectoryWithRetry(_configDir);
         }
         catch
         {
             // 临时目录清理受文件句柄延迟影响时静默忽略，不中断宿主卸载。
+        }
+    }
+
+    private static void DeleteDirectoryWithRetry(string path, int timeoutMs = 3_000)
+    {
+        var deadline = Environment.TickCount64 + Math.Max(0, timeoutMs);
+        for (var delayMs = 10; Directory.Exists(path); delayMs = Math.Min(250, delayMs * 2))
+        {
+            try
+            {
+                Directory.Delete(path, recursive: true);
+                return;
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows()
+                && (ex.HResult & 0xffff) is 32 or 33 or 145)
+            {
+                var remainingMs = deadline - Environment.TickCount64;
+                if (remainingMs <= 0)
+                    throw;
+                Thread.Sleep((int)Math.Min(delayMs, remainingMs));
+            }
         }
     }
 
@@ -131,8 +151,17 @@ public class MockPluginInterface : IDalamudPluginInterface, IDisposable
     public DateTime LoadTimeUTC => DateTime.UtcNow;
     public TimeSpan LoadTimeDelta => TimeSpan.Zero;
     public XivChatType GeneralChatType => XivChatType.Echo;
-    public IEnumerable<IExposedPlugin> InstalledPlugins => [];
+    private IReadOnlyList<IExposedPlugin> _installedPlugins = [];
+    public IEnumerable<IExposedPlugin> InstalledPlugins => _installedPlugins;
     public ISanitizer Sanitizer => new MockSanitizer();
+
+    /// <summary>设置模拟的已安装插件列表，并可选触发 <see cref="ActivePluginsChanged"/> 事件。</summary>
+    public void SetInstalledPlugins(IReadOnlyList<IExposedPlugin>? plugins, bool notify = true)
+    {
+        _installedPlugins = plugins ?? [];
+        if (notify)
+            ActivePluginsChanged?.Invoke(null!);
+    }
 
     public event IDalamudPluginInterface.ActivePluginsChangedDelegate? ActivePluginsChanged;
     public event IDalamudPluginInterface.LanguageChangedDelegate? LanguageChanged;
